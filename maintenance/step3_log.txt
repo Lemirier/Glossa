@@ -1,0 +1,6 @@
+Glossa rich bubble update
+[04:20:55] dependency: ziamath 0.13
+[04:21:37] unit tests (exit 0): Ran 358 tests in 41.098s | OK
+[04:21:37] Asked the running Glossa to shut down.
+[04:21:39] Glossa restarted, backend reachable: True
+[04:21:39] STEP3 DONE

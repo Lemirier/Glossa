@@ -1,0 +1,14 @@
+{
+  "web_tools": {
+    "enabled": true,
+    "search_backend": "auto",
+    "region": "cn-zh",
+    "safesearch": "moderate",
+    "timeout": 20,
+    "max_search_results": 6,
+    "max_fetch_bytes": 2000000,
+    "max_context_chars": 18000,
+    "max_redirects": 5,
+    "user_agent": "Glossa/1.0 (read-only web tools)"
+  }
+}

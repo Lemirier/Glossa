@@ -1,0 +1,5 @@
+Glossa writing update
+[06:25:32] unit tests (exit 0): Ran 375 tests in 40.520s | OK
+[06:25:32] Asked the running Glossa to shut down.
+[06:25:34] Glossa restarted, backend reachable: True
+[06:25:34] STEP5 DONE

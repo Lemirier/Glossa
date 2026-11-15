@@ -1,0 +1,5 @@
+﻿Collecting pyflakes<4,>=3
+  Downloading pyflakes-3.4.0-py2.py3-none-any.whl.metadata (3.5 kB)
+Downloading pyflakes-3.4.0-py2.py3-none-any.whl (63 kB)
+Installing collected packages: pyflakes
+Successfully installed pyflakes-3.4.0

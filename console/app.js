@@ -1,0 +1,1075 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const state = {
+  view: 'conversations',
+  selected: null,
+  active: null,
+  rows: [],
+  messages: [],
+  hasMore: false,
+  pending: null,
+  listOffset: 0,
+  historyOffset: 0,
+  historyQuery: '',
+  historyItems: [],
+  memoryType: 'long',
+  memoryOriginal: '',
+  memoryDirty: false,
+  memorySaving: false,
+  limits: { memory: 1600, core: 6000 },
+  online: false,
+  paletteIndex: 0,
+  paletteItems: []
+};
+const names = { chat: '聊天与重试', memory: '记忆总结', vision: '识图' };
+const fmt = value => value == null ? '未知' : Number(value).toLocaleString('zh-CN');
+const date = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '';
+const shortDay = value => {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value).slice(0, 10);
+  return d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' });
+};
+
+function node(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text != null) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+
+function svgNode(tag, attrs = {}) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v != null) el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+function syncConsoleMaterial(mode, temporary = false) {
+  const mat = temporary ? 'carbon' : mode === 'serious' ? 'lamplit' : 'daylight';
+  document.documentElement?.setAttribute?.('data-material', mat);
+  const avatar = $('topbar-avatar');
+  if (avatar && 'src' in avatar) {
+    avatar.src = (mode === 'serious' || state.pending)
+      ? '/console/assets/img/glossa_thinking.webp'
+      : '/console/assets/img/glossa_idle.webp';
+  }
+}
+
+function notice(message) {
+  $('notice').textContent = message || '';
+  $('notice').hidden = !message;
+}
+
+function connection(online, message) {
+  state.online = online;
+  $('connection').textContent = message || (online ? '本机服务已连接' : '连接已断开');
+  $('connection').className = online ? 'online' : 'offline';
+  $('reconnect').hidden = online;
+}
+
+function appendInlineMarkdown(parent, text) {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+  let last = 0, match;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    const token = match[0];
+    if (token.startsWith('`')) {
+      parent.append(node('code', token.slice(1, -1), 'inline-code'));
+    } else if (token.startsWith('**')) {
+      parent.append(node('strong', token.slice(2, -2)));
+    } else {
+      parent.append(node('em', token.slice(1, -1)));
+    }
+    last = pattern.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function renderMarkdownContent(container, rawText, isAssistant = false) {
+  const text = String(rawText ?? '');
+  if (!isAssistant || typeof document.createTextNode !== 'function' || !/[`*#>\-\d]/.test(text)) {
+    container.classList?.remove?.('markdown-rendered');
+    container.textContent = text;
+    return;
+  }
+  container.replaceChildren();
+  container.classList?.add?.('markdown-rendered');
+  const lines = text.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)\s*$/);
+    if (fence) {
+      const marker = fence[1], lang = (fence[2] || '代码').trim();
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith(marker)) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      const block = node('div', null, 'code-block');
+      const header = node('div', null, 'code-block-header');
+      header.append(node('span', lang.toUpperCase()));
+      const copyBtn = node('button', '复制代码', 'code-copy-btn');
+      copyBtn.type = 'button';
+      const codeText = codeLines.join('\n');
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard?.writeText?.(codeText);
+        copyBtn.textContent = '已复制 ✓';
+        setTimeout(() => { copyBtn.textContent = '复制代码'; }, 1400);
+      });
+      header.append(copyBtn);
+      const pre = node('pre');
+      pre.append(node('code', codeText));
+      block.append(header, pre);
+      container.append(block);
+      continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      const h = node(`h${heading[1].length}`);
+      appendInlineMarkdown(h, heading[2]);
+      container.append(h);
+      i++;
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const quote = node('blockquote');
+      const qLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) { qLines.push(lines[i].replace(/^>\s?/, '')); i++; }
+      appendInlineMarkdown(quote, qLines.join('\n'));
+      container.append(quote);
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const ul = node('ul');
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const li = node('li');
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*+]\s+/, ''));
+        ul.append(li);
+        i++;
+      }
+      container.append(ul);
+      continue;
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const ol = node('ol');
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        const li = node('li');
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+[.)]\s+/, ''));
+        ol.append(li);
+        i++;
+      }
+      container.append(ol);
+      continue;
+    }
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
+      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^>\s?/.test(lines[i]) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const p = node('p');
+    appendInlineMarkdown(p, paraLines.join('\n'));
+    container.append(p);
+  }
+}
+
+async function api(path, options = {}) {
+  let response;
+  try {
+    response = await fetch(path, {
+      credentials: 'same-origin',
+      ...options,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...options.headers
+      }
+    });
+  } catch (error) {
+    connection(false);
+    throw new Error('无法连接 Glossa。请确认桌面 Glossa 已启动，然后重新连接。');
+  }
+  const data = await response.json();
+  if (!response.ok) {
+    if (response.status === 401) connection(false, '需要重新连接');
+    throw new Error(data.message || data.reply || '操作未完成，请重试。');
+  }
+  return data;
+}
+
+function run(fn) {
+  return async event => {
+    try {
+      notice('');
+      await fn(event);
+    } catch (error) {
+      notice(error.message);
+    }
+  };
+}
+
+function action(text, fn, cls = 'secondary') {
+  const b = node('button', text, cls);
+  b.type = 'button';
+  b.addEventListener('click', run(fn));
+  return b;
+}
+
+function setView(view) {
+  if (state.memoryDirty && view !== state.view && !confirm('记忆内容还没有保存。放弃这些修改并离开？')) return false;
+  if (view !== state.view) state.memoryDirty = false;
+  state.view = view;
+  document.querySelectorAll('.view').forEach(n => { n.hidden = n.id !== `view-${view}`; });
+  document.querySelectorAll('[data-view]').forEach(n => {
+    const active = n.dataset.view === view;
+    n.classList.toggle('selected', active);
+    n.setAttribute('aria-current', active ? 'page' : 'false');
+  });
+  return true;
+}
+
+async function showView(view) {
+  if (!setView(view)) return;
+  if (view === 'memory') await loadMemory();
+  if (view === 'usage') await loadUsage();
+  if (view === 'status') await loadStatus();
+}
+
+async function loadList(append = false) {
+  if (!append) state.listOffset = 0;
+  const params = new URLSearchParams({
+    q: $('conversation-query').value,
+    archived: $('archived-filter').checked,
+    offset: state.listOffset
+  });
+  const data = await api(`/console/api/conversations?${params}`);
+  state.active = data.active_conversation_id;
+  state.rows = append ? [...state.rows, ...data.items] : data.items;
+  state.listOffset = state.rows.length;
+  renderList();
+  $('more-conversations').hidden = data.items.length < 60;
+}
+
+function renderList() {
+  const list = $('conversation-items');
+  if (!list || typeof list.replaceChildren !== 'function') return;
+  list.replaceChildren();
+  if (!state.rows.length) {
+    const empty = node('div', null, 'empty-card');
+    const img = node('img', null, 'empty-illustration');
+    img.src = '/console/assets/img/glossa_idle.webp';
+    img.width = 64;
+    img.height = 64;
+    img.alt = '';
+    empty.append(
+      img,
+      node('p', $('archived-filter').checked ? '还没有已归档的手账卷宗。' : '没有找到匹配的手账。可以新建一册，或更换搜索词。', 'empty-text')
+    );
+    list.append(empty);
+    return;
+  }
+  for (const row of state.rows) {
+    const button = node('button', null, 'conversation-row');
+    button.type = 'button';
+    const isSelected = row.id === state.selected?.id;
+    button.classList.toggle('selected', isSelected);
+    button.setAttribute('aria-pressed', String(isSelected));
+    button.append(
+      node('strong', row.title),
+      node('span', row.preview || '还没有消息', 'preview')
+    );
+    const meta = node('span', null, 'row-meta');
+    if (row.pinned) meta.append(node('span', '🌺 已置顶', 'badge-pin'));
+    if (row.id === state.active) meta.append(node('span', '🔥 桌面正在使用', 'badge-active'));
+    meta.append(node('span', `${Math.ceil(row.message_count / 2)} 轮`, 'badge-rounds'));
+    button.append(meta);
+    button.addEventListener('click', run(() => selectConversation(row.id)));
+    list.append(button);
+  }
+}
+
+async function newConversation() {
+  const created = await api('/console/api/conversations', { method: 'POST', body: JSON.stringify({ title: '新对话' }) });
+  $('archived-filter').checked = false;
+  $('conversation-query').value = '';
+  await loadList();
+  await selectConversation(created.id);
+  $('conversation-details').hidden = false;
+  $('details-toggle').setAttribute('aria-expanded', 'true');
+  $('conversation-title').focus();
+  $('conversation-title').select();
+}
+
+async function selectConversation(cid, focus = null) {
+  if (!setView('conversations')) return;
+  const selected = await api(`/console/api/conversations/${encodeURIComponent(cid)}`);
+  state.selected = selected;
+  $('view-conversations').classList.add('has-selection');
+  $('chat-title').textContent = selected.title;
+  $('chat-subtitle').textContent = selected.archived
+    ? '已封存归档 · 恢复后可以继续书写'
+    : cid === state.active
+      ? '🔥 桌面 Glossa 正在使用这册手账'
+      : '独立对话上下文 · 共享长期记忆';
+  $('details-toggle').disabled = false;
+  $('conversation-title').value = selected.title;
+  $('pin-conversation').checked = !!selected.pinned;
+  $('memory-enabled').checked = !!selected.memory_enabled;
+  $('archive-conversation').textContent = selected.archived ? '恢复对话' : '归档';
+  $('export-conversation').href = `/console/api/conversations/${encodeURIComponent(cid)}/export`;
+  $('activate-conversation').disabled = cid === state.active || !!state.pending;
+  $('conversation-details').hidden = true;
+  $('details-toggle').setAttribute('aria-expanded', 'false');
+  updateComposer();
+  renderList();
+  await loadMessages(focus);
+}
+
+function updateComposer() {
+  const disabled = !state.selected || !!state.selected.archived || !!state.pending || !!state.selected.busy;
+  $('chat-input').disabled = disabled;
+  $('send-chat').disabled = disabled;
+  $('stop-chat').hidden = !state.pending;
+  $('chat-mode').disabled = !!state.pending;
+  $('new-conversation').disabled = !!state.pending;
+  $('chat-input').placeholder = state.selected?.archived
+    ? '恢复这册手账后即可继续书写。'
+    : state.selected?.busy
+      ? '这册手账正在其他窗口中生成回复。'
+      : '在手账上继续书写…';
+  syncConsoleMaterial($('chat-mode').value, false);
+}
+
+function messageElement(message, pending = false) {
+  const isAssistant = message.role !== 'user';
+  const article = node('article', null, `message ${message.role}${pending ? ' pending' : ''}`);
+  article.dataset.messageId = message.id || '';
+  const header = node('div', null, 'message-header');
+  header.append(node('strong', message.role === 'user' ? '你' : 'Glossa'));
+  if (message.created_at) {
+    const t = node('time', date(message.created_at));
+    t.dateTime = message.created_at;
+    header.append(t);
+  } else if (message.id) {
+    header.append(node('span', '旧记录 · 时间未记录'));
+  }
+  if (!pending && message.content) {
+    const toolbar = node('div', null, 'message-toolbar');
+    const copyBtn = node('button', '复制', 'msg-tool-btn');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', () => {
+      navigator.clipboard?.writeText?.(message.content);
+      copyBtn.textContent = '已复制';
+      setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+    });
+    const quoteBtn = node('button', '引用追问', 'msg-tool-btn');
+    quoteBtn.type = 'button';
+    quoteBtn.addEventListener('click', () => {
+      const input = $('chat-input');
+      if (!input || input.disabled) return;
+      const snippet = String(message.content || '').split(/\r?\n/).slice(0, 3).map(l => `> ${l}`).join('\n');
+      input.value = (input.value ? input.value + '\n\n' : '') + snippet + '\n';
+      input.focus();
+    });
+    toolbar.append(copyBtn, quoteBtn);
+    header.append(toolbar);
+  }
+  const contentNode = node('div', null, 'message-content');
+  renderMarkdownContent(contentNode, message.content, isAssistant && !pending);
+  article.append(header, contentNode);
+  if (message.model) article.append(node('div', `批注模型 · ${message.model}`, 'message-meta'));
+  return article;
+}
+
+async function loadMessages(focus = null, earlier = false) {
+  if (!state.selected) return;
+  const cid = state.selected.id;
+  const before = earlier ? state.messages[0]?.id : focus ? focus + 2 : null;
+  const data = await api(`/console/api/conversations/${encodeURIComponent(cid)}/messages${before ? `?before=${before}` : ''}`);
+  if (state.selected?.id !== cid) return;
+  state.messages = earlier ? [...data.items, ...state.messages] : data.items;
+  state.hasMore = data.has_more;
+  renderMessages(focus, earlier);
+}
+
+function renderMessages(focus = null, earlier = false) {
+  const list = $('messages'), oldHeight = list.scrollHeight, oldScroll = list.scrollTop;
+  list.replaceChildren();
+  const controls = node('div', null, 'history-controls');
+  if (state.hasMore) controls.append(action('翻阅更早的手账页', () => loadMessages(null, true), 'quiet'));
+  if (focus) controls.append(action('回到最新页', () => loadMessages(), 'quiet'));
+  if (controls.children.length) list.append(controls);
+  if (!state.messages.length) {
+    const empty = node('div', null, 'empty');
+    const img = node('img', null, 'empty-illustration');
+    img.src = '/console/assets/img/glossa_idle.webp';
+    img.width = 84;
+    img.height = 84;
+    img.alt = '';
+    empty.append(
+      img,
+      node('h3', '这册手账，从这一页开始。'),
+      node('p', '所有交谈都保存在本机手账库中，你可以随时翻阅或切回桌面继续。')
+    );
+    list.append(empty);
+  }
+  let lastDayKey = '';
+  for (const message of state.messages) {
+    const dayKey = message.created_at ? String(message.created_at).slice(0, 10) : '';
+    if (dayKey && dayKey !== lastDayKey) {
+      lastDayKey = dayKey;
+      const stamp = node('div', null, 'ledger-date-stamp');
+      stamp.append(node('span', `── ${shortDay(message.created_at)} ──`));
+      list.append(stamp);
+    }
+    const article = messageElement(message);
+    if (message.id === focus) article.classList.add('focused');
+    list.append(article);
+  }
+  if (focus) {
+    list.querySelector('.focused')?.scrollIntoView({ block: 'center' });
+  } else if (earlier) {
+    list.scrollTop = oldScroll + list.scrollHeight - oldHeight;
+  } else {
+    list.scrollTop = list.scrollHeight;
+  }
+}
+
+async function editConversation(changes) {
+  if (!state.selected) return;
+  const cid = state.selected.id;
+  try {
+    await api(`/console/api/conversations/${encodeURIComponent(cid)}`, { method: 'PATCH', body: JSON.stringify(changes) });
+  } catch (error) {
+    $('pin-conversation').checked = !!state.selected.pinned;
+    $('memory-enabled').checked = !!state.selected.memory_enabled;
+    throw error;
+  }
+  await loadList();
+  await selectConversation(cid);
+}
+
+async function sendChat(event) {
+  event.preventDefault();
+  const text = $('chat-input').value.trim();
+  if (!text || !state.selected || state.pending) return;
+  const cid = state.selected.id, id = crypto.randomUUID(), mode = $('chat-mode').value;
+  state.pending = { cid, id };
+  $('stop-chat').textContent = '停止生成';
+  $('chat-input').value = '';
+  updateComposer();
+  const list = $('messages');
+  list.querySelector('.empty')?.remove();
+  list.append(messageElement({ role: 'user', content: text, created_at: new Date().toISOString() }));
+  const answer = messageElement({ role: 'assistant', content: '正在研墨准备回答…' }, true);
+  list.append(answer);
+  const content = answer.querySelector('.message-content');
+  list.scrollTop = list.scrollHeight;
+  let result = null, accumulated = '';
+  try {
+    const response = await fetch('/chat/stream', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: cid, request_id: id, message: text, mode })
+    });
+    if (!response.ok) {
+      const error = await response.json();
+      throw new Error(error.message || error.reply || '请求没有开始，请重试。');
+    }
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let buffer = '';
+    const handle = event => {
+      if (event.type === 'text_delta') {
+        accumulated += event.delta || '';
+        renderMarkdownContent(content, accumulated, true);
+      } else if (event.type === 'reset') {
+        accumulated = '';
+        renderMarkdownContent(content, '正在重新生成…', false);
+      } else if (event.type === 'status' && !accumulated) {
+        renderMarkdownContent(content, event.message || '正在生成…', false);
+      } else if (event.type === 'result') {
+        result = event.result;
+        renderMarkdownContent(content, result.reply || result.text || '回复未完成。', true);
+      }
+      if (state.selected?.id === cid && list.scrollHeight - list.scrollTop - list.clientHeight < 350) {
+        list.scrollTop = list.scrollHeight;
+      }
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      let index;
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (line.trim()) handle(JSON.parse(line));
+      }
+      if (done) break;
+    }
+    if (buffer.trim()) handle(JSON.parse(buffer));
+    if (!result) throw new Error('连接在回复完成前中断。本轮可能没有保存，请刷新记录确认。');
+    if (!result.ok) {
+      notice(result.reply || result.message || '这次请求未完成。');
+      answer.append(node('div', '本轮未保存为完整对话', 'message-meta'));
+    } else if (state.selected?.id === cid) {
+      await loadMessages();
+    }
+  } catch (error) {
+    notice(error.message);
+    renderMarkdownContent(content, accumulated || '请求未完成。', Boolean(accumulated));
+    answer.append(node('div', '回复未完成，请检查连接后重试。', 'message-meta'));
+  } finally {
+    state.pending = null;
+    try {
+      if (state.selected) {
+        const selected = await api(`/console/api/conversations/${encodeURIComponent(state.selected.id)}`);
+        if (selected.id === state.selected?.id) state.selected.busy = selected.busy;
+      }
+      await loadList();
+    } catch (error) {
+      notice(error.message);
+    }
+    updateComposer();
+  }
+}
+
+async function stopChat() {
+  if (!state.pending) return;
+  const data = await api('/chat/cancel', { method: 'POST', body: JSON.stringify({ request_id: state.pending.id }) });
+  if (data.status === 'committing') notice('回复正在保存，已经无法取消。');
+  else $('stop-chat').textContent = '正在停止…';
+}
+
+function renderMemoryDiff() {
+  if (typeof document.createElement !== 'function') return;
+  const diffContainer = $('memory-diff');
+  const diffBadge = $('memory-diff-badge');
+  const quotaFill = $('memory-quota-fill');
+  const editor = $('memory-editor');
+  if (quotaFill && quotaFill.style && editor) {
+    const pct = Math.min(100, Math.round((editor.value.length / Math.max(1, editor.maxLength || 1600)) * 100));
+    quotaFill.style.width = `${pct}%`;
+  }
+  if (!diffContainer || typeof diffContainer.replaceChildren !== 'function') return;
+  diffContainer.replaceChildren();
+  const origLines = String(state.memoryOriginal || '').split(/\r?\n/);
+  const currLines = String(editor.value || '').split(/\r?\n/);
+  if (editor.value === state.memoryOriginal) {
+    if (diffBadge) {
+      diffBadge.textContent = '与已存版本一致';
+      diffBadge.classList?.remove?.('dirty');
+    }
+    for (const line of currLines) {
+      diffContainer.append(node('div', line ? `  ${line}` : ' ', 'diff-line diff-same'));
+    }
+    return;
+  }
+  const origSet = new Set(origLines);
+  const currSet = new Set(currLines);
+  let added = 0, removed = 0;
+  for (const line of origLines) {
+    if (line && !currSet.has(line)) {
+      removed++;
+      diffContainer.append(node('div', `- ${line}`, 'diff-line diff-del'));
+    }
+  }
+  for (const line of currLines) {
+    if (line && !origSet.has(line)) {
+      added++;
+      diffContainer.append(node('div', `+ ${line}`, 'diff-line diff-add'));
+    } else {
+      diffContainer.append(node('div', `  ${line}`, 'diff-line diff-same'));
+    }
+  }
+  if (diffBadge) {
+    diffBadge.textContent = `+${added} / -${removed} 行改动`;
+    diffBadge.classList?.add?.('dirty');
+  }
+}
+
+async function loadMemory() {
+  const core = state.memoryType === 'core', data = await api(core ? '/core-memory' : '/memory');
+  if (data.status?.temporary) throw new Error('请先退出临时会话，再管理共享记忆。');
+  state.memoryOriginal = core ? data.content : data.summary;
+  state.memoryDirty = false;
+  $('memory-editor').value = state.memoryOriginal || '';
+  $('memory-editor').maxLength = core ? state.limits.core : state.limits.memory;
+  $('memory-description').textContent = core
+    ? '人工维护的稳定身份与交互原则，自动记忆总结不会覆盖。'
+    : '从普通对话整理的长期摘要，与所有普通对话共享。支持直接编辑整份摘要并在右侧实时对照改动。';
+  $('memory-label').textContent = core ? '核心记忆内容' : '长期记忆内容';
+  $('memory-state').textContent = '已载入';
+  document.querySelectorAll('[data-memory]').forEach(n => n.classList.toggle('selected', n.dataset.memory === state.memoryType));
+  memoryCount();
+}
+
+function memoryCount() {
+  const editor = $('memory-editor');
+  $('memory-count').textContent = `${editor.value.length.toLocaleString('zh-CN')} / ${editor.maxLength.toLocaleString('zh-CN')} 字符`;
+  state.memoryDirty = editor.value !== state.memoryOriginal;
+  $('save-memory').disabled = !state.memoryDirty || state.memorySaving;
+  renderMemoryDiff();
+}
+
+async function saveMemory() {
+  if (state.memorySaving) return;
+  const submittedType = state.memoryType, submittedValue = $('memory-editor').value, core = submittedType === 'core';
+  state.memorySaving = true;
+  memoryCount();
+  try {
+    const saved = await api(core ? '/core-memory' : '/memory', {
+      method: 'PUT',
+      body: JSON.stringify(core ? { content: submittedValue } : { summary: submittedValue })
+    });
+    if (state.memoryType === submittedType) {
+      state.memoryOriginal = (core ? saved.content : saved.summary) || '';
+      if ($('memory-editor').value === submittedValue) $('memory-editor').value = state.memoryOriginal;
+      memoryCount();
+      $('memory-state').textContent = state.memoryDirty ? '尚未保存' : '已保存';
+    }
+  } finally {
+    state.memorySaving = false;
+    memoryCount();
+  }
+}
+
+function appendHighlightedSnippet(p, snippetText, query) {
+  if (!query || typeof document.createTextNode !== 'function') {
+    p.textContent = snippetText;
+    return;
+  }
+  const lower = snippetText.toLocaleLowerCase(), qLower = query.toLocaleLowerCase();
+  let pos = 0, matchIdx;
+  while ((matchIdx = lower.indexOf(qLower, pos)) >= 0) {
+    if (matchIdx > pos) p.append(document.createTextNode(snippetText.slice(pos, matchIdx)));
+    p.append(node('mark', snippetText.slice(matchIdx, matchIdx + query.length), 'search-hit'));
+    pos = matchIdx + query.length;
+  }
+  if (pos < snippetText.length) p.append(document.createTextNode(snippetText.slice(pos)));
+}
+
+function renderHistoryResults() {
+  const list = $('history-results');
+  if (!list || typeof list.replaceChildren !== 'function') return;
+  list.replaceChildren();
+  const roleFilter = $('history-role-filter')?.value || 'all';
+  const filtered = state.historyItems.filter(row => roleFilter === 'all' || row.role === roleFilter);
+  if (!filtered.length) {
+    list.append(node('p', '没有找到匹配的手账消息。试试更短的关键词或切换角色筛选。', 'empty-text'));
+    return;
+  }
+  const groups = new Map();
+  for (const row of filtered) {
+    const key = row.conversation_id || row.title || 'unknown';
+    if (!groups.has(key)) groups.set(key, { title: row.title || '未命名手账', archived: row.archived, rows: [] });
+    groups.get(key).rows.push(row);
+  }
+  for (const group of groups.values()) {
+    const groupCard = node('section', null, 'search-group');
+    const header = node('div', null, 'search-group-header');
+    header.append(
+      node('span', `📒 ${group.title}${group.archived ? ' · 已归档' : ''}`),
+      node('span', `${group.rows.length} 处命中`, 'badge-rounds')
+    );
+    groupCard.append(header);
+    for (const row of group.rows) {
+      const article = node('article', null, 'search-result');
+      article.append(
+        node('div', `${row.role === 'user' ? '你' : 'Glossa'} · ${date(row.created_at) || '旧记录，时间未记录'}`, 'meta')
+      );
+      const lower = row.content.toLocaleLowerCase(),
+        index = lower.indexOf(state.historyQuery.toLocaleLowerCase()),
+        start = Math.max(0, index - 100),
+        snippet = row.content.slice(start, start + 400);
+      const p = node('p');
+      appendHighlightedSnippet(p, `${start ? '…' : ''}${snippet}${start + 400 < row.content.length ? '…' : ''}`, state.historyQuery);
+      article.append(p, action('在此处打开手账', () => selectConversation(row.conversation_id, row.id)));
+      groupCard.append(article);
+    }
+    list.append(groupCard);
+  }
+}
+
+async function searchHistory(append = false) {
+  if (!append) {
+    state.historyQuery = $('history-query').value.trim();
+    state.historyOffset = 0;
+    state.historyItems = [];
+    $('history-results').replaceChildren();
+  }
+  if (!state.historyQuery) return;
+  const data = await api(`/console/api/search?${new URLSearchParams({ q: state.historyQuery, offset: state.historyOffset })}`);
+  state.historyItems = append ? [...state.historyItems, ...data.items] : data.items;
+  state.historyOffset += data.items.length;
+  renderHistoryResults();
+  $('more-history').hidden = !data.has_more;
+}
+
+function tableRow(values) {
+  const row = node('tr');
+  for (const value of values) row.append(node('td', String(value)));
+  return row;
+}
+
+function renderUsageCharts(data) {
+  const host = $('usage-charts');
+  if (!host || typeof host.replaceChildren !== 'function' || typeof document.createElementNS !== 'function') return;
+  host.replaceChildren();
+
+  // 1. 每日炉温 (Daily Stacked Bar Chart)
+  const dailyRows = (Array.isArray(data.daily) && data.daily.length) ? data.daily.slice(-14) : [];
+  const dailyCard = node('div', null, 'chart-card');
+  dailyCard.append(
+    node('h3', '每日炉温 · Token 消耗趋势'),
+    node('p', '琥珀色为输入 token，朱砂色为输出 token；虚线顶边表示当日存在中断调用。')
+  );
+  const svg1 = svgNode('svg', { viewBox: '0 0 360 150', class: 'chart-svg', role: 'img', 'aria-label': '每日 token 堆叠柱状图' });
+  svg1.append(svgNode('line', { x1: 24, y1: 124, x2: 348, y2: 124, stroke: '#cfb499', 'stroke-width': 1 }));
+  if (!dailyRows.length) {
+    const emptyTxt = svgNode('text', { x: 180, y: 74, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 12 });
+    emptyTxt.textContent = '暂无按日统计数据';
+    svg1.append(emptyTxt);
+  } else {
+    const maxTotal = Math.max(1, ...dailyRows.map(r => (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0)));
+    const barW = Math.min(20, Math.max(8, Math.floor(290 / dailyRows.length) - 4));
+    dailyRows.forEach((r, idx) => {
+      const inp = Number(r.input_tokens) || 0;
+      const out = Number(r.output_tokens) || 0;
+      const hIn = Math.round((inp / maxTotal) * 96);
+      const hOut = Math.round((out / maxTotal) * 96);
+      const x = 32 + idx * (barW + 5);
+      const yIn = 124 - hIn;
+      const yOut = yIn - hOut;
+      const rectIn = svgNode('rect', { x, y: yIn, width: barW, height: Math.max(2, hIn), rx: 2, fill: '#d9822b' });
+      const rectOut = svgNode('rect', {
+        x,
+        y: yOut,
+        width: barW,
+        height: Math.max(0, hOut),
+        rx: 2,
+        fill: '#c4512d',
+        ...(r.incomplete_calls ? { stroke: '#a82e1e', 'stroke-dasharray': '2,1' } : {})
+      });
+      const lbl = svgNode('text', { x: x + barW / 2, y: 138, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 8 });
+      lbl.textContent = String(r.date || '').slice(5);
+      svg1.append(rectIn, rectOut, lbl);
+    });
+  }
+  dailyCard.append(svg1);
+  host.append(dailyCard);
+
+  // 2. 生成速度曲线 (Recent Token/s Line & Scatter)
+  const measured = (data.recent || [])
+    .filter(r => r.output_tokens != null && r.eval_duration > 0)
+    .slice(0, 15)
+    .reverse();
+  const speedCard = node('div', null, 'chart-card');
+  speedCard.append(
+    node('h3', '输出流速 · 最近调用生成速度'),
+    node('p', '最近 15 次已计量调用的生成速度（token/s）与均值基准线。')
+  );
+  const svg2 = svgNode('svg', { viewBox: '0 0 360 150', class: 'chart-svg', role: 'img', 'aria-label': '生成速度折线图' });
+  svg2.append(svgNode('line', { x1: 24, y1: 124, x2: 348, y2: 124, stroke: '#cfb499', 'stroke-width': 1 }));
+  if (!measured.length) {
+    const emptyTxt = svgNode('text', { x: 180, y: 74, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 12 });
+    emptyTxt.textContent = '暂无已计量的速度样本';
+    svg2.append(emptyTxt);
+  } else {
+    const speeds = measured.map(r => (r.output_tokens * 1e9) / r.eval_duration);
+    const maxS = Math.max(10, ...speeds);
+    const avgS = speeds.reduce((a, b) => a + b, 0) / speeds.length;
+    const avgY = 120 - Math.round((avgS / maxS) * 92);
+    svg2.append(svgNode('line', { x1: 28, y1: avgY, x2: 340, y2: avgY, stroke: '#7a2e4d', 'stroke-dasharray': '4,3', 'stroke-width': 1 }));
+    const avgLabel = svgNode('text', { x: 342, y: Math.max(14, avgY - 4), 'text-anchor': 'end', fill: '#7a2e4d', 'font-size': 9 });
+    avgLabel.textContent = `均值 ${avgS.toFixed(1)} t/s`;
+    svg2.append(avgLabel);
+    const stepX = measured.length > 1 ? 300 / (measured.length - 1) : 0;
+    const pts = speeds.map((s, i) => `${32 + Math.round(i * stepX)},${120 - Math.round((s / maxS) * 92)}`);
+    if (pts.length > 1) {
+      svg2.append(svgNode('polyline', { fill: 'none', stroke: '#d96b27', 'stroke-width': 2, points: pts.join(' ') }));
+    }
+    speeds.forEach((s, i) => {
+      const cx = 32 + Math.round(i * stepX);
+      const cy = 120 - Math.round((s / maxS) * 92);
+      svg2.append(svgNode('circle', { cx, cy, r: 3.5, fill: '#c4512d', stroke: '#fffdf9', 'stroke-width': 1.2 }));
+    });
+  }
+  speedCard.append(svg2);
+  host.append(speedCard);
+}
+
+async function loadUsage() {
+  const current = $('usage-scope').value === 'current';
+  if (current && !state.selected) throw new Error('请先在对话页选中一段对话。');
+  const params = new URLSearchParams({ period: $('usage-period').value });
+  if (current) params.set('conversation_id', state.selected.id);
+  const data = await api(`/console/api/usage?${params}`), summary = $('usage-summary');
+  summary.replaceChildren();
+  for (const [label, key] of [['调用次数', 'calls'], ['输入 token', 'input_tokens'], ['输出 token', 'output_tokens'], ['不完整调用', 'incomplete_calls']]) {
+    const n = node('span', label);
+    n.append(node('strong', fmt(data.total[key] || 0)));
+    summary.append(n);
+  }
+  renderUsageCharts(data);
+  $('usage-groups').replaceChildren();
+  for (const row of data.groups) {
+    $('usage-groups').append(tableRow([row.model, names[row.purpose] || row.purpose, fmt(row.calls), fmt(row.input_tokens), fmt(row.output_tokens), fmt(row.incomplete_calls || 0)]));
+  }
+  if (!data.groups.length) {
+    const row = tableRow(['还没有用量记录。完成一次普通对话后，这里会显示统计。']);
+    row.firstChild.colSpan = 6;
+    $('usage-groups').append(row);
+  }
+  $('usage-recent').replaceChildren();
+  for (const row of data.recent) {
+    const speed = row.output_tokens != null && row.eval_duration > 0 ? `${((row.output_tokens * 1e9) / row.eval_duration).toFixed(1)} token/s` : '未知';
+    $('usage-recent').append(tableRow([date(row.created_at), names[row.purpose] || row.purpose, fmt(row.input_tokens), fmt(row.output_tokens), speed, row.status === 'measured' ? '已计数' : '不完整']));
+  }
+}
+
+function renderStatusTopology(data) {
+  const host = $('status-topology');
+  if (!host || typeof host.replaceChildren !== 'function' || typeof document.createElementNS !== 'function') return;
+  host.replaceChildren();
+  const okOllama = !!data.ollama?.reachable;
+  const svg = svgNode('svg', { viewBox: '0 0 680 120', class: 'chart-svg', role: 'img', 'aria-label': 'Glossa 本机连接拓扑图' });
+
+  // Connecting lines
+  svg.append(
+    svgNode('line', { x1: 175, y1: 60, x2: 265, y2: 60, stroke: '#1f6b47', 'stroke-width': 2.5 }),
+    svgNode('line', {
+      x1: 415,
+      y1: 60,
+      x2: 505,
+      y2: 60,
+      stroke: okOllama ? '#1f6b47' : '#a82e1e',
+      'stroke-width': 2.5,
+      ...(okOllama ? {} : { 'stroke-dasharray': '5,4' })
+    })
+  );
+
+  // Latency & request badges on links
+  const link1 = svgNode('text', { x: 220, y: 48, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 10 });
+  link1.textContent = `活跃请求: ${fmt(data.active_requests)}`;
+  const link2 = svgNode('text', { x: 460, y: 48, 'text-anchor': 'middle', fill: okOllama ? '#1f6b47' : '#a82e1e', 'font-size': 10 });
+  link2.textContent = okOllama ? `${data.ollama_latency_ms || 1} ms 连通` : '未连通';
+  svg.append(link1, link2);
+
+  const boxes = [
+    { x: 25, title: '桌面端与档案馆', sub: state.rows.find(n => n.id === state.active)?.title || '本机手账会话', color: '#7a2e4d' },
+    { x: 265, title: 'Glossa 本地核心', sub: '127.0.0.1:8765 · 在线', color: '#d96b27' },
+    { x: 505, title: 'Ollama 推理引擎', sub: okOllama ? (data.model || '已就绪') : '请检查 Ollama 服务', color: okOllama ? '#1f6b47' : '#a82e1e' }
+  ];
+  for (const b of boxes) {
+    svg.append(svgNode('rect', { x: b.x, y: 26, width: 150, height: 68, rx: 12, fill: '#fffdf9', stroke: b.color, 'stroke-width': 1.8 }));
+    const t1 = svgNode('text', { x: b.x + 75, y: 53, 'text-anchor': 'middle', fill: '#2c1e16', 'font-size': 12, 'font-weight': 'bold' });
+    t1.textContent = b.title;
+    const t2 = svgNode('text', { x: b.x + 75, y: 74, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 10 });
+    t2.textContent = String(b.sub).slice(0, 18);
+    svg.append(t1, t2);
+  }
+  host.append(svg);
+}
+
+async function loadStatus() {
+  const data = await api('/console/api/status');
+  connection(true, data.temporary ? '临时会话中' : '本机服务已连接');
+  syncConsoleMaterial(data.mode || 'normal', !!data.temporary);
+  if (data.temporary) {
+    $('status-topology')?.replaceChildren?.();
+    $('status-details').replaceChildren(node('p', '请先退出临时会话，再查看普通对话的管理数据。'));
+    return;
+  }
+  state.active = data.active_conversation_id;
+  renderStatusTopology(data);
+  const details = $('status-details');
+  details.replaceChildren();
+  const rows = [
+    ['Glossa 后端', '已连接'],
+    ['Ollama', data.ollama.reachable ? `可连接（探测耗时 ${data.ollama_latency_ms || 1} ms）` : '无法连接，请检查 Ollama'],
+    ['对话模型', data.model],
+    ['正在执行的请求', fmt(data.active_requests)],
+    ['所需模型', data.ollama.missing_required.length ? '缺少：' + data.ollama.missing_required.join('、') : '已安装'],
+    ['桌面会话', state.rows.find(n => n.id === state.active)?.title || '已选择']
+  ];
+  for (const [label, value] of rows) {
+    const pair = node('div');
+    pair.append(node('dt', label), node('dd', value));
+    details.append(pair);
+  }
+}
+
+/* Command Palette (Ctrl+K) */
+function openPalette() {
+  const backdrop = $('command-palette');
+  if (!backdrop) return;
+  backdrop.hidden = false;
+  const input = $('palette-input');
+  if (input) {
+    input.value = '';
+    input.focus();
+  }
+  renderPaletteItems('');
+}
+
+function closePalette() {
+  const backdrop = $('command-palette');
+  if (backdrop) backdrop.hidden = true;
+}
+
+function renderPaletteItems(query) {
+  const list = $('palette-list');
+  if (!list || typeof list.replaceChildren !== 'function') return;
+  list.replaceChildren();
+  const q = String(query || '').trim().toLocaleLowerCase();
+  const commands = [
+    { label: '＋ 新建空白手账对话', hint: '命令', run: () => newConversation() },
+    { label: '📖 切换到：对话卡片匣', hint: '视图', run: () => showView('conversations') },
+    { label: '🔖 切换到：共享记忆手账', hint: '视图', run: () => showView('memory') },
+    { label: '🔍 切换到：历史检索柜', hint: '视图', run: () => showView('history') },
+    { label: '📊 切换到：炉温与用量统计', hint: '视图', run: () => showView('usage') },
+    { label: '🕯 切换到：炉台运行状态', hint: '视图', run: () => showView('status') },
+    { label: '☀️ 纸面材质：日间纸面 (Daylight)', hint: '外观', run: () => syncConsoleMaterial('normal', false) },
+    { label: '🏮 纸面材质：灯下纸面 (Lamplit)', hint: '外观', run: () => syncConsoleMaterial('serious', false) }
+  ];
+  const convItems = state.rows.map(r => ({
+    label: `${r.pinned ? '🌺 ' : ''}${r.title}`,
+    hint: `${Math.ceil((r.message_count || 0) / 2)} 轮手账`,
+    run: () => selectConversation(r.id)
+  }));
+  state.paletteItems = [...convItems, ...commands].filter(item => !q || item.label.toLocaleLowerCase().includes(q));
+  state.paletteIndex = 0;
+  state.paletteItems.slice(0, 12).forEach((item, idx) => {
+    const btn = node('button', null, `palette-item${idx === 0 ? ' active' : ''}`);
+    btn.type = 'button';
+    btn.append(node('span', item.label), node('small', item.hint));
+    btn.addEventListener('click', () => {
+      closePalette();
+      run(item.run)();
+    });
+    list.append(btn);
+  });
+}
+
+async function boot() {
+  const data = await api('/console/api/bootstrap');
+  state.active = data.active_conversation_id;
+  state.limits = data.limits;
+  state.rows = data.conversations;
+  connection(true);
+  renderList();
+  await selectConversation(state.active);
+}
+
+document.querySelectorAll('[data-view]').forEach(n => n.addEventListener('click', run(() => showView(n.dataset.view))));
+document.querySelectorAll('[data-memory]').forEach(n => n.addEventListener('click', run(async () => {
+  if (state.memoryDirty && !confirm('放弃尚未保存的记忆修改？')) return;
+  state.memoryType = n.dataset.memory;
+  await loadMemory();
+})));
+$('new-conversation').addEventListener('click', run(newConversation));
+$('more-conversations').addEventListener('click', run(() => loadList(true)));
+$('archived-filter').addEventListener('change', run(() => loadList()));
+let queryTimer;
+$('conversation-query').addEventListener('input', () => {
+  clearTimeout(queryTimer);
+  queryTimer = setTimeout(run(() => loadList()), 250);
+});
+$('back-list').addEventListener('click', () => $('view-conversations').classList.remove('has-selection'));
+$('details-toggle').addEventListener('click', () => {
+  const open = $('conversation-details').hidden;
+  $('conversation-details').hidden = !open;
+  $('details-toggle').setAttribute('aria-expanded', String(open));
+});
+$('rename-conversation').addEventListener('click', run(() => editConversation({ title: $('conversation-title').value })));
+$('pin-conversation').addEventListener('change', run(() => editConversation({ pinned: $('pin-conversation').checked })));
+$('memory-enabled').addEventListener('change', run(() => editConversation({ memory_enabled: $('memory-enabled').checked })));
+$('archive-conversation').addEventListener('click', run(() => editConversation({ archived: !state.selected.archived })));
+$('activate-conversation').addEventListener('click', run(async () => {
+  await api(`/console/api/conversations/${encodeURIComponent(state.selected.id)}/activate`, { method: 'POST' });
+  await loadList();
+  await selectConversation(state.selected.id);
+}));
+$('chat-mode').addEventListener('change', () => syncConsoleMaterial($('chat-mode').value, false));
+$('chat-form').addEventListener('submit', sendChat);
+$('chat-input').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!$('send-chat').disabled) $('chat-form').requestSubmit();
+  }
+});
+$('stop-chat').addEventListener('click', run(stopChat));
+$('memory-editor').addEventListener('input', () => {
+  memoryCount();
+  $('memory-state').textContent = state.memoryDirty ? '尚未保存' : '已载入';
+});
+$('save-memory').addEventListener('click', run(saveMemory));
+$('reload-memory').addEventListener('click', run(async () => {
+  if (!state.memoryDirty || confirm('重新载入会放弃尚未保存的修改。继续？')) await loadMemory();
+}));
+$('history-form').addEventListener('submit', run(event => {
+  event.preventDefault();
+  return searchHistory();
+}));
+$('history-role-filter')?.addEventListener?.('change', () => renderHistoryResults());
+$('more-history').addEventListener('click', run(() => searchHistory(true)));
+$('refresh-usage').addEventListener('click', run(loadUsage));
+$('usage-period').addEventListener('change', run(loadUsage));
+$('usage-scope').addEventListener('change', run(loadUsage));
+$('refresh-status').addEventListener('click', run(loadStatus));
+$('reconnect').addEventListener('click', () => location.assign('/console'));
+$('open-palette')?.addEventListener?.('click', openPalette);
+$('close-palette')?.addEventListener?.('click', closePalette);
+$('palette-input')?.addEventListener?.('input', e => renderPaletteItems(e.target.value));
+window.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    const backdrop = $('command-palette');
+    if (backdrop?.hidden) openPalette();
+    else closePalette();
+  } else if (event.key === 'Escape' && !$('command-palette')?.hidden) {
+    closePalette();
+  }
+});
+window.addEventListener('beforeunload', event => {
+  if (state.memoryDirty) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+setInterval(async () => {
+  if (document.hidden) return;
+  try {
+    if (state.view === 'status') await loadStatus();
+    else {
+      const data = await api('/console/api/status');
+      connection(true, data.temporary ? '临时会话中' : '本机服务已连接');
+      if (data.active_conversation_id && data.active_conversation_id !== state.active) {
+        state.active = data.active_conversation_id;
+        await loadList();
+      }
+      if (!data.temporary && state.view === 'conversations' && state.selected && !state.pending) {
+        const cid = state.selected.id, selected = await api(`/console/api/conversations/${encodeURIComponent(cid)}`);
+        if (state.selected?.id === cid) {
+          const finished = state.selected.busy && !selected.busy;
+          state.selected.busy = selected.busy;
+          updateComposer();
+          if (finished) await loadMessages();
+        }
+      }
+    }
+  } catch (error) {
+    connection(false);
+  }
+}, 15000);
+run(boot)();

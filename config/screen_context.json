@@ -1,0 +1,13 @@
+{
+  "screen_context": {
+    "enabled": true,
+    "capture_mode": "active_window_first",
+    "cache_seconds": 10,
+    "save_debug_screenshot": false,
+    "ocr_engine": "auto",
+    "max_ocr_chars": 4000,
+    "max_summary_chars": 1200,
+    "vision_enabled": true,
+    "max_vision_chars": 900
+  }
+}

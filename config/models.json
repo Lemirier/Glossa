@@ -1,0 +1,52 @@
+{
+  "default_mode": "medium",
+  "serious_mode": "large",
+  "fallback_order": ["large", "medium"],
+  "models": {
+    "medium": {
+      "label": "27B 低拒答 · 直答",
+      "provider": "ollama",
+      "model_name": "huihui_ai/Qwen3.8-abliterated:27b-q3_K",
+      "base_url": "http://localhost:11434",
+      "timeout": 90,
+      "context_length": 32768,
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "presence_penalty": 1.0,
+      "max_tokens": 4096,
+      "repeat_penalty": 1.05,
+      "repeat_last_n": 128,
+      "thinking": false,
+      "auto_thinking": "low"
+    },
+    "large": {
+      "label": "27B 低拒答 · 思考",
+      "provider": "ollama",
+      "model_name": "huihui_ai/Qwen3.8-abliterated:27b-q3_K",
+      "base_url": "http://localhost:11434",
+      "timeout": 180,
+      "context_length": 32768,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "max_tokens": 16384,
+      "repeat_penalty": 1.0,
+      "repeat_last_n": 256,
+      "thinking": "medium"
+    },
+    "vision": {
+      "label": "27B 识图",
+      "provider": "ollama",
+      "model_name": "huihui_ai/Qwen3.8-abliterated:27b-q3_K",
+      "base_url": "http://localhost:11434",
+      "timeout": 90,
+      "context_length": 32768,
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "top_k": 20,
+      "max_tokens": 700,
+      "thinking": false
+    }
+  }
+}

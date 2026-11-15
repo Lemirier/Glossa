@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-11T06:24:00.000Z",
+  "title": "Design System: Glossa · 余烬手账 (Ember Ledger)",
+  "sourceTokens": "design/tokens.json",
+  "materials": ["daylight", "lamplit", "carbon"],
+  "extensions": {
+    "colorMeta": {
+      "bg": {
+        "role": "neutral",
+        "displayName": "日间羊皮纸底面",
+        "hex": "#faf5ee"
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "手账内页表面",
+        "hex": "#f2e8dc"
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "抬升卡片表面",
+        "hex": "#e8dac9"
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "装订分隔线",
+        "hex": "#dccab6"
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "浓褐墨水正文",
+        "hex": "#2c1e16"
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "浅褐批注辅文",
+        "hex": "#785f4e"
+      },
+      "accent": {
+        "role": "primary",
+        "displayName": "余烬橙重点",
+        "hex": "#d96b27"
+      },
+      "on-accent": {
+        "role": "primary",
+        "displayName": "暖白按钮文字",
+        "hex": "#fffaf5"
+      },
+      "danger": {
+        "role": "status",
+        "displayName": "朱砂红警示",
+        "hex": "#a82e1e"
+      },
+      "success": {
+        "role": "status",
+        "displayName": "秘林绿完成态",
+        "hex": "#1f6b47"
+      }
+    }
+  },
+  "narrative": {
+    "northStar": "余烬手账 Ember Ledger —— 魔女的木夹活页记录板与小火灵的炉火微光",
+    "overview": "桌面端与浏览器控制台共享单源令牌 design/tokens.json，支持日间纸面（daylight）、灯下纸面（lamplit）与复写纸（carbon）三态自动切换。"
+  }
+}

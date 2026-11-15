@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "root": "D:\\AI\\Glossa工作区",
+  "code_directory": "Glossa的代码",
+  "project_directory": "Glossa的项目",
+  "max_file_chars": 500000,
+  "max_files_per_operation": 32,
+  "max_list_entries": 120
+}

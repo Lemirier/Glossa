@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN" data-material="daylight">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Glossa 管理控制台 · 余烬手账档案馆</title>
+  <link rel="stylesheet" href="/console/assets/tokens.css">
+  <link rel="stylesheet" href="/console/assets/style.css">
+  <script defer src="/console/assets/app.js"></script>
+</head>
+<body>
+  <!--
+  THESIS: 余烬手账（Ember Ledger）——把不同话题保留在独立手账卷宗中，明确区分浏览档案与切换桌面 Glossa 当前会话。
+  OWN-WORLD: 继承 Glossa 魔女帽李紫、火精余烬橙、温润羊皮纸与朱砂批注线，零外部字体与网络依赖。
+  STORY: 翻阅手账卡片、继续炉边交谈、对照修订共享记忆、直观查看炉温用量与本机拓扑。
+  -->
+  <header class="topbar">
+    <a class="brand" href="/console">
+      <svg class="brand-crest" viewBox="0 0 28 28" aria-hidden="true">
+        <path class="crest-hat" d="M3 21L25 21L19 18L15.5 5L10 18Z"/>
+        <circle class="crest-flame" cx="20.5" cy="9.5" r="3.2"/>
+      </svg>
+      Glossa <span>手账档案馆</span>
+    </a>
+    <div class="topbar-actions">
+      <button id="open-palette" type="button" class="palette-trigger" title="快速跳转与检索 (Ctrl+K)">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.2"/><path d="m12.5 12.5 4.2 4.2"/></svg>
+        <span>速查手账…</span>
+        <kbd>Ctrl+K</kbd>
+      </button>
+      <div class="companion-StatusBadge" title="桌面伙伴与火精状态">
+        <img id="topbar-avatar" src="/console/assets/img/glossa_idle.webp" alt="Glossa" width="28" height="28">
+        <img id="topbar-spirit" src="/console/assets/img/fire_spirit.webp" alt="火精" width="20" height="20">
+      </div>
+      <div class="connection">
+        <span id="connection" role="status">正在连接…</span>
+        <button id="reconnect" class="quiet" hidden>重新连接</button>
+      </div>
+    </div>
+  </header>
+  <div id="notice" class="notice" role="alert" hidden></div>
+  <div class="shell">
+    <aside class="navigation">
+      <nav aria-label="控制台导航">
+        <button data-view="conversations" class="nav-item selected" title="对话卷宗">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v12H9l-5 4V4Z"/></svg>
+          <span>对话</span>
+        </button>
+        <button data-view="memory" class="nav-item" title="共享记忆">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5V3Zm4 5h6m-6 4h6m-6 4h4"/></svg>
+          <span>记忆</span>
+        </button>
+        <button data-view="history" class="nav-item" title="历史检索">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>
+          <span>历史检索</span>
+        </button>
+        <button data-view="usage" class="nav-item" title="炉温与用量统计">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V4m0 16h17M9 16V9m5 7V5m5 11v-4"/></svg>
+          <span>用量统计</span>
+        </button>
+        <button data-view="status" class="nav-item" title="炉台运行状态">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+          <span>运行状态</span>
+        </button>
+      </nav>
+      <p class="local-note">本机手账<br>数据仅存此电脑</p>
+    </aside>
+    <main id="main" tabindex="-1">
+      <section id="view-conversations" class="view conversation-view">
+        <aside id="conversation-list" class="conversation-list">
+          <div class="list-heading">
+            <div>
+              <span class="eyebrow">INDEX DRAWER</span>
+              <h1>对话卡片匣</h1>
+            </div>
+            <button id="new-conversation" class="primary compact">＋ 新建手账</button>
+          </div>
+          <label class="sr-only" for="conversation-query">搜索对话标题</label>
+          <input id="conversation-query" type="search" placeholder="筛选手账标题…">
+          <label class="check filter"><input id="archived-filter" type="checkbox">显示封存归档卷</label>
+          <div id="conversation-items" class="conversation-items" aria-label="对话列表"></div>
+          <button id="more-conversations" class="quiet" hidden>加载更多对话</button>
+        </aside>
+        <div class="chat-area">
+          <header class="chat-heading">
+            <button id="back-list" class="quiet mobile-only">← 卡片匣</button>
+            <div class="chat-title">
+              <h2 id="chat-title">选择一段对话</h2>
+              <p id="chat-subtitle">每册手账保留独立上下文，共享长期记忆。</p>
+            </div>
+            <div class="chat-heading-actions">
+              <button id="details-toggle" class="secondary compact" aria-expanded="false" disabled>卷宗设置</button>
+            </div>
+          </header>
+          <div id="conversation-details" class="details" hidden>
+            <div class="detail-row">
+              <label for="conversation-title">手账标题</label>
+              <input id="conversation-title" maxlength="100">
+              <button id="rename-conversation" class="secondary">保存标题</button>
+            </div>
+            <div class="detail-actions">
+              <label class="check"><input id="pin-conversation" type="checkbox">梅花签置顶</label>
+              <label class="check"><input id="memory-enabled" type="checkbox">允许提取长期记忆</label>
+              <button id="activate-conversation" class="secondary">🔥 在桌面继续</button>
+              <a id="export-conversation" class="button secondary" download>导出 Markdown</a>
+              <button id="archive-conversation" class="quiet">归档</button>
+            </div>
+            <p id="conversation-detail-note" class="muted">翻阅手账不会打断桌面会话；点击「在桌面继续」会将桌面 Glossa 切换到本册手账。</p>
+          </div>
+          <div id="messages" class="messages" aria-label="聊天记录">
+            <div class="empty">
+              <img class="empty-illustration" src="/console/assets/img/glossa_idle.webp" alt="" width="96" height="96">
+              <h3>把不同的话题，留在各自的手账卷宗里。</h3>
+              <p>从左侧卡片匣挑选一册继续书写，或新建一册空白手账。</p>
+            </div>
+          </div>
+          <div class="composer">
+            <form id="chat-form">
+              <label class="sr-only" for="chat-input">发送给 Glossa 的消息</label>
+              <textarea id="chat-input" rows="3" maxlength="120000" placeholder="在手账上继续书写…" disabled></textarea>
+              <div class="composer-tools">
+                <label for="chat-mode">火候模式</label>
+                <select id="chat-mode">
+                  <option value="normal">普通 · 日间纸面</option>
+                  <option value="serious">认真 · 灯下纸面</option>
+                </select>
+                <span class="composer-hint">Enter 落笔发送 · Shift+Enter 换行</span>
+                <button id="stop-chat" type="button" class="secondary" hidden>停止生成</button>
+                <button id="send-chat" type="submit" class="primary" disabled>落笔发送 ↑</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-memory" class="view page" hidden>
+        <header class="page-heading">
+          <span class="eyebrow">SHARED LEDGER MEMORY</span>
+          <h1>记忆手账</h1>
+          <p>查看与修订 Glossa 在所有普通对话间共享的长期摘要与核心人设。右侧实时对照本次批改差异。</p>
+        </header>
+        <div class="tabs" role="group" aria-label="记忆类型">
+          <button data-memory="long" class="selected">长期记忆（自动提炼）</button>
+          <button data-memory="core">核心记忆（稳定人设）</button>
+        </div>
+        <p id="memory-description" class="muted"></p>
+        <div class="memory-split">
+          <div class="memory-pane">
+            <div class="pane-header">
+              <label id="memory-label" for="memory-editor">长期记忆内容</label>
+              <div class="quota-meter" aria-hidden="true"><div id="memory-quota-fill" class="quota-fill"></div></div>
+            </div>
+            <textarea id="memory-editor" class="memory-editor" spellcheck="false"></textarea>
+          </div>
+          <div class="memory-pane diff-pane">
+            <div class="pane-header">
+              <span class="pane-title">修订对照（相对已存版本）</span>
+              <span id="memory-diff-badge" class="diff-badge">无改动</span>
+            </div>
+            <div id="memory-diff" class="memory-diff" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="editor-footer">
+          <span id="memory-count" class="muted"></span>
+          <span id="memory-state" role="status"></span>
+          <button id="reload-memory" class="secondary">重新载入</button>
+          <button id="save-memory" class="primary">盖章保存记忆</button>
+        </div>
+        <p class="footnote">修改只影响之后发起的对话。临时会话（复写纸模式）既不读取也不写入这些记忆。</p>
+      </section>
+
+      <section id="view-history" class="view page" hidden>
+        <header class="page-heading">
+          <span class="eyebrow">ARCHIVE SEARCH CABINET</span>
+          <h1>历史检索柜</h1>
+          <p>在所有本地保存的手账卷宗中检索原话（含已归档卷宗），支持按角色筛选。</p>
+        </header>
+        <form id="history-form" class="search-form">
+          <label class="sr-only" for="history-query">搜索历史消息</label>
+          <input id="history-query" type="search" maxlength="200" placeholder="输入关键词查找往期手账记录…" required>
+          <select id="history-role-filter" aria-label="发言者筛选">
+            <option value="all">全部角色</option>
+            <option value="assistant">仅 Glossa</option>
+            <option value="user">仅我</option>
+          </select>
+          <button class="primary">检索手账</button>
+        </form>
+        <div id="history-results" class="search-results">
+          <div class="empty-card">
+            <img class="empty-illustration" src="/console/assets/img/fire_spirit.webp" alt="" width="68" height="68">
+            <p class="empty-text">输入关键词，火精会替你翻阅过往的每一页手账。</p>
+          </div>
+        </div>
+        <button id="more-history" class="secondary" hidden>加载更多结果</button>
+      </section>
+
+      <section id="view-usage" class="view page" hidden>
+        <header class="page-heading">
+          <span class="eyebrow">HEARTH TELEMETRY</span>
+          <h1>炉温与用量统计</h1>
+          <p>按模型调用计数，包含对话重试、屏幕识图与后台记忆总结。</p>
+        </header>
+        <div class="toolbar">
+          <label for="usage-period">时间</label>
+          <select id="usage-period">
+            <option value="all">全部时间</option>
+            <option value="today">今天</option>
+            <option value="month">本月</option>
+          </select>
+          <label for="usage-scope">范围</label>
+          <select id="usage-scope">
+            <option value="all">所有对话与后台任务</option>
+            <option value="current">当前选中的对话</option>
+          </select>
+          <button id="refresh-usage" class="secondary">刷新统计</button>
+        </div>
+        <div id="usage-summary" class="usage-summary"></div>
+        <div id="usage-charts" class="usage-charts" aria-label="用量可视化图表"></div>
+        <h2>按模型与用途</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>模型</th><th>用途</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>不完整</th></tr></thead>
+            <tbody id="usage-groups"></tbody>
+          </table>
+        </div>
+        <h2>最近调用明细</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>用途</th><th>输入</th><th>输出</th><th>生成速度</th><th>统计状态</th></tr></thead>
+            <tbody id="usage-recent"></tbody>
+          </table>
+        </div>
+        <p class="footnote">旧记录没有 token 统计。中断且未收到最终计数的调用显示为不完整；累计输入包含重复发送的历史，不等于上下文占用。临时会话不保存用量。</p>
+      </section>
+
+      <section id="view-status" class="view page" hidden>
+        <header class="page-heading">
+          <span class="eyebrow">HEARTH TOPOLOGY</span>
+          <h1>炉台运行状态</h1>
+          <p>检查桌面端、本地核心服务（127.0.0.1:8765）与 Ollama 推理引擎的实时连通拓扑。</p>
+        </header>
+        <button id="refresh-status" class="secondary">刷新状态</button>
+        <div id="status-topology" class="status-topology" aria-label="本机服务连接拓扑图"></div>
+        <dl id="status-details" class="status-details"></dl>
+        <p class="footnote">关闭这个浏览器页面不会退出 Glossa。退出桌面 Glossa 时，本机后端和 Ollama 会一起关闭。</p>
+      </section>
+    </main>
+  </div>
+
+  <div id="command-palette" class="palette-backdrop" role="dialog" aria-modal="true" aria-label="快速跳转面板" hidden>
+    <div class="palette-modal">
+      <div class="palette-input-row">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.2"/><path d="m12.5 12.5 4.2 4.2"/></svg>
+        <input id="palette-input" type="search" placeholder="输入对话标题或命令（如：新建、记忆、状态、灯下纸面）…" autocomplete="off">
+        <button id="close-palette" type="button" class="quiet compact">Esc</button>
+      </div>
+      <div id="palette-list" class="palette-list" role="listbox"></div>
+    </div>
+  </div>
+</body>
+</html>

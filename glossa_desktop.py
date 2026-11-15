@@ -1,0 +1,3498 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from contextvars import copy_context
+from collections import deque
+from pathlib import Path
+
+import requests
+from app_logging import configure_logging, get_logger
+from api_auth import api_headers
+from attachments import (
+    SUPPORTED_FILE_DIALOG_FILTER,
+    AttachmentBatchError,
+    inspect_attachment_sources,
+)
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal, QUrl
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QRadialGradient,
+    QSyntaxHighlighter,
+    QTextCharFormat,
+    QTextCursor,
+    QTextOption,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from glossa_renderer import (
+    BASE_DIR,
+    GlossaAssets,
+    GlossaRenderer,
+    GlossaRenderState,
+)
+from glossa_frontend import ConversationChrome, GlossaFocusPanel, model_size_label
+from glossa_motion import DampedSpring
+from glossa_paint import LedgerSheetPainter
+from glossa_theme import (
+    get_palette,
+    parse_qcolor,
+    qss,
+    resolve_material,
+    rich_text_style,
+)
+from glossa_ui_state import OverlayAnchor, UiState
+from global_hotkey import GlobalHotkey, HotkeyState
+from identity import DISPLAY_NAME, WINDOW_TITLE
+from rich_text import PROSE_FAMILIES, RichTextStyle, render_into, clear_render_caches
+from temporary_session import private_logs, privacy_active
+from designated_workspace import (
+    clear_designated_workspace,
+    designated_workspace_status,
+    set_designated_workspace,
+)
+from turn_store import TurnStore
+
+configure_logging("desktop")
+LOGGER = get_logger(__name__)
+
+
+API_URL = "http://127.0.0.1:8765/chat"
+API_STREAM_URL = "http://127.0.0.1:8765/chat/stream"
+CANCEL_URL = "http://127.0.0.1:8765/chat/cancel"
+MODE_URL = "http://127.0.0.1:8765/mode"
+VISION_MODE_URL = "http://127.0.0.1:8765/vision_mode"
+HEALTH_URL = "http://127.0.0.1:8765/health"
+MEMORY_URL = "http://127.0.0.1:8765/memory"
+CORE_MEMORY_URL = "http://127.0.0.1:8765/core-memory"
+SESSION_URL = "http://127.0.0.1:8765/session"
+SHUTDOWN_EVENT_NAME = "Local\\GlossaShutdownRequested"
+# (connect timeout, read timeout). Connecting to the local API still fails fast,
+# but an established generation stream has no read deadline.  The user owns the
+# lifetime of a long-thinking request through the delayed manual pause control.
+REQUEST_TIMEOUT = (8, None)
+REQUEST_STATUS_INTERVAL_MS = 30_000
+ELAPSED_STATUS_INTERVAL_MS = 250
+HEALTH_POLL_INTERVAL_MS = 60_000
+MODE_REQUEST_TIMEOUT = 8
+ICON_PATH = BASE_DIR / "glossa_desktop_icon.ico"
+SPEECH_FRAME_PATH = BASE_DIR / "assets" / "glossa_speech_frame.png"
+def signal_full_shutdown() -> None:
+    if os.environ.get("GLOSSA_DISABLE_GLOBAL_SHUTDOWN_SIGNAL", "").strip().casefold() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return
+    if sys.platform != "win32":
+        return
+
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenEventW.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        kernel32.SetEvent.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        handle = kernel32.OpenEventW(0x0002, False, SHUTDOWN_EVENT_NAME)
+        if not handle:
+            return
+        try:
+            kernel32.SetEvent(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        LOGGER.exception("shutdown_signal_failed")
+
+
+class ReplyBridge(QObject):
+    session_result = Signal(object)
+    finished = Signal(object)
+    progress = Signal(object)
+    mode_changed = Signal(str, str, str, str, bool, str)
+    mode_result = Signal(object)
+    vision_mode_changed = Signal(bool, bool, str)
+    vision_mode_result = Signal(object)
+    health_changed = Signal(bool, str)
+    memory_loaded = Signal(object)
+    memory_saved = Signal(object)
+    core_memory_loaded = Signal(object)
+    core_memory_saved = Signal(object)
+
+
+class BubbleTextEdit(QTextEdit):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.scroll_enabled = False
+
+    def wheelEvent(self, event):
+        if not self.scroll_enabled:
+            self.verticalScrollBar().setValue(0)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class GlossaBubble(QWidget):
+    BUBBLE_WIDTH = 500
+    MIN_BUBBLE_WIDTH = 320
+    MAX_LINES = 14
+    DEFAULT_MAX_PANEL_HEIGHT = 430
+    FRAME_WIDTH_STEPS = (340.0, 385.0, 430.0, 468.0, 500.0)
+    FRAME_PAD_LEFT = 0.09
+    FRAME_PAD_RIGHT = 0.13
+    FRAME_PAD_TOP = 0.21
+    FRAME_PAD_BOTTOM = 0.22
+    FRAME_MIN_SQUASH = 0.72
+    PADDING_LEFT = 44
+    PADDING_RIGHT = 32
+    PADDING_TOP = 30
+    PADDING_BOTTOM = 26
+    ANCHOR_BOTTOM = 292
+    TEXT_COLOR = "#2c1e16"
+    RICH_STYLE = RichTextStyle(
+        pixel_size=16,
+        color=TEXT_COLOR,
+        accent="#b85018",
+        code_background="#22c85a1e",
+        rule_color="#73b85018",
+        center=False,
+        max_image_width=360.0,
+    )
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+        self.setFixedWidth(self.BUBBLE_WIDTH)
+        self.use_classic_skin = os.environ.get("GLOSSA_UI_SKIN", "").strip().casefold() == "classic"
+        self.frame_image = self._load_frame_image() if self.use_classic_skin else QImage()
+        self.ledger_painter = LedgerSheetPainter()
+        self.material = "daylight"
+        self.side = "left"
+        self.generating = False
+        self.unread_butterfly = False
+        self.spark_phase = 0.0
+        self.butterfly_phase = 0.0
+        self.tassel_spring = DampedSpring(stiffness=180.0, damping=12.0)
+        self._last_ornament_tick = time.monotonic()
+        self._raw_text = ""
+        self._ink_span: tuple[int, int, float] | None = None
+        self.real_text_height = 0.0
+        self.visible_text_height = 0.0
+        self.overflow = False
+        self.rich = False
+        self.maximum_panel_height = self.DEFAULT_MAX_PANEL_HEIGHT
+
+        self.text_edit = BubbleTextEdit(self)
+        self.text_edit.setReadOnly(True)
+        self.text_edit.setAcceptRichText(False)
+        self.text_edit.setFrameStyle(0)
+        self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.text_edit.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.text_edit.document().setDocumentMargin(0)
+        text_option = self.text_edit.document().defaultTextOption()
+        text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        text_option.setAlignment(Qt.AlignLeft)
+        self.text_edit.document().setDefaultTextOption(text_option)
+        font = QFont(PROSE_FAMILIES[0])
+        font.setFamilies(list(PROSE_FAMILIES))
+        font.setPixelSize(16)
+        font.setWeight(QFont.Normal)
+        self.text_edit.setFont(font)
+        self.text_edit.setStyleSheet(qss("bubble_text", self.material))
+        self.text_edit.verticalScrollBar().valueChanged.connect(lambda _v: self.update())
+
+        self.ink_timer = QTimer(self)
+        self.ink_timer.setInterval(32)
+        self.ink_timer.timeout.connect(self._tick_ink)
+
+    @staticmethod
+    def _should_center(text: str) -> bool:
+        stripped = (text or "").strip()
+        return bool(stripped) and "\n" not in stripped and len(stripped) <= 24
+
+    def set_material(self, material: str) -> None:
+        normalized = material or "daylight"
+        if normalized == self.material:
+            return
+        self.material = normalized
+        self.text_edit.setStyleSheet(qss("bubble_text", self.material))
+        if self._raw_text:
+            self.set_text(self._raw_text, follow_tail=False)
+        else:
+            self.update()
+
+    def set_side(self, side: str) -> None:
+        normalized = "right" if side == "right" else "left"
+        if normalized == self.side:
+            return
+        self.side = normalized
+        self.adjust_height()
+        self.update()
+
+    def tail_tip_point(self) -> QPointF:
+        return self.ledger_painter.tail_tip_point(self.rect(), self.side)
+
+    def impulse_tassel(self, velocity_delta: float) -> None:
+        self.tassel_spring.impulse(velocity_delta)
+        self.update()
+
+    def tick_ornaments(self, now: float, *, busy: bool = False, unread: bool = False) -> None:
+        dt = max(0.001, min(0.05, now - self._last_ornament_tick))
+        self._last_ornament_tick = now
+        dirty = False
+        if self.generating != busy:
+            self.generating = busy
+            dirty = True
+        if self.unread_butterfly != unread:
+            self.unread_butterfly = unread
+            dirty = True
+        if busy:
+            self.spark_phase = (self.spark_phase + dt * 0.28) % 1.0
+            dirty = True
+        if unread:
+            self.butterfly_phase = (self.butterfly_phase + dt * 1.8) % 1.0
+            dirty = True
+        if not self.tassel_spring.settled:
+            self.tassel_spring.step(dt)
+            dirty = True
+        if dirty and self.isVisible():
+            self.update()
+
+    def _tick_ink(self) -> None:
+        if self._ink_span is None:
+            self.ink_timer.stop()
+            return
+        start_pos, end_pos, started = self._ink_span
+        elapsed = time.monotonic() - started
+        doc_len = max(0, self.text_edit.document().characterCount() - 1)
+        s = max(0, min(start_pos, doc_len))
+        e = max(s, min(end_pos, doc_len))
+        palette = get_palette(self.material)
+        ink_col = parse_qcolor(palette.ink)
+        if elapsed >= 0.14 or s >= e:
+            cursor = QTextCursor(self.text_edit.document())
+            cursor.setPosition(s)
+            cursor.setPosition(e, QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setForeground(ink_col)
+            cursor.mergeCharFormat(fmt)
+            self._ink_span = None
+            self.ink_timer.stop()
+            self.update()
+            return
+        ratio = max(0.0, min(1.0, elapsed / 0.14))
+        ember_col = QColor(242, 100, 48)
+        mixed = QColor(
+            int(ember_col.red() + (ink_col.red() - ember_col.red()) * ratio),
+            int(ember_col.green() + (ink_col.green() - ember_col.green()) * ratio),
+            int(ember_col.blue() + (ink_col.blue() - ember_col.blue()) * ratio),
+        )
+        cursor = QTextCursor(self.text_edit.document())
+        cursor.setPosition(s)
+        cursor.setPosition(e, QTextCursor.KeepAnchor)
+        fmt = QTextCharFormat()
+        fmt.setForeground(mixed)
+        cursor.mergeCharFormat(fmt)
+        self.update()
+
+    def _load_frame_image(self) -> QImage:
+        """Load the frame artwork and strip its baked-in mockup backdrop."""
+        if not SPEECH_FRAME_PATH.exists():
+            return QImage()
+        source = QImage(str(SPEECH_FRAME_PATH))
+        if source.isNull():
+            return QImage()
+        if source.width() > 1100:
+            source = source.scaledToWidth(1100, Qt.SmoothTransformation)
+        image = source.convertToFormat(QImage.Format_RGBA8888)
+
+        width = image.width()
+        height = image.height()
+        stride = image.bytesPerLine()
+        pixels = image.bits()
+
+        def channels(x: int, y: int) -> tuple[int, int, int, int, int]:
+            offset = y * stride + x * 4
+            return offset, pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]
+
+        def looks_like_backdrop(red: int, green: int, blue: int, alpha: int) -> bool:
+            if alpha < 24:
+                return True
+            low = min(red, green, blue)
+            high = max(red, green, blue)
+            return low >= 180 and high - low <= 8
+
+        visited = bytearray(width * height)
+        pending: deque[tuple[int, int]] = deque()
+
+        def try_erase(x: int, y: int):
+            index = y * width + x
+            if visited[index]:
+                return
+            visited[index] = 1
+            offset, red, green, blue, alpha = channels(x, y)
+            if not looks_like_backdrop(red, green, blue, alpha):
+                return
+            pixels[offset + 3] = 0
+            pending.append((x, y))
+
+        for x in range(width):
+            try_erase(x, 0)
+            try_erase(x, height - 1)
+        for y in range(1, height - 1):
+            try_erase(0, y)
+            try_erase(width - 1, y)
+
+        while pending:
+            x, y = pending.popleft()
+            if x > 0:
+                try_erase(x - 1, y)
+            if x + 1 < width:
+                try_erase(x + 1, y)
+            if y > 0:
+                try_erase(x, y - 1)
+            if y + 1 < height:
+                try_erase(x, y + 1)
+
+        for y in range(height):
+            row = y * stride
+            for x in range(width):
+                offset = row + x * 4
+                alpha = pixels[offset + 3]
+                if alpha == 0:
+                    continue
+                red, green, blue = pixels[offset], pixels[offset + 1], pixels[offset + 2]
+                low = min(red, green, blue)
+                if low >= 185 and max(red, green, blue) - low <= 50:
+                    pixels[offset] = 255
+                    pixels[offset + 1] = 243
+                    pixels[offset + 2] = 230
+                    pixels[offset + 3] = 92
+
+        left, top = width, height
+        right, bottom = -1, -1
+        for y in range(height):
+            row = y * stride
+            for x in range(width):
+                if pixels[row + x * 4 + 3] > 8:
+                    if x < left:
+                        left = x
+                    if x > right:
+                        right = x
+                    if y < top:
+                        top = y
+                    if y > bottom:
+                        bottom = y
+
+        if right <= left or bottom <= top:
+            return image
+        return image.copy(left, top, right - left + 1, bottom - top + 1)
+
+    def set_maximum_panel_height(self, height: int):
+        self.maximum_panel_height = max(150, int(height))
+        self.adjust_height()
+
+    def set_text(self, text: str, *, follow_tail: bool = False):
+        prev_text = self._raw_text
+        self._raw_text = str(text or "")
+        scroll_bar = self.text_edit.verticalScrollBar()
+        was_at_bottom = scroll_bar.value() >= max(0, scroll_bar.maximum() - 3)
+        center = self._should_center(self._raw_text)
+        style = rich_text_style(
+            self.material,
+            pixel_size=16,
+            center=center,
+            max_image_width=360.0,
+        )
+        self.RICH_STYLE = style
+        self.rich = render_into(
+            self.text_edit.document(),
+            self._raw_text,
+            style,
+            scale=self.devicePixelRatioF(),
+        )
+        if follow_tail and self._raw_text and len(self._raw_text) > len(prev_text) and not self.rich:
+            doc_len = max(0, self.text_edit.document().characterCount() - 1)
+            delta_len = min(16, max(1, len(self._raw_text) - len(prev_text)))
+            self._ink_span = (max(0, doc_len - delta_len), doc_len, time.monotonic())
+            self._tick_ink()
+            if not self.ink_timer.isActive():
+                self.ink_timer.start()
+        else:
+            self._ink_span = None
+            if self.ink_timer.isActive():
+                self.ink_timer.stop()
+
+        self.adjust_height()
+        if self.overflow and (follow_tail or was_at_bottom):
+            scroll_bar.setValue(scroll_bar.maximum())
+        elif not self.overflow:
+            scroll_bar.setValue(0)
+        self.update()
+
+    def adjust_height(self):
+        font_metrics = QFontMetrics(self.text_edit.font())
+        line_height = float(font_metrics.lineSpacing() + 1)
+        has_frame = self.use_classic_skin and not self.frame_image.isNull()
+
+        document = self.text_edit.document()
+        max_lines_height = min(
+            line_height * self.MAX_LINES,
+            max(line_height, self.maximum_panel_height * 0.68),
+        )
+
+        if has_frame:
+            aspect = self.frame_image.height() / self.frame_image.width()
+            text_frac = 1.0 - self.FRAME_PAD_LEFT - self.FRAME_PAD_RIGHT
+            interior_frac = 1.0 - self.FRAME_PAD_TOP - self.FRAME_PAD_BOTTOM
+
+            def metrics_at_width(width: float) -> tuple[int, float, bool]:
+                usable = max(60.0, width * text_frac) - 8
+                document.setTextWidth(usable)
+                size = document.documentLayout().documentSize()
+                text_height = max(line_height, float(size.height()))
+                fits = float(size.width()) <= usable + 1.0
+                return max(1, math.ceil(text_height / line_height)), text_height, fits
+
+            frame_width = self.FRAME_WIDTH_STEPS[-1]
+            for index, candidate_width in enumerate(self.FRAME_WIDTH_STEPS, 1):
+                candidate_lines, _, fits = metrics_at_width(candidate_width)
+                frame_width = candidate_width
+                if candidate_lines <= index and fits:
+                    break
+            text_width = max(60, int(round(frame_width * text_frac)))
+            document.setTextWidth(text_width - 8)
+            self.real_text_height = max(line_height, float(document.documentLayout().documentSize().height()))
+
+            native_height = max(120.0, frame_width * aspect)
+            available_text_height = min(max_lines_height, self.real_text_height)
+            wanted_height = (available_text_height + line_height * 0.35) / max(0.35, interior_frac)
+            frame_height = max(
+                native_height * self.FRAME_MIN_SQUASH,
+                min(float(self.maximum_panel_height), wanted_height),
+            )
+
+            bubble_width = int(round(frame_width))
+            bubble_height = int(round(frame_height))
+            pad_left = int(round(bubble_width * self.FRAME_PAD_LEFT))
+            pad_top = int(round(bubble_height * self.FRAME_PAD_TOP))
+            available_text_height = min(
+                max_lines_height,
+                max(line_height, bubble_height * interior_frac),
+            )
+        else:
+            pad_left = self.PADDING_LEFT + (8 if self.side == "right" else 0)
+            pad_right = self.PADDING_RIGHT + (8 if self.side == "left" else 0)
+            pad_top = self.PADDING_TOP
+            pad_bottom = self.PADDING_BOTTOM
+
+            char_len = len(self._raw_text.strip())
+            if char_len <= 18 and "\n" not in self._raw_text:
+                target_w = 340
+            elif char_len <= 48 and self._raw_text.count("\n") <= 1:
+                target_w = 400
+            elif char_len <= 110:
+                target_w = 456
+            else:
+                target_w = self.BUBBLE_WIDTH
+
+            bubble_width = max(self.MIN_BUBBLE_WIDTH, min(self.BUBBLE_WIDTH, target_w))
+            text_width = max(80, bubble_width - pad_left - pad_right)
+            document.setTextWidth(text_width - 6)
+            doc_size = document.documentLayout().documentSize()
+            if float(doc_size.width()) > text_width - 4 and bubble_width < self.BUBBLE_WIDTH:
+                bubble_width = self.BUBBLE_WIDTH
+                text_width = max(80, bubble_width - pad_left - pad_right)
+                document.setTextWidth(text_width - 6)
+                doc_size = document.documentLayout().documentSize()
+
+            self.real_text_height = max(line_height, float(doc_size.height()))
+            available_text_height = max_lines_height
+            bubble_height = min(
+                self.maximum_panel_height,
+                max(
+                    96,
+                    int(math.ceil(min(self.real_text_height, max_lines_height) + pad_top + pad_bottom)),
+                ),
+            )
+
+        self.visible_text_height = min(self.real_text_height, available_text_height)
+        self.overflow = self.real_text_height > available_text_height + 0.5
+
+        self.setFixedSize(bubble_width, bubble_height)
+
+        self.text_edit.setGeometry(
+            pad_left,
+            pad_top,
+            text_width,
+            int(math.ceil(self.visible_text_height)) + 2,
+        )
+        self.text_edit.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded if self.overflow else Qt.ScrollBarAlwaysOff
+        )
+        self.text_edit.scroll_enabled = self.overflow
+        if not self.overflow:
+            self.text_edit.verticalScrollBar().setValue(0)
+        if not self.property("managedByLayout") and self.parentWidget() is not None:
+            self.move((self.parentWidget().width() - self.width()) // 2, self.ANCHOR_BOTTOM - self.height())
+
+    def show_bubble(self, text: str, *, follow_tail: bool = False):
+        self.set_text(text, follow_tail=follow_tail)
+        self.show()
+        self.raise_()
+
+    def hide_bubble(self):
+        self.hide()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.setPen(Qt.NoPen)
+
+        if self.use_classic_skin and not self.frame_image.isNull():
+            native_height = self.width() * self.frame_image.height() / self.frame_image.width()
+            if self.height() <= native_height * 1.12:
+                painter.drawImage(QRectF(0, 0, self.width(), self.height()), self.frame_image)
+            else:
+                source_height = self.frame_image.height()
+                source_width = self.frame_image.width()
+                source_top = max(1, int(source_height * 0.42))
+                source_bottom = max(1, int(source_height * 0.35))
+                source_middle = max(1, source_height - source_top - source_bottom)
+                target_top = max(1, int(native_height * 0.42))
+                target_bottom = max(1, int(native_height * 0.35))
+                target_middle = max(1, self.height() - target_top - target_bottom)
+                painter.drawImage(
+                    QRectF(0, 0, self.width(), target_top),
+                    self.frame_image,
+                    QRectF(0, 0, source_width, source_top),
+                )
+                painter.drawImage(
+                    QRectF(0, target_top, self.width(), target_middle),
+                    self.frame_image,
+                    QRectF(0, source_top, source_width, source_middle),
+                )
+                painter.drawImage(
+                    QRectF(0, target_top + target_middle, self.width(), target_bottom),
+                    self.frame_image,
+                    QRectF(0, source_top + source_middle, source_width, source_bottom),
+                )
+        else:
+            self.draw_glass_panel(painter)
+
+    def draw_glass_panel(self, painter: QPainter):
+        """Procedural Ember Ledger sheet painter."""
+        bar = self.text_edit.verticalScrollBar()
+        scroll_offset = bar.value() if self.overflow else 0
+        has_overflow_below = self.overflow and (bar.value() < max(0, bar.maximum() - 4))
+        line_spacing = max(20, QFontMetrics(self.text_edit.font()).lineSpacing() + 1)
+        self.ledger_painter.paint(
+            painter,
+            self.rect(),
+            material=self.material,
+            side=self.side,
+            scroll_offset=scroll_offset,
+            line_spacing=line_spacing,
+            text_top_offset=self.PADDING_TOP - self.ledger_painter.MARGIN_TOP,
+            generating=self.generating,
+            spark_phase=self.spark_phase,
+            tassel_angle=self.tassel_spring.value,
+            unread_butterfly=self.unread_butterfly,
+            butterfly_phase=self.butterfly_phase,
+            has_overflow_below=has_overflow_below,
+        )
+
+    def wheelEvent(self, event):
+        if self.overflow:
+            delta = event.pixelDelta().y() or event.angleDelta().y()
+            if delta:
+                bar = self.text_edit.verticalScrollBar()
+                step = max(1, QFontMetrics(self.text_edit.font()).lineSpacing())
+                bar.setValue(bar.value() - int(math.copysign(step, delta)))
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+
+class CodeSyntaxHighlighter(QSyntaxHighlighter):
+    """Lightweight Ember Ledger syntax highlighter for GlossaWorkspace."""
+
+    _KEYWORDS = (
+        r"\b(def|class|return|if|elif|else|for|while|try|except|finally|with|as|import|from|"
+        r"pass|break|continue|lambda|yield|async|await|True|False|None|function|const|let|var|"
+        r"export|default|interface|type|struct|impl|fn|pub|use|match|SELECT|FROM|WHERE|INSERT|"
+        r"UPDATE|DELETE|JOIN|GROUP|BY|ORDER|LIMIT)\b"
+    )
+
+    def __init__(self, document):
+        super().__init__(document)
+        self._rules: list[tuple[re.Pattern[str], QTextCharFormat]] = []
+
+        kw_fmt = QTextCharFormat()
+        kw_fmt.setForeground(QColor("#ff8b5c"))
+        kw_fmt.setFontWeight(QFont.Weight.Bold)
+        self._rules.append((re.compile(self._KEYWORDS), kw_fmt))
+
+        num_fmt = QTextCharFormat()
+        num_fmt.setForeground(QColor("#f5a962"))
+        self._rules.append((re.compile(r"\b\d+(?:\.\d+)?\b"), num_fmt))
+
+        func_fmt = QTextCharFormat()
+        func_fmt.setForeground(QColor("#f6c87a"))
+        func_fmt.setFontWeight(QFont.Weight.DemiBold)
+        self._rules.append((re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?=\s*\()"), func_fmt))
+
+        str_fmt = QTextCharFormat()
+        str_fmt.setForeground(QColor("#8ad49c"))
+        self._rules.append((re.compile(r"('([^'\\]|\\.)*'|\"([^\"\\]|\\.)*\")"), str_fmt))
+
+        comment_fmt = QTextCharFormat()
+        comment_fmt.setForeground(QColor("#9e8878"))
+        comment_fmt.setFontItalic(True)
+        self._rules.append((re.compile(r"(#.*$|//.*$)"), comment_fmt))
+
+    def highlightBlock(self, text: str) -> None:
+        for pattern, fmt in self._rules:
+            for match in pattern.finditer(text):
+                start, end = match.span()
+                self.setFormat(start, end - start, fmt)
+
+
+class GlossaWorkspace(QWidget):
+    """Reusable, read-only surface for code generated by Glossa."""
+
+    DEFAULT_WIDTH = 680
+    DEFAULT_HEIGHT = 460
+    LANGUAGE_LABELS = {
+        "bash": "Shell",
+        "c": "C",
+        "cpp": "C++",
+        "csharp": "C#",
+        "css": "CSS",
+        "html": "HTML",
+        "java": "Java",
+        "javascript": "JavaScript",
+        "js": "JavaScript",
+        "json": "JSON",
+        "jsx": "JSX",
+        "markdown": "Markdown",
+        "md": "Markdown",
+        "powershell": "PowerShell",
+        "python": "Python",
+        "py": "Python",
+        "rust": "Rust",
+        "shell": "Shell",
+        "sql": "SQL",
+        "text": "纯文本",
+        "tsx": "TSX",
+        "typescript": "TypeScript",
+        "ts": "TypeScript",
+        "xml": "XML",
+        "yaml": "YAML",
+        "yml": "YAML",
+    }
+
+    def __init__(self, owner: QWidget | None = None):
+        super().__init__(
+            owner,
+            Qt.Tool | Qt.WindowCloseButtonHint,
+        )
+        self.owner = owner
+        self.current_title = ""
+        self.current_language = ""
+        self.setObjectName("workspaceWindow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setWindowTitle("Glossa · 代码工作区")
+        self.setWindowModality(Qt.NonModal)
+        self.setAttribute(Qt.WA_QuitOnClose, False)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setMinimumSize(300, 240)
+        self.resize(self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT)
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+
+        self._material = "daylight"
+        self.setStyleSheet(qss("workspace", self._material))
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 17, 18, 16)
+        outer.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        self.eyebrow_label = QLabel("GLOSSA  /  WORKSPACE", self)
+        self.eyebrow_label.setObjectName("workspaceEyebrow")
+        self.title_label = QLabel("代码工作区", self)
+        self.title_label.setObjectName("workspaceTitle")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        heading.addWidget(self.eyebrow_label)
+        heading.addWidget(self.title_label)
+        header.addLayout(heading)
+        header.addStretch(1)
+
+        self.language_label = QLabel("等待内容", self)
+        self.language_label.setObjectName("languageBadge")
+        self.language_label.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.language_label, 0, Qt.AlignVCenter)
+        outer.addLayout(header)
+
+        self.editor = QPlainTextEdit(self)
+        self.editor.setObjectName("workspaceEditor")
+        self.editor.setReadOnly(True)
+        self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.editor.setPlaceholderText("Glossa 生成的代码会出现在这里。")
+        code_font = QFont("Cascadia Mono")
+        code_font.setStyleHint(QFont.StyleHint.Monospace)
+        code_font.setFixedPitch(True)
+        code_font.setPixelSize(14)
+        self.editor.setFont(code_font)
+        self.editor.setTabStopDistance(QFontMetrics(code_font).horizontalAdvance(" ") * 4)
+        self.highlighter = CodeSyntaxHighlighter(self.editor.document())
+        outer.addWidget(self.editor, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.status_label = QLabel("等待 Glossa 输出", self)
+        self.status_label.setObjectName("workspaceStatus")
+        footer.addWidget(self.status_label)
+        footer.addStretch(1)
+
+        self.status_timer = QTimer(self)
+        self.status_timer.setSingleShot(True)
+        self.status_timer.timeout.connect(self.restore_status)
+
+        clear_button = QPushButton("清空", self)
+        clear_button.setObjectName("clearButton")
+        clear_button.clicked.connect(self.clear_content)
+        footer.addWidget(clear_button)
+
+        hide_button = QPushButton("收起", self)
+        hide_button.clicked.connect(self.collapse_workspace)
+        footer.addWidget(hide_button)
+
+        copy_button = QPushButton("复制代码", self)
+        copy_button.setObjectName("copyButton")
+        copy_button.clicked.connect(self.copy_content)
+        footer.addWidget(copy_button)
+        outer.addLayout(footer)
+
+    def apply_material(self, material: str) -> None:
+        self._material = material or "daylight"
+        self.setStyleSheet(qss("workspace", self._material))
+
+    def has_content(self) -> bool:
+        return bool(self.editor.toPlainText())
+
+    def set_workspace(self, workspace: dict):
+        if not isinstance(workspace, dict):
+            return
+        if workspace.get("kind") != "code":
+            return
+
+        content = str(workspace.get("content") or "")
+        if not content.strip():
+            return
+
+        self.current_title = str(workspace.get("title") or "代码草稿").strip() or "代码草稿"
+        self.current_language = str(workspace.get("language") or "text").strip().lower() or "text"
+        self.title_label.setText(self.current_title)
+        self.language_label.setText(self.language_display_name(self.current_language))
+        self.editor.setPlainText(content)
+        self.editor.verticalScrollBar().setValue(0)
+        self.editor.horizontalScrollBar().setValue(0)
+        self.restore_status()
+        self.show_workspace(activate=False)
+
+    def clear_content(self):
+        self.status_timer.stop()
+        self.current_title = ""
+        self.current_language = ""
+        self.editor.clear()
+        self.title_label.setText("代码工作区")
+        self.language_label.setText("等待内容")
+        self.status_label.setText("工作区已清空")
+
+    def copy_content(self):
+        content = self.editor.toPlainText()
+        if not content:
+            self.status_label.setText("还没有可复制的内容")
+            self.status_timer.start(1500)
+            return
+        QApplication.clipboard().setText(content)
+        self.status_label.setText("已复制到剪贴板")
+        self.status_timer.start(1500)
+
+    def restore_status(self):
+        content = self.editor.toPlainText()
+        if not content:
+            self.status_label.setText("等待 Glossa 输出")
+            return
+        line_count = content.count("\n") + 1
+        self.status_label.setText(f"{line_count} 行 · 只读 · 不会执行")
+
+    def language_display_name(self, language: str) -> str:
+        normalized = (language or "text").strip().lower()
+        return self.LANGUAGE_LABELS.get(normalized, normalized.upper() or "纯文本")
+
+    def show_workspace(self, activate: bool = True):
+        if self.owner is not None and not getattr(self.owner, "workspace_detached", False):
+            show_focus = getattr(self.owner, "show_focus", None)
+            if callable(show_focus):
+                show_focus("code")
+                return
+        if self.should_reposition(activate):
+            self.move_near_owner()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        if activate:
+            self.raise_()
+            self.activateWindow()
+            self.editor.setFocus(Qt.OtherFocusReason)
+
+    def should_reposition(self, activate: bool) -> bool:
+        if not self.isVisible():
+            return True
+        if not activate or self.owner is None or self.isMaximized():
+            return False
+        owner_screen = QGuiApplication.screenAt(self.owner.frameGeometry().center())
+        workspace_screen = QGuiApplication.screenAt(self.frameGeometry().center())
+        return owner_screen is not None and owner_screen is not workspace_screen
+
+    def move_near_owner(self):
+        screen = None
+        if self.owner is not None:
+            screen = QGuiApplication.screenAt(self.owner.frameGeometry().center())
+        screen = screen or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+
+        area = screen.availableGeometry()
+        frame_width = max(0, self.frameGeometry().width() - self.width())
+        frame_height = max(0, self.frameGeometry().height() - self.height())
+        max_width = max(self.minimumWidth(), area.width() - frame_width - 16)
+        max_height = max(self.minimumHeight(), area.height() - frame_height - 16)
+        self.resize(min(self.width(), max_width), min(self.height(), max_height))
+        frame_width = self.frameGeometry().width()
+        frame_height = self.frameGeometry().height()
+
+        if self.owner is None:
+            x = area.center().x() - frame_width // 2
+            y = area.center().y() - frame_height // 2
+        else:
+            owner_geometry = self.owner.frameGeometry()
+            left_x = owner_geometry.left() - frame_width - 22
+            right_x = owner_geometry.right() + 22
+            x = left_x if left_x >= area.left() else right_x
+            y = owner_geometry.bottom() - frame_height
+
+        x = max(area.left() + 8, min(x, area.right() - frame_width + 1 - 8))
+        y = max(area.top() + 8, min(y, area.bottom() - frame_height + 1 - 8))
+        self.move(x, y)
+
+    def keep_on_available_screen(self):
+        if not self.isWindow() or self.isMaximized():
+            return
+        frame = self.frameGeometry()
+        screen = QGuiApplication.screenAt(frame.center())
+        if screen is None and self.owner is not None:
+            nearest = getattr(self.owner, "_nearest_screen", None)
+            if callable(nearest):
+                screen = nearest(frame.center())
+        screen = screen or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+
+        area = screen.availableGeometry().adjusted(8, 8, -8, -8)
+        if area.isEmpty():
+            area = screen.availableGeometry()
+        if frame.width() > area.width() or frame.height() > area.height():
+            decoration_width = max(0, frame.width() - self.width())
+            decoration_height = max(0, frame.height() - self.height())
+            self.resize(
+                max(self.minimumWidth(), area.width() - decoration_width),
+                max(self.minimumHeight(), area.height() - decoration_height),
+            )
+            frame = self.frameGeometry()
+
+        left = max(area.left(), min(frame.left(), area.right() - frame.width() + 1))
+        top = max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1))
+        delta = QPoint(left - frame.left(), top - frame.top())
+        if not delta.isNull():
+            self.move(self.pos() + delta)
+
+    def closeEvent(self, event):
+        if self.owner is not None and getattr(self.owner, "workspace_detached", False):
+            redock = getattr(self.owner, "redock_code_workspace", None)
+            if callable(redock):
+                event.ignore()
+                redock()
+                return
+        event.ignore()
+        self.hide()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.collapse_workspace()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def collapse_workspace(self):
+        if self.owner is not None and getattr(self.owner, "workspace_detached", False):
+            redock = getattr(self.owner, "redock_code_workspace", None)
+            if callable(redock):
+                redock()
+                return
+        step_back = getattr(self.owner, "step_back_ui", None) if self.owner is not None else None
+        if callable(step_back):
+            step_back()
+        else:
+            self.hide()
+
+
+class DesignatedWorkspaceDialog(QDialog):
+    """Ask for one folder Glossa may both read and modify."""
+
+    def __init__(self, owner: "GlossaWindow"):
+        super().__init__(owner)
+        self.notice = ""
+        self.setWindowTitle("指定工作区")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        mat = owner.current_material() if hasattr(owner, "current_material") else "daylight"
+        self.setStyleSheet(qss("designated_dialog", mat))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        hint = QLabel(
+            "输入一个文件夹。Glossa 可以读取和修改里面的文件；文件夹以外仍然只读。"
+            "凭据、私钥和系统目录不会放开。删除会先移到该文件夹里的 Glossa回收站。",
+            self,
+        )
+        hint.setObjectName("hintLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.path_edit = QLineEdit(self)
+        self.path_edit.setPlaceholderText(r"例如 D:\Learn\DL\train")
+        status = designated_workspace_status()
+        if status.get("path"):
+            self.path_edit.setText(str(status["path"]))
+        layout.addWidget(self.path_edit)
+
+        self.error_label = QLabel("", self)
+        self.error_label.setObjectName("errorLabel")
+        self.error_label.setWordWrap(True)
+        layout.addWidget(self.error_label)
+        if status.get("path") and not status.get("available") and status.get("message"):
+            self.error_label.setText(str(status["message"]))
+
+        buttons = QHBoxLayout()
+        browse = QPushButton("浏览…", self)
+        browse.clicked.connect(self.browse)
+        confirm = QPushButton("确定", self)
+        confirm.clicked.connect(self.confirm)
+        clear = QPushButton("取消指定", self)
+        clear.clicked.connect(self.clear_assignment)
+        cancel = QPushButton("关闭", self)
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(browse)
+        buttons.addStretch(1)
+        buttons.addWidget(clear)
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+
+    def browse(self):
+        current = self.path_edit.text().strip()
+        start = current if current and Path(current).is_dir() else str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "选择工作区文件夹", start)
+        if chosen:
+            self.path_edit.setText(chosen)
+            self.error_label.setText("")
+
+    def confirm(self):
+        result = set_designated_workspace(self.path_edit.text())
+        if not result.get("ok"):
+            self.error_label.setText(str(result.get("message") or "没有设置成功。"))
+            return
+        self.notice = str(result.get("message") or "已指定工作区。")
+        if self.isVisible():
+            self.accept()
+
+    def clear_assignment(self):
+        result = clear_designated_workspace()
+        if not result.get("ok"):
+            self.error_label.setText(str(result.get("message") or "没有取消成功。"))
+            return
+        self.path_edit.clear()
+        self.notice = str(result.get("message") or "已取消指定工作区。")
+        if self.isVisible():
+            self.accept()
+
+
+class GlossaContextPanel(QWidget):
+    """Small popup panel shown on right-click, replacing the plain OS context menu."""
+
+    PANEL_WIDTH = 224
+
+    def __init__(self, owner: "GlossaWindow"):
+        super().__init__(owner, Qt.Popup | Qt.FramelessWindowHint)
+        self.owner = owner
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.card = QWidget(self)
+        self.card.setObjectName("panelCard")
+        mat = owner.current_material() if hasattr(owner, "current_material") else "daylight"
+        self.card.setStyleSheet(qss("context_panel", mat))
+        outer.addWidget(self.card)
+
+        layout = QVBoxLayout(self.card)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(2)
+
+        self.status_label = QLabel(self.card)
+        self.status_label.setObjectName("statusLabel")
+        layout.addWidget(self.status_label)
+        layout.addWidget(self._separator())
+
+        self.dialog_btn = QPushButton(self.card)
+        self.dialog_btn.clicked.connect(self._trigger(owner.toggle_conversation_dialog))
+        layout.addWidget(self.dialog_btn)
+
+        focus_btn = QPushButton("历史与来源", self.card)
+        focus_btn.clicked.connect(self._trigger(lambda: owner.show_focus("history")))
+        layout.addWidget(focus_btn)
+
+        console_btn = QPushButton("打开管理控制台", self.card)
+        console_btn.clicked.connect(self._trigger(lambda: QDesktopServices.openUrl(QUrl("http://127.0.0.1:8765/console"))))
+        layout.addWidget(console_btn)
+
+        workspace_btn = QPushButton("代码工作区", self.card)
+        workspace_btn.clicked.connect(self._trigger(owner.show_code_workspace))
+        layout.addWidget(workspace_btn)
+
+        self.designated_btn = QPushButton(self.card)
+        self.designated_btn.clicked.connect(self._trigger(owner.choose_designated_workspace))
+        layout.addWidget(self.designated_btn)
+
+        new_chat_btn = QPushButton("另开一则对话", self.card)
+        new_chat_btn.clicked.connect(self._trigger(owner.reset_chat))
+        layout.addWidget(new_chat_btn)
+
+        self.temporary_btn = QPushButton("进入临时会话", self.card)
+        self.temporary_btn.clicked.connect(self._trigger(owner.toggle_temporary_chat))
+        layout.addWidget(self.temporary_btn)
+
+        attach_btn = QPushButton("上传附件…", self.card)
+        attach_btn.clicked.connect(self._trigger(owner.choose_attachments))
+        layout.addWidget(attach_btn)
+
+        layout.addWidget(self._separator())
+
+        exit_btn = QPushButton("退出", self.card)
+        exit_btn.setObjectName("exitButton")
+        exit_btn.clicked.connect(self._trigger(owner.close))
+        layout.addWidget(exit_btn)
+
+        self.setFixedWidth(self.PANEL_WIDTH)
+        self.refresh()
+
+    def _separator(self) -> QFrame:
+        line = QFrame(self.card)
+        line.setObjectName("panelSeparator")
+        line.setFrameShape(QFrame.HLine)
+        return line
+
+    def _trigger(self, callback):
+        def handler(_checked: bool = False):
+            self.close()
+            callback()
+
+        return handler
+
+    def refresh(self):
+        status = self.owner.mode_status_label()
+        if self.owner.backend_available is False:
+            status += " · 核心不可用"
+        if self.owner.hotkey_state == HotkeyState.CONFLICT:
+            status += " · Ctrl+Alt+G 被占用"
+        self.status_label.setText(status)
+        self.dialog_btn.setText("展开对话框" if self.owner.ui_state == UiState.SILENT else "收起对话框")
+        designated = designated_workspace_status()
+        assigned = bool(designated.get("path"))
+        self.designated_btn.setText("更改指定工作区" if assigned else "指定工作区")
+        self.designated_btn.setToolTip(
+            str(designated.get("path") or "输入一个文件夹，Glossa 可以在里面读取和修改")
+        )
+        self.temporary_btn.setText("退出临时会话" if self.owner.temporary_mode else "进入临时会话")
+        self.temporary_btn.setEnabled(not self.owner.session_switching and (self.owner.temporary_mode or not self.owner.busy))
+
+
+ATTACHMENT_NOTICE_NAMED_LIMIT = 2
+
+
+def format_attachment_notice(data: dict) -> str:
+    """Summarize attachment ingestion for logs and compatibility integrations.
+
+    The backend already reports, per attachment, how many characters reached the
+    model and whether the content was truncated or redacted.  Without surfacing
+    it, a document that was silently halved at the context limit reads exactly
+    like a complete one, and a conclusion drawn from half a file looks like a
+    conclusion drawn from all of it.  The desktop now renders this information
+    as evidence chips in the status strip; this formatter remains a stable plain
+    text representation for non-GUI callers.
+    """
+
+    results = data.get("attachment_results")
+    if not isinstance(results, list):
+        return ""
+    items = [item for item in results if isinstance(item, dict)]
+    if not items:
+        return ""
+
+    truncated = [item for item in items if item.get("truncated")]
+    redacted = [item for item in items if item.get("sensitive_content_omitted")]
+    total_chars = sum(int(item.get("chars_injected") or 0) for item in items)
+    single = len(items) == 1
+
+    if len(items) <= ATTACHMENT_NOTICE_NAMED_LIMIT:
+        head = "、".join(str(item.get("name") or "附件") for item in items)
+    else:
+        head = f"{len(items)} 个附件"
+
+    parts = [f"已读取 {total_chars:,} 字"]
+    if truncated:
+        parts.append("内容已截断" if single else f"{len(truncated)} 个被截断")
+    if redacted:
+        parts.append("敏感值已打码" if single else f"{len(redacted)} 个含打码内容")
+    if data.get("attachment_context_truncated"):
+        parts.append("总量超出单轮上下文预算")
+
+    return f"附件：{head} · " + " · ".join(parts)
+
+
+class GlossaWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(WINDOW_TITLE)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAcceptDrops(True)
+        self.setFixedSize(520, 660)
+        self.setMouseTracking(True)
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.renderer = GlossaRenderer(GlossaAssets.load(BASE_DIR))
+        self.emotion = "idle"
+        self.mode = "normal"
+        self.previous_mode = "normal"
+        self.current_model_name = ""
+        self.normal_model_name = ""
+        self.serious_model_name = ""
+        self.mode_switching = False
+        self.vision_mode = False
+        self.companion_hover = False
+        self.visual_state = "normal"
+        self.previous_visual_state = "normal"
+        self.start_time = time.monotonic()
+        self.transition_started = self.start_time
+        self.transition_duration = 0.32
+        self.busy = False
+        self.active_request_started_at: float | None = None
+        self.active_request_id: str | None = None
+        self.stream_partial_text = ""
+        self.stream_status_text = ""
+        self.bubble_text = ""
+        self.display_text = ""
+        self.answer_collapsed = False
+        self.bubble = GlossaBubble(self)
+        self.bubble.hide_bubble()
+        self.dragging = False
+        self.drag_offset = QPoint()
+        self.last_global_pos = QPoint()
+        self.velocity = QPointF(0, 0)
+        self.ui_state = UiState.SILENT
+        self.overlay_anchor = OverlayAnchor()
+        self.overlay_side: str | None = None
+        self.overlay_animations: list[dict[str, object]] = []
+        self.backend_available: bool | None = None
+        self.health_message = ""
+        self.hotkey_state = HotkeyState.STARTING
+        self.unread_message = ""
+        self.last_turn_evidence: list[dict[str, object]] = []
+        self.last_reply_data: dict[str, object] = {}
+        self.temporary_mode = False
+        self.temporary_session_id = None
+        self.active_conversation_id = None
+        self.active_conversation_title = ""
+        self.session_switching = False
+        self._chat_generation = 0
+        self._normal_ui_snapshot = None
+        self.workspace_detached = False
+        self.shutting_down = False
+        self._generation_lock = threading.Lock()
+        self._async_generations = {"mode": 0, "vision": 0, "memory": 0, "core_memory": 0}
+        self._workers_lock = threading.Lock()
+        self._workers: set[threading.Thread] = set()
+        self._active_response_lock = threading.Lock()
+        self._active_response = None
+
+        self.bridge = ReplyBridge()
+        self.bridge.finished.connect(self.apply_reply)
+        self.bridge.session_result.connect(self.apply_session_result)
+        self.bridge.progress.connect(self.apply_stream_event)
+        self.bridge.mode_changed.connect(self.apply_mode_change)
+        self.bridge.mode_result.connect(self.apply_mode_result)
+        self.bridge.vision_mode_changed.connect(self.apply_vision_mode_change)
+        self.bridge.vision_mode_result.connect(self.apply_vision_mode_result)
+        self.bridge.health_changed.connect(self.apply_health_change)
+        self.bridge.memory_loaded.connect(self.apply_memory_result)
+        self.bridge.memory_saved.connect(self.apply_memory_result)
+        self.bridge.core_memory_loaded.connect(self.apply_core_memory_result)
+        self.bridge.core_memory_saved.connect(self.apply_core_memory_result)
+
+        self.conversation = ConversationChrome(self, self.bubble)
+        self.conversation.attach_requested.connect(self.choose_attachments)
+        self.conversation.send_requested.connect(self.send_message)
+        self.conversation.stop_requested.connect(self.stop_active_request)
+        self.conversation.body_toggle_requested.connect(self.toggle_answer_body)
+        self.conversation.expand_requested.connect(lambda: self.show_focus("history"))
+        self.conversation.sources_requested.connect(lambda: self.show_focus("sources"))
+        self.conversation.escape_requested.connect(self.step_back_ui)
+        self.conversation.geometry_changed.connect(self.reposition_overlays)
+        self.conversation.files_dropped.connect(self.add_attachment_paths)
+        self.conversation.temporary_requested.connect(self.toggle_temporary_chat)
+
+        # Compatibility aliases used by older local integrations and tests.
+        self.entry = self.conversation.entry
+        self.attachment_btn = self.conversation.attachment_button
+        self.send_btn = self.conversation.send_button
+        self.attachment_bar = self.conversation.attachment_bar
+        self.attachment_layout = self.conversation.attachment_layout
+        self.entry.textChanged.connect(self.refresh_send_button)
+
+        self.focus_panel = GlossaFocusPanel(self)
+        self.focus_panel.escape_requested.connect(self.step_back_ui)
+        self.focus_panel.clear_history_requested.connect(self.clear_turn_history)
+        self.focus_panel.clear_sources_requested.connect(self.clear_source_locations)
+        self.focus_panel.memory_refresh_requested.connect(self.refresh_memory_async)
+        self.focus_panel.memory_save_requested.connect(self.save_memory_async)
+        self.focus_panel.memory_clear_requested.connect(self.clear_memory_async)
+        self.focus_panel.core_memory_refresh_requested.connect(self.refresh_core_memory_async)
+        self.focus_panel.core_memory_save_requested.connect(self.save_core_memory_async)
+        self.focus_panel.detach_workspace_requested.connect(self.detach_code_workspace)
+        self.focus_panel.redock_workspace_requested.connect(self.redock_code_workspace)
+        self.focus_panel.replay_workspace_requested.connect(self.replay_workspace)
+        self.focus_panel.history_more_requested.connect(self.load_older_history)
+        self.focus_panel.sources_more_requested.connect(self.load_older_sources)
+
+        self.code_workspace = GlossaWorkspace(self)
+        self.focus_panel.attach_workspace(self.code_workspace)
+        self.turn_store = TurnStore()
+        self.history_page_cursor: str | None = None
+        self.source_page_cursor: str | None = None
+        self.attachment_paths: list[Path] = []
+        self.inflight_draft: dict[str, object] | None = None
+        self.sync_material()
+        self.refresh_send_button()
+
+        self.frame_timer = QTimer(self)
+        self.frame_timer.timeout.connect(self.tick)
+        self.frame_timer.start(16)
+
+        self.elapsed_timer = QTimer(self)
+        self.elapsed_timer.timeout.connect(self.update_elapsed_status)
+        self.elapsed_timer.start(ELAPSED_STATUS_INTERVAL_MS)
+
+        self.health_timer = QTimer(self)
+        self.health_timer.timeout.connect(self.refresh_health_async)
+        self.health_timer.start(HEALTH_POLL_INTERVAL_MS)
+
+        self.global_hotkey = GlobalHotkey(parent=self)
+        self.global_hotkey.activated.connect(self.handle_global_hotkey)
+        self.global_hotkey.status_changed.connect(self.handle_hotkey_status)
+        self.global_hotkey.bind_to_application_shutdown()
+        self.global_hotkey.enable()
+
+        self.move_to_default_position()
+        self.install_screen_watchers()
+        self.set_ui_state(UiState.SILENT, animate=False)
+        self.update_mode_tooltip()
+        self.refresh_mode_async()
+        self.refresh_vision_mode_async()
+        self.refresh_health_async()
+
+    def current_material(self) -> str:
+        return resolve_material(self.mode, self.temporary_mode)
+
+    def sync_material(self) -> None:
+        mat = self.current_material()
+        if hasattr(self, "conversation"):
+            self.conversation.apply_material(mat)
+        if hasattr(self, "focus_panel"):
+            self.focus_panel.apply_material(mat)
+        if hasattr(self, "code_workspace"):
+            self.code_workspace.apply_material(mat)
+        if hasattr(self, "bubble"):
+            self.bubble.set_material(mat)
+
+    def move_to_default_position(self):
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            self.move(900, 500)
+            return
+        area = screen.availableGeometry()
+        self.move(area.right() - self.width() - 80, area.bottom() - self.height() - 80)
+
+    @staticmethod
+    def _nearest_screen(point: QPoint):
+        screens = QGuiApplication.screens()
+        if not screens:
+            return QGuiApplication.primaryScreen()
+
+        def distance(screen) -> int:
+            area = screen.availableGeometry()
+            dx = max(area.left() - point.x(), 0, point.x() - area.right())
+            dy = max(area.top() - point.y(), 0, point.y() - area.bottom())
+            return dx * dx + dy * dy
+
+        return min(screens, key=distance)
+
+    def keep_role_on_available_screen(self):
+        local = self.renderer.content_rect().toAlignedRect().intersected(self.rect())
+        if local.isNull():
+            local = self.rect()
+        role = local.translated(self.frameGeometry().topLeft())
+        screen = QGuiApplication.screenAt(role.center()) or self._nearest_screen(role.center())
+        if screen is None:
+            return
+        area = screen.availableGeometry().adjusted(8, 8, -8, -8)
+        if area.isEmpty():
+            area = screen.availableGeometry()
+
+        minimum_x = area.left() - local.left()
+        maximum_x = area.right() - local.right()
+        minimum_y = area.top() - local.top()
+        maximum_y = area.bottom() - local.bottom()
+        x = self.x()
+        y = self.y()
+        if minimum_x <= maximum_x:
+            x = max(minimum_x, min(x, maximum_x))
+        else:
+            x = area.center().x() - local.center().x()
+        if minimum_y <= maximum_y:
+            y = max(minimum_y, min(y, maximum_y))
+        else:
+            y = area.center().y() - local.center().y()
+        if QPoint(x, y) != self.pos():
+            self.move(x, y)
+
+    def install_screen_watchers(self):
+        app = QGuiApplication.instance()
+        if app is None:
+            return
+        self._watched_screen_ids: set[int] = set()
+        try:
+            app.screenAdded.connect(self._watch_screen)
+            app.screenRemoved.connect(self._screen_geometry_changed)
+        except (AttributeError, RuntimeError):
+            pass
+        for screen in app.screens():
+            self._watch_screen(screen)
+
+    def _watch_screen(self, screen):
+        identity = id(screen)
+        if identity in getattr(self, "_watched_screen_ids", set()):
+            return
+        try:
+            screen.availableGeometryChanged.connect(self._screen_geometry_changed)
+            screen.geometryChanged.connect(self._screen_geometry_changed)
+            self._watched_screen_ids.add(identity)
+        except (AttributeError, RuntimeError):
+            return
+
+    def _screen_geometry_changed(self, *_args):
+        self.keep_role_on_available_screen()
+        if self.workspace_detached:
+            self.code_workspace.keep_on_available_screen()
+        self.reposition_overlays(recompute_side=True)
+
+    def set_ui_state(self, state: UiState | str, *, animate: bool = True):
+        try:
+            target = state if isinstance(state, UiState) else UiState(str(state))
+        except ValueError:
+            target = UiState.SILENT
+        previous = self.ui_state
+        self.ui_state = target
+
+        if target == UiState.SILENT:
+            self.conversation.entry.clearFocus()
+            self._hide_overlay(self.focus_panel, animate=animate)
+            self._hide_overlay(self.conversation, animate=animate)
+            self.update()
+            return
+
+        self.conversation.show_conversation_controls()
+        if target == UiState.CONVERSATION:
+            self._hide_overlay(self.focus_panel, animate=animate and previous == UiState.FOCUS)
+            if self.unread_message:
+                self.answer_collapsed = False
+                self.set_bubble(self.unread_message)
+                self.unread_message = ""
+        else:
+            self.refresh_focus_turns()
+        self._sync_answer_body_visibility()
+
+        self.reposition_overlays(recompute_side=self.overlay_side is None)
+        layout = self._current_overlay_layout()
+        if layout is None:
+            return
+        self._show_overlay(
+            self.conversation,
+            layout.conversation,
+            animate=animate and not self.conversation.isVisible(),
+        )
+        if target == UiState.FOCUS and layout.focus is not None:
+            self._show_overlay(
+                self.focus_panel,
+                layout.focus,
+                animate=animate and not self.focus_panel.isVisible(),
+            )
+        self.update()
+
+    def show_focus(self, tab: str = "history"):
+        self.focus_panel.set_active_tab(tab)
+        self.set_ui_state(UiState.FOCUS)
+        if tab == "code" and not self.workspace_detached:
+            self.focus_panel.attach_workspace(self.code_workspace)
+
+    def step_back_ui(self):
+        if self.ui_state == UiState.FOCUS:
+            self.set_ui_state(UiState.CONVERSATION)
+        elif self.ui_state == UiState.CONVERSATION:
+            self.set_ui_state(UiState.SILENT)
+
+    def toggle_answer_body(self):
+        """Collapse only the answer body; status, draft and generation stay active."""
+
+        if self.ui_state != UiState.CONVERSATION or not self.bubble_text:
+            return
+        self.answer_collapsed = not self.answer_collapsed
+        self._sync_answer_body_visibility()
+        self.update()
+
+    def _sync_answer_body_visibility(self):
+        if not hasattr(self, "conversation"):
+            return
+        if self.ui_state == UiState.SILENT and any(
+            animation.get("widget") is self.conversation and not animation.get("showing")
+            for animation in self.overlay_animations
+        ):
+            # Keep the complete column intact while its 140 ms parent-window
+            # collapse animation is running. Incoming stream deltas may update
+            # the hidden text, but must not snap the bubble away mid-animation.
+            return
+        available = bool(self.bubble_text) and self.ui_state == UiState.CONVERSATION
+        self.conversation.status_strip.set_body_state(available, self.answer_collapsed)
+        self.conversation.status_strip.set_overflow(self.bubble.overflow)
+        # Update every status-row control before the single layout pass caused
+        # by changing/reflowing the body, so the bottom anchor is calculated
+        # from the final size hint rather than an intermediate one.
+        self.conversation.set_body_visible(available and not self.answer_collapsed)
+
+    def _screen_area(self):
+        screen = QGuiApplication.screenAt(self.role_anchor_geometry().center()) or QGuiApplication.primaryScreen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def role_anchor_geometry(self) -> QRect:
+        local = self.renderer.content_rect().toAlignedRect()
+        local = local.intersected(self.rect())
+        return local.translated(self.frameGeometry().topLeft())
+
+    def _current_overlay_layout(self):
+        area = self._screen_area()
+        if area is None:
+            return None
+        self.bubble.set_maximum_panel_height(max(160, int(area.height() * 0.40)))
+        self.conversation.layout().activate()
+        conversation_height = max(86, self.conversation.sizeHint().height())
+        focus_width = 390 if self.ui_state == UiState.FOCUS else 0
+        selected = self.overlay_anchor.place(
+            self.role_anchor_geometry(),
+            area,
+            conversation_width=ConversationChrome.DEFAULT_WIDTH,
+            conversation_height=conversation_height,
+            focus_width=focus_width,
+            side=self.overlay_side,
+        )
+        self.overlay_side = selected.side
+        self.bubble.set_side(selected.side)
+        return selected
+
+    def reposition_overlays(self, recompute_side: bool = False):
+        if not hasattr(self, "conversation"):
+            return
+        area = self._screen_area()
+        if area is None:
+            return
+        if recompute_side or self.overlay_side not in {"left", "right"}:
+            self.overlay_side = self.overlay_anchor.choose_side(
+                self.role_anchor_geometry(),
+                area,
+                conversation_width=ConversationChrome.DEFAULT_WIDTH,
+                focus_width=390 if self.ui_state == UiState.FOCUS else 0,
+                preferred=self.overlay_side,
+            )
+        layout = self._current_overlay_layout()
+        if layout is None:
+            return
+        self._set_overlay_target(self.conversation, layout.conversation)
+        if self.ui_state == UiState.FOCUS and layout.focus is not None:
+            self._set_overlay_target(self.focus_panel, layout.focus)
+
+    def _set_overlay_target(self, widget: QWidget, target: QRect):
+        for animation in self.overlay_animations:
+            if animation.get("widget") is widget:
+                if animation.get("showing"):
+                    animation["end"] = QRect(target)
+                else:
+                    animation["end"] = self.overlay_anchor.collapsed_geometry(
+                        target,
+                        self.role_anchor_geometry(),
+                        self.overlay_side or "left",
+                    )
+                return
+        if widget.isVisible():
+            widget.setGeometry(target)
+
+    def _show_overlay(self, widget: QWidget, target: QRect, *, animate: bool):
+        if not animate:
+            self._cancel_overlay_animation(widget)
+            widget.setWindowOpacity(1.0)
+            widget.setGeometry(target)
+            widget.show()
+            widget.raise_()
+            if hasattr(widget, "ensure_latest_visible"):
+                widget.ensure_latest_visible()
+            return
+        start = self.overlay_anchor.collapsed_geometry(target, self.role_anchor_geometry(), self.overlay_side or "left")
+        widget.setWindowOpacity(0.0)
+        widget.setGeometry(start)
+        widget.show()
+        widget.raise_()
+        self._begin_overlay_animation(widget, start, target, showing=True)
+
+    def _hide_overlay(self, widget: QWidget, *, animate: bool):
+        if not widget.isVisible():
+            return
+        if not animate:
+            self._cancel_overlay_animation(widget)
+            widget.hide()
+            widget.setWindowOpacity(1.0)
+            return
+        start = widget.geometry()
+        end = self.overlay_anchor.collapsed_geometry(start, self.role_anchor_geometry(), self.overlay_side or "left")
+        self._begin_overlay_animation(widget, start, end, showing=False)
+
+    def _begin_overlay_animation(
+        self,
+        widget: QWidget,
+        start: QRect,
+        end: QRect,
+        *,
+        showing: bool,
+    ):
+        self._cancel_overlay_animation(widget)
+        self.overlay_animations.append(
+            {
+                "widget": widget,
+                "start": QRect(start),
+                "end": QRect(end),
+                "started": time.monotonic(),
+                "duration": 0.14,
+                "showing": showing,
+            }
+        )
+
+    def _cancel_overlay_animation(self, widget: QWidget):
+        self.overlay_animations = [
+            animation for animation in self.overlay_animations if animation.get("widget") is not widget
+        ]
+
+    def _tick_overlay_animations(self, now: float):
+        remaining: list[dict[str, object]] = []
+        for animation in self.overlay_animations:
+            widget = animation.get("widget")
+            start = animation.get("start")
+            end = animation.get("end")
+            if not isinstance(widget, QWidget) or not isinstance(start, QRect) or not isinstance(end, QRect):
+                continue
+            duration = max(0.001, float(animation.get("duration") or 0.14))
+            raw = max(0.0, min(1.0, (now - float(animation.get("started") or now)) / duration))
+            progress = raw * raw * (3.0 - 2.0 * raw)
+
+            def mix(a: int, b: int) -> int:
+                return int(round(a + (b - a) * progress))
+
+            widget.setGeometry(
+                mix(start.x(), end.x()),
+                mix(start.y(), end.y()),
+                max(1, mix(start.width(), end.width())),
+                max(1, mix(start.height(), end.height())),
+            )
+            showing = bool(animation.get("showing"))
+            widget.setWindowOpacity(progress if showing else 1.0 - progress)
+            if raw >= 1.0:
+                if showing:
+                    widget.setWindowOpacity(1.0)
+                    widget.setGeometry(end)
+                    if hasattr(widget, "ensure_latest_visible"):
+                        widget.ensure_latest_visible()
+                else:
+                    widget.hide()
+                    widget.setWindowOpacity(1.0)
+                continue
+            remaining.append(animation)
+        self.overlay_animations = remaining
+
+    def _next_async_generation(self, channel: str) -> int:
+        with self._generation_lock:
+            generation = self._async_generations.get(channel, 0) + 1
+            self._async_generations[channel] = generation
+            return generation
+
+    def _is_current_generation(self, channel: str, generation: object) -> bool:
+        try:
+            expected = int(generation)
+        except (TypeError, ValueError):
+            return False
+        with self._generation_lock:
+            return not self.shutting_down and self._async_generations.get(channel) == expected
+
+    def _invalidate_async_generations(self):
+        with self._generation_lock:
+            for channel in tuple(self._async_generations):
+                self._async_generations[channel] += 1
+
+    def _start_worker(self, target, *, name: str) -> threading.Thread:
+        context = copy_context()
+        muted = self.temporary_mode or self.session_switching or privacy_active()
+        def runner():
+            try:
+                def invoke():
+                    with private_logs(muted):
+                        try:
+                            target()
+                        except Exception:
+                            if not muted:
+                                raise
+                            # Keep late private worker failures out of the
+                            # threading excepthook after ordinary logs resume.
+                context.run(invoke)
+            finally:
+                with self._workers_lock:
+                    self._workers.discard(threading.current_thread())
+
+        thread = threading.Thread(target=runner, daemon=True, name=name)
+        with self._workers_lock:
+            self._workers.add(thread)
+        thread.start()
+        return thread
+
+    def _register_active_response(self, response) -> bool:
+        with self._active_response_lock:
+            if self.shutting_down:
+                should_close = True
+            else:
+                self._active_response = response
+                should_close = False
+        if should_close:
+            try:
+                response.close()
+            except Exception:
+                pass
+            return False
+        return True
+
+    def _release_active_response(self, response) -> None:
+        with self._active_response_lock:
+            if self._active_response is response:
+                self._active_response = None
+
+    def _close_active_response(self) -> None:
+        with self._active_response_lock:
+            response = self._active_response
+            self._active_response = None
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                LOGGER.exception("chat_response_close_failed")
+
+    def _join_workers(self, timeout: float = 0.75) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._workers_lock:
+            workers = list(self._workers)
+        for worker in workers:
+            if worker is threading.current_thread() or not worker.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(remaining)
+        with self._workers_lock:
+            remaining_workers = sum(1 for worker in self._workers if worker.is_alive())
+        if remaining_workers:
+            LOGGER.warning("desktop_workers_still_running count=%s", remaining_workers)
+
+    def apply_mode_result(self, result: object):
+        payload = result if isinstance(result, dict) else {}
+        if not self._is_current_generation("mode", payload.get("generation")):
+            return
+        self.apply_mode_change(
+            str(payload.get("mode") or "normal"),
+            str(payload.get("current_model") or ""),
+            str(payload.get("normal_model") or ""),
+            str(payload.get("serious_model") or ""),
+            bool(payload.get("ok")),
+            str(payload.get("message") or ""),
+        )
+
+    def apply_vision_mode_result(self, result: object):
+        payload = result if isinstance(result, dict) else {}
+        if not self._is_current_generation("vision", payload.get("generation")):
+            return
+        self.apply_vision_mode_change(
+            bool(payload.get("enabled")),
+            bool(payload.get("ok")),
+            str(payload.get("message") or ""),
+        )
+
+    def handle_global_hotkey(self):
+        if self.shutting_down:
+            return
+        self.show_input()
+        self.raise_()
+
+    def handle_hotkey_status(self, status: object):
+        state = getattr(status, "state", None)
+        if isinstance(state, HotkeyState):
+            self.hotkey_state = state
+        if state == HotkeyState.CONFLICT:
+            LOGGER.warning("global_hotkey_unavailable reason=conflict")
+        elif state == HotkeyState.FAILED:
+            LOGGER.warning("global_hotkey_unavailable reason=failed")
+
+    def refresh_health_async(self):
+        chat_generation = self._chat_generation
+        def worker():
+            try:
+                response = requests.get(
+                    HEALTH_URL,
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                healthy = payload.get("status") == "ok"
+                session = payload.get("session")
+                if isinstance(session, dict):
+                    self.bridge.session_result.emit({"ok": True, **session, "_expected_chat_generation": chat_generation})
+                message = "" if healthy else "Glossa 核心或 Ollama 当前不可用"
+            except Exception as exc:
+                LOGGER.warning("health_refresh_failed error=%s", exc.__class__.__name__)
+                healthy = False
+                message = "Glossa 本地核心没有响应"
+            self.bridge.health_changed.emit(healthy, message)
+
+        self._start_worker(worker, name="glossa-health-refresh")
+
+    def apply_health_change(self, healthy: bool, message: str):
+        if self.shutting_down:
+            return
+        self.backend_available = bool(healthy)
+        self.health_message = str(message or "")
+        self.update()
+
+    def refresh_memory_async(self):
+        if self.temporary_mode or self.session_switching:
+            self.focus_panel.set_memory("", "临时会话不使用或保存长期记忆")
+            return
+        generation = self._next_async_generation("memory")
+        self.focus_panel.set_memory_status("正在读取…")
+
+        def worker():
+            try:
+                response = requests.get(MEMORY_URL, headers=api_headers(), timeout=MODE_REQUEST_TIMEOUT)
+                response.raise_for_status()
+                payload = response.json()
+                result = {
+                    "ok": True,
+                    "summary": str(payload.get("summary") or ""),
+                    "message": "已读取长期记忆",
+                    "generation": generation,
+                }
+            except Exception as exc:
+                LOGGER.warning("memory_read_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "ok": False,
+                    "message": "长期记忆暂时读不到",
+                    "generation": generation,
+                }
+            self.bridge.memory_loaded.emit(result)
+
+        self._start_worker(worker, name="glossa-memory-read")
+
+    def save_memory_async(self, summary: str):
+        if self.temporary_mode or self.session_switching:
+            self.focus_panel.set_memory_status("临时会话不保存长期记忆")
+            return
+        generation = self._next_async_generation("memory")
+        self.focus_panel.set_memory_status("正在保存…")
+
+        def worker():
+            try:
+                response = requests.put(
+                    MEMORY_URL,
+                    json={"summary": str(summary or "")},
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                result = {
+                    "ok": True,
+                    "summary": str(payload.get("summary") or ""),
+                    "message": "长期记忆已保存" if summary.strip() else "长期记忆已清空",
+                    "generation": generation,
+                }
+            except Exception as exc:
+                LOGGER.warning("memory_save_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "ok": False,
+                    "message": "长期记忆没有保存成功",
+                    "generation": generation,
+                }
+            self.bridge.memory_saved.emit(result)
+
+        self._start_worker(worker, name="glossa-memory-save")
+
+    def clear_memory_async(self):
+        if self.temporary_mode or self.session_switching:
+            self.focus_panel.set_memory_status("临时会话不修改普通会话的记忆")
+            return
+        generation = self._next_async_generation("memory")
+        self.focus_panel.set_memory_status("正在清空…")
+
+        def worker():
+            try:
+                response = requests.delete(
+                    MEMORY_URL,
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                result = {
+                    "ok": True,
+                    "summary": "",
+                    "message": "长期记忆和待总结内容已清空",
+                    "generation": generation,
+                }
+            except Exception as exc:
+                LOGGER.warning("memory_clear_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "ok": False,
+                    "message": "长期记忆没有清空成功",
+                    "generation": generation,
+                }
+            self.bridge.memory_saved.emit(result)
+
+        self._start_worker(worker, name="glossa-memory-clear")
+
+    def apply_memory_result(self, result: object):
+        payload = result if isinstance(result, dict) else {}
+        if self.shutting_down:
+            return
+        generation = payload.get("generation")
+        if generation is not None and not self._is_current_generation("memory", generation):
+            return
+        if payload.get("ok"):
+            self.focus_panel.set_memory(
+                str(payload.get("summary") or ""),
+                str(payload.get("message") or "已完成"),
+            )
+        else:
+            self.focus_panel.set_memory_status(str(payload.get("message") or "操作失败"))
+
+    def refresh_core_memory_async(self):
+        if self.temporary_mode or self.session_switching:
+            self.focus_panel.set_core_memory("", "临时会话不使用或保存核心记忆")
+            return
+        generation = self._next_async_generation("core_memory")
+        self.focus_panel.set_core_memory_status("正在读取…")
+
+        def worker():
+            try:
+                response = requests.get(
+                    CORE_MEMORY_URL,
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                result = {
+                    "ok": True,
+                    "content": str(payload.get("content") or ""),
+                    "message": "已读取核心记忆",
+                    "generation": generation,
+                }
+            except Exception as exc:
+                LOGGER.warning("core_memory_read_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "ok": False,
+                    "message": "核心记忆暂时读不到",
+                    "generation": generation,
+                }
+            self.bridge.core_memory_loaded.emit(result)
+
+        self._start_worker(worker, name="glossa-core-memory-read")
+
+    def save_core_memory_async(self, content: str):
+        if self.temporary_mode or self.session_switching:
+            self.focus_panel.set_core_memory_status("临时会话不保存核心记忆")
+            return
+        generation = self._next_async_generation("core_memory")
+        self.focus_panel.set_core_memory_status("正在保存…")
+
+        def worker():
+            try:
+                response = requests.put(
+                    CORE_MEMORY_URL,
+                    json={"content": str(content or "")},
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                result = {
+                    "ok": True,
+                    "content": str(payload.get("content") or ""),
+                    "message": "核心记忆已保存" if content.strip() else "核心记忆已清空",
+                    "generation": generation,
+                }
+            except Exception as exc:
+                LOGGER.warning("core_memory_save_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "ok": False,
+                    "message": "核心记忆没有保存成功",
+                    "generation": generation,
+                }
+            self.bridge.core_memory_saved.emit(result)
+
+        self._start_worker(worker, name="glossa-core-memory-save")
+
+    def apply_core_memory_result(self, result: object):
+        payload = result if isinstance(result, dict) else {}
+        if self.shutting_down:
+            return
+        generation = payload.get("generation")
+        if generation is not None and not self._is_current_generation("core_memory", generation):
+            return
+        if payload.get("ok"):
+            self.focus_panel.set_core_memory(
+                str(payload.get("content") or ""),
+                str(payload.get("message") or "已完成"),
+            )
+        else:
+            self.focus_panel.set_core_memory_status(str(payload.get("message") or "操作失败"))
+
+    def refresh_focus_turns(self):
+        history_page = self.turn_store.list_turn_page(
+            limit=self.focus_panel.HISTORY_PAGE_SIZE,
+        )
+        self.history_page_cursor = history_page.get("next_cursor")
+        self.focus_panel.set_history_page(
+            history_page.get("turns") or [],
+            reset=True,
+            has_more=bool(history_page.get("has_more")),
+            remaining=int(history_page.get("remaining") or 0),
+        )
+
+        source_page = self.turn_store.list_turn_page(
+            limit=self.focus_panel.SOURCE_PAGE_SIZE,
+            evidence_only=True,
+        )
+        self.source_page_cursor = source_page.get("next_cursor")
+        self.focus_panel.set_source_page(
+            source_page.get("turns") or [],
+            reset=True,
+            has_more=bool(source_page.get("has_more")),
+            remaining=int(source_page.get("remaining") or 0),
+        )
+
+    def load_older_history(self):
+        cursor = self.history_page_cursor
+        if not cursor:
+            return
+        page = self.turn_store.list_turn_page(
+            limit=self.focus_panel.HISTORY_PAGE_SIZE,
+            before=cursor,
+        )
+        if page.get("cursor_valid") is False:
+            self.refresh_focus_turns()
+            return
+        self.history_page_cursor = page.get("next_cursor")
+        self.focus_panel.set_history_page(
+            page.get("turns") or [],
+            reset=False,
+            has_more=bool(page.get("has_more")),
+            remaining=int(page.get("remaining") or 0),
+        )
+
+    def load_older_sources(self):
+        cursor = self.source_page_cursor
+        if not cursor:
+            return
+        page = self.turn_store.list_turn_page(
+            limit=self.focus_panel.SOURCE_PAGE_SIZE,
+            before=cursor,
+            evidence_only=True,
+        )
+        if page.get("cursor_valid") is False:
+            self.refresh_focus_turns()
+            return
+        self.source_page_cursor = page.get("next_cursor")
+        self.focus_panel.set_source_page(
+            page.get("turns") or [],
+            reset=False,
+            has_more=bool(page.get("has_more")),
+            remaining=int(page.get("remaining") or 0),
+        )
+
+    def clear_turn_history(self):
+        self.turn_store.clear()
+        self.refresh_focus_turns()
+        self.conversation.status_strip.set_stage("本地历史已清空")
+
+    def clear_source_locations(self):
+        changed = self.turn_store.clear_locations()
+        self.refresh_focus_turns()
+        self.conversation.status_strip.set_stage(f"已清除 {changed} 轮的路径和网址")
+
+    def replay_workspace(self, workspace: object):
+        if not isinstance(workspace, dict):
+            return
+        self.code_workspace.set_workspace(workspace)
+        self.show_focus("code")
+
+    def detach_code_workspace(self):
+        if self.workspace_detached:
+            return
+        self.workspace_detached = True
+        self.focus_panel.workspace_host_layout.removeWidget(self.code_workspace)
+        self.code_workspace.hide()
+        self.code_workspace.setParent(self)
+        self.code_workspace.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.code_workspace.setMinimumSize(520, 340)
+        self.code_workspace.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        self.code_workspace.resize(GlossaWorkspace.DEFAULT_WIDTH, GlossaWorkspace.DEFAULT_HEIGHT)
+        self.focus_panel.set_workspace_detached(True)
+        self.code_workspace.show_workspace()
+
+    def redock_code_workspace(self):
+        if not self.workspace_detached:
+            self.focus_panel.attach_workspace(self.code_workspace)
+            return
+        self.workspace_detached = False
+        self.code_workspace.hide()
+        self.code_workspace.setMinimumSize(300, 240)
+        self.focus_panel.set_workspace_detached(False)
+        self.focus_panel.attach_workspace(self.code_workspace)
+        if self.ui_state == UiState.FOCUS and self.focus_panel.active_tab() == "code":
+            self.code_workspace.show()
+
+    def _companion_signal(self) -> str:
+        if self.busy:
+            return "generating"
+        if self.backend_available is False:
+            return "unavailable"
+        if self.unread_message:
+            return "unread"
+        return "mode"
+
+    def update_elapsed_status(self):
+        if self.busy and self.active_request_started_at is not None:
+            elapsed = max(0, int(time.monotonic() - self.active_request_started_at))
+            self.conversation.status_strip.set_elapsed(elapsed)
+
+    def tick(self):
+        now = time.monotonic()
+        self._tick_overlay_animations(now)
+        self.bubble.tick_ornaments(now, busy=self.busy, unread=bool(self.unread_message))
+
+        if not self.dragging:
+            speed = math.hypot(self.velocity.x(), self.velocity.y())
+            if speed > 0.5:
+                self.move(self.x() + int(self.velocity.x()), self.y() + int(self.velocity.y()))
+                self.velocity *= 0.86
+            else:
+                inertia_finished = speed > 0.0
+                self.velocity = QPointF(0, 0)
+                if inertia_finished:
+                    self.keep_role_on_available_screen()
+                    self.reposition_overlays(recompute_side=True)
+
+        self.update()
+
+    def _render_state(self, now: float) -> GlossaRenderState:
+        phase = now - self.start_time
+        raw_progress = max(0.0, min(1.0, (now - self.transition_started) / self.transition_duration))
+        transition_progress = raw_progress * raw_progress * (3 - 2 * raw_progress)
+        return GlossaRenderState(
+            phase=phase,
+            breath=math.sin(phase * 2.0) * 1.0,
+            mode=self.mode,
+            previous_mode=self.previous_mode,
+            mode_switching=self.mode_switching,
+            companion_hover=self.companion_hover,
+            companion_signal=self._companion_signal(),
+            visual_state=self.visual_state,
+            previous_visual_state=self.previous_visual_state,
+            transition_progress=transition_progress,
+        )
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        self.renderer.render(painter, self._render_state(time.monotonic()))
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, "conversation"):
+            QTimer.singleShot(0, self.reposition_overlays)
+
+    def dragEnterEvent(self, event):
+        if self.busy or not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        local_files = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if local_files:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if self.busy:
+            event.ignore()
+            return
+        local_files = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if not local_files:
+            event.ignore()
+            return
+        self.add_attachment_paths(local_files)
+        event.acceptProposedAction()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self.renderer.mode_button_rect().contains(event.position()):
+                # The mode button used to return before clearing drag inertia.
+                # After a previous fling, Glossa therefore kept moving while
+                # the user tried to reach her, which felt like cursor repulsion.
+                self.dragging = False
+                self.velocity = QPointF(0, 0)
+                self.toggle_serious_mode()
+                event.accept()
+                return
+            self.dragging = True
+            self.velocity = QPointF(0, 0)
+            self.drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.last_global_pos = event.globalPosition().toPoint()
+            self.setCursor(QCursor(Qt.ClosedHandCursor))
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        hover = self.renderer.mode_button_rect().contains(event.position())
+        if hover != self.companion_hover:
+            self.companion_hover = hover
+            self.update_mode_tooltip()
+            self.update()
+
+        left_button_held = bool(event.buttons() & Qt.LeftButton)
+        if self.dragging and not left_button_held:
+            # Mouse release can be lost when another top-level overlay gains
+            # focus. Never let later no-button moves keep towing the window.
+            self.dragging = False
+            self.velocity = QPointF(0, 0)
+            self.keep_role_on_available_screen()
+            self.reposition_overlays(recompute_side=True)
+
+        if self.dragging and left_button_held:
+            global_pos = event.globalPosition().toPoint()
+            self.move(global_pos - self.drag_offset)
+            delta = global_pos - self.last_global_pos
+            self.velocity = QPointF(delta.x(), delta.y())
+            if abs(delta.x()) > 1:
+                self.bubble.impulse_tassel(-delta.x() * 3.5)
+            self.last_global_pos = global_pos
+            event.accept()
+        elif self.companion_hover:
+            self.setCursor(QCursor(Qt.PointingHandCursor))
+        else:
+            self.setCursor(QCursor(Qt.ArrowCursor))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.dragging = False
+            # Stop exactly where the user releases Glossa.  Carrying the last
+            # drag delta into tick() makes the window keep sliding away from
+            # the cursor and feels like the character is repelling it.
+            self.velocity = QPointF(0, 0)
+            self.keep_role_on_available_screen()
+            self.reposition_overlays(recompute_side=True)
+            if self.renderer.mode_button_rect().contains(event.position()):
+                self.setCursor(QCursor(Qt.PointingHandCursor))
+            else:
+                self.setCursor(QCursor(Qt.ArrowCursor))
+            event.accept()
+
+    def leaveEvent(self, event):
+        # A window leave may arrive without a final move outside the fire
+        # spirit. Clear the enlarged hover visual so its moving edge cannot
+        # appear to dodge the cursor in serious mode.
+        if self.companion_hover:
+            self.companion_hover = False
+            self.update_mode_tooltip()
+            self.update()
+        if not self.dragging:
+            self.setCursor(QCursor(Qt.ArrowCursor))
+        super().leaveEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self.renderer.mode_button_rect().contains(event.position()):
+                event.accept()
+                return
+            self.show_input()
+            event.accept()
+
+    def contextMenuEvent(self, event):
+        panel = GlossaContextPanel(self)
+        panel.adjustSize()
+        panel.move(self.panel_popup_position(event.globalPos(), panel))
+        panel.show()
+
+    def panel_popup_position(self, global_pos: QPoint, panel: "GlossaContextPanel") -> QPoint:
+        x = global_pos.x()
+        y = global_pos.y()
+        screen = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.left() + 6, min(x, area.right() - panel.width() - 6))
+            y = max(area.top() + 6, min(y, area.bottom() - panel.height() - 6))
+        return QPoint(x, y)
+
+    def closeEvent(self, event):
+        if self.shutting_down:
+            event.accept()
+            return
+        self.shutting_down = True
+        if self.temporary_mode:
+            self._chat_generation += 1
+            self._clear_temporary_ui()
+            self._normal_ui_snapshot = None
+        self._invalidate_async_generations()
+        for timer in (
+            self.frame_timer,
+            self.elapsed_timer,
+            self.health_timer,
+        ):
+            timer.stop()
+        if self.busy:
+            self.stop_active_request()
+        self._close_active_response()
+        try:
+            self.global_hotkey.close()
+        except Exception:
+            LOGGER.exception("global_hotkey_close_failed")
+        self._join_workers()
+        self.overlay_animations.clear()
+        self.conversation.hide()
+        self.focus_panel.hide()
+        self.code_workspace.hide()
+        event.accept()
+        signal_full_shutdown()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.step_back_ui()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def refresh_mode_async(self):
+        generation = self._next_async_generation("mode")
+        fallback = (
+            self.mode,
+            self.current_model_name,
+            self.normal_model_name,
+            self.serious_model_name,
+        )
+
+        def worker():
+            try:
+                response = requests.get(
+                    MODE_URL,
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                data = response.json()
+                mode, current_model, normal_model, serious_model = self.parse_mode_payload(data)
+                result = {
+                    "generation": generation,
+                    "mode": mode,
+                    "current_model": current_model,
+                    "normal_model": normal_model,
+                    "serious_model": serious_model,
+                    "ok": True,
+                    "message": "",
+                }
+            except Exception as exc:
+                LOGGER.warning("mode_refresh_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "generation": generation,
+                    "mode": fallback[0],
+                    "current_model": fallback[1],
+                    "normal_model": fallback[2],
+                    "serious_model": fallback[3],
+                    "ok": False,
+                    "message": "",
+                }
+            self.bridge.mode_result.emit(result)
+
+        self._start_worker(worker, name="glossa-mode-refresh")
+
+    def refresh_vision_mode_async(self):
+        generation = self._next_async_generation("vision")
+
+        def worker():
+            try:
+                response = requests.get(
+                    VISION_MODE_URL,
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                data = response.json()
+                enabled = bool(data.get("vision_mode", False))
+                self.bridge.vision_mode_result.emit(
+                    {
+                        "generation": generation,
+                        "enabled": enabled,
+                        "ok": True,
+                        "message": "",
+                    }
+                )
+            except Exception as exc:
+                LOGGER.warning("vision_mode_refresh_failed error=%s", exc.__class__.__name__)
+
+        self._start_worker(worker, name="glossa-vision-refresh")
+
+    def toggle_vision_mode(self):
+        if self.busy:
+            self.conversation.status_strip.set_stage("这一轮结束后才能切换识图模式")
+            return
+
+        target = not self.vision_mode
+        generation = self._next_async_generation("vision")
+
+        def worker():
+            try:
+                response = requests.post(
+                    VISION_MODE_URL,
+                    json={"enabled": target},
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                data = response.json()
+                enabled = bool(data.get("vision_mode", target))
+                message = (
+                    "识图模式开了，之后每句话我都会先看一眼你的屏幕再回答。"
+                    if enabled
+                    else "识图模式关了，我恢复自己判断要不要看屏幕。"
+                )
+                self.bridge.vision_mode_result.emit(
+                    {
+                        "generation": generation,
+                        "enabled": enabled,
+                        "ok": True,
+                        "message": message,
+                    }
+                )
+            except Exception as exc:
+                LOGGER.warning("vision_mode_toggle_failed error=%s", exc.__class__.__name__)
+                self.bridge.vision_mode_result.emit(
+                    {
+                        "generation": generation,
+                        "enabled": not target,
+                        "ok": False,
+                        "message": "识图开关没有切换成功，本地核心没有回应。",
+                    }
+                )
+
+        self._start_worker(worker, name="glossa-vision-toggle")
+
+    def apply_vision_mode_change(self, enabled: bool, ok: bool, message: str):
+        if self.shutting_down:
+            return
+        if ok:
+            self.vision_mode = enabled
+        if message:
+            self.set_ui_state(UiState.CONVERSATION)
+            self.conversation.status_strip.set_stage(message)
+        self.update()
+
+    def toggle_serious_mode(self):
+        if self.busy:
+            self.conversation.status_strip.set_stage("这一轮结束后才能切换模式")
+            return
+        if self.mode_switching:
+            return
+
+        target_mode = "normal" if self.mode == "serious" else "serious"
+        generation = self._next_async_generation("mode")
+        fallback = (
+            self.mode,
+            self.current_model_name,
+            self.normal_model_name,
+            self.serious_model_name,
+        )
+        self.mode_switching = True
+        self.update()
+
+        def worker():
+            try:
+                response = requests.post(
+                    MODE_URL,
+                    json={"mode": target_mode},
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                data = response.json()
+                mode, current_model, normal_model, serious_model = self.parse_mode_payload(data)
+                size = self.model_size(current_model)
+                mode_name = "认真模式" if mode == "serious" else "普通模式"
+                message = f"{mode_name}：{size}" if size else mode_name
+                result = {
+                    "generation": generation,
+                    "mode": mode,
+                    "current_model": current_model,
+                    "normal_model": normal_model,
+                    "serious_model": serious_model,
+                    "ok": True,
+                    "message": message,
+                }
+            except Exception as exc:
+                LOGGER.warning("serious_mode_toggle_failed error=%s", exc.__class__.__name__)
+                result = {
+                    "generation": generation,
+                    "mode": fallback[0],
+                    "current_model": fallback[1],
+                    "normal_model": fallback[2],
+                    "serious_model": fallback[3],
+                    "ok": False,
+                    "message": "模式没有切换成功，我保留了当前模式。",
+                }
+            self.bridge.mode_result.emit(result)
+
+        self._start_worker(worker, name="glossa-mode-toggle")
+
+    def parse_mode_payload(self, data: dict) -> tuple[str, str, str, str]:
+        mode = "serious" if data.get("mode") == "serious" else "normal"
+        current_model = data.get("used_model") or data.get("current_model") or ""
+        available = data.get("available_modes") or {}
+        normal_info = available.get("normal") or {}
+        serious_info = available.get("serious") or {}
+        normal_model = normal_info.get("model_name") or (current_model if mode == "normal" else self.normal_model_name)
+        serious_model = serious_info.get("model_name") or (current_model if mode == "serious" else self.serious_model_name)
+        return mode, current_model, normal_model, serious_model
+
+    def apply_mode_change(
+        self,
+        mode: str,
+        current_model: str,
+        normal_model: str,
+        serious_model: str,
+        ok: bool,
+        message: str,
+    ):
+        if self.shutting_down:
+            return
+        self.mode_switching = False
+        if not ok:
+            if message:
+                self.set_ui_state(UiState.CONVERSATION)
+                self.conversation.status_strip.set_stage(message)
+            self.update()
+            return
+
+        self.set_mode_visual(mode)
+        self.current_model_name = current_model
+        self.normal_model_name = normal_model
+        self.serious_model_name = serious_model
+        self.conversation.status_strip.set_mode_model(self.mode, self.current_model_name)
+        self.update_mode_tooltip()
+
+        if message:
+            self.set_ui_state(UiState.CONVERSATION)
+            self.conversation.status_strip.set_stage(message)
+            if self.mode == "serious":
+                self.emotion = "thinking"
+            else:
+                self.emotion = "idle"
+                self.set_visual_state("normal")
+        self.update()
+
+    @staticmethod
+    def model_size(model_name: str, fallback: str = "") -> str:
+        return model_size_label(model_name) or fallback
+
+    def mode_label_text(self) -> str:
+        if self.mode == "serious":
+            size = self.model_size(self.serious_model_name or self.current_model_name)
+            return f"认真模式 · {size}" if size else "认真模式"
+        size = self.model_size(self.normal_model_name or self.current_model_name)
+        return f"普通模式 · {size}" if size else "普通模式"
+
+    def mode_status_label(self) -> str:
+        return f"当前模式：{self.mode_label_text()}"
+
+    def update_mode_tooltip(self):
+        self.setToolTip(self.mode_label_text() if self.companion_hover else "")
+
+    def show_input(self):
+        self.set_ui_state(UiState.CONVERSATION)
+        self.entry.setEnabled(not self.busy)
+        self.attachment_btn.setEnabled(not self.busy)
+        self.refresh_attachment_bar()
+        self.refresh_send_button()
+        self.conversation.focus_entry()
+
+    def toggle_conversation_dialog(self):
+        """Hide or restore the side conversation without discarding its draft."""
+
+        if self.ui_state == UiState.SILENT:
+            self.show_input()
+        else:
+            self.set_ui_state(UiState.SILENT)
+
+    def choose_attachments(self):
+        if self.busy:
+            self.conversation.status_strip.set_stage("这一轮结束后才能再加附件")
+            return
+        selected, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择要发给 Glossa 的附件",
+            str(Path.home()),
+            SUPPORTED_FILE_DIALOG_FILTER,
+        )
+        if selected:
+            self.add_attachment_paths(selected)
+
+    def add_attachment_paths(self, raw_paths: list[str] | tuple[str, ...]):
+        current = list(self.attachment_paths)
+        errors = []
+        added = 0
+        for raw_path in raw_paths:
+            try:
+                sources = inspect_attachment_sources([*current, raw_path])
+            except AttachmentBatchError as exc:
+                errors.extend(exc.errors)
+                continue
+            updated = [source.path for source in sources]
+            if len(updated) > len(current):
+                added += 1
+            current = updated
+
+        self.attachment_paths = current
+        self.show_input()
+        self.refresh_attachment_bar()
+        if errors:
+            self.conversation.status_strip.set_stage(errors[0].user_message)
+            self.emotion = "annoyed"
+        elif added:
+            self.conversation.status_strip.set_stage(f"已添加 {added} 个附件")
+            self.emotion = "happy"
+
+    def remove_attachment(self, target: Path):
+        key = str(target).casefold()
+        self.attachment_paths = [path for path in self.attachment_paths if str(path).casefold() != key]
+        self.refresh_attachment_bar()
+        self.refresh_send_button()
+
+    def refresh_attachment_bar(self):
+        while self.attachment_layout.count():
+            item = self.attachment_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        count = len(self.attachment_paths)
+        if count:
+            available = max(74, (416 - max(0, count - 1) * 4) // count)
+            chip_width = max(74, min(150, available))
+            metrics = QFontMetrics(QFont("Microsoft YaHei", 9))
+            for path in self.attachment_paths:
+                label = metrics.elidedText(path.name, Qt.ElideMiddle, max(34, chip_width - 23))
+                chip = QPushButton(f"{label}  ×", self.attachment_bar)
+                chip.setFixedHeight(26)
+                chip.setMaximumWidth(chip_width)
+                chip.setToolTip(f"{path.name}\n{path}")
+                chip.clicked.connect(lambda _checked=False, selected=path: self.remove_attachment(selected))
+                self.attachment_layout.addWidget(chip)
+            self.attachment_layout.addStretch(1)
+        self.attachment_bar.setVisible(bool(count) and self.ui_state != UiState.SILENT)
+        self.conversation._content_geometry_changed()
+
+    def refresh_send_button(self):
+        ready = bool(self.entry.text().strip() or self.attachment_paths)
+        self.send_btn.setEnabled(ready and not self.busy and not self.session_switching)
+
+    def show_code_workspace(self):
+        if self.workspace_detached:
+            self.code_workspace.show_workspace()
+            return
+        self.show_focus("code")
+
+    def choose_designated_workspace(self):
+        dialog = DesignatedWorkspaceDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.notice:
+            return
+        if self.ui_state == UiState.SILENT:
+            self.set_bubble(dialog.notice)
+        else:
+            self.conversation.status_strip.set_stage(dialog.notice)
+
+    def hide_input(self):
+        self.set_ui_state(UiState.SILENT)
+        self.setFocus(Qt.MouseFocusReason)
+
+    def toggle_temporary_chat(self):
+        if self.session_switching:
+            return
+        if not self.temporary_mode and (self.busy or self.mode_switching):
+            self.conversation.status_strip.set_stage("请等待当前回复完成，再进入临时会话")
+            return
+        self.session_switching = True
+        self.show_input()
+        self.conversation.set_temporary_mode(self.temporary_mode, switching=True)
+        self.entry.setEnabled(False)
+        self.send_btn.setEnabled(False)
+        if self.temporary_mode:
+            self._chat_generation += 1
+            self._invalidate_async_generations()
+            self._clear_temporary_ui()
+        self._request_session_change("exit" if self.temporary_mode else "enter")
+
+    def _request_session_change(self, action: str):
+        if self.shutting_down:
+            return
+        generation = self._next_async_generation("session")
+
+        def worker():
+            with private_logs():
+                try:
+                    endpoint = "/exit" if action == "exit" else "/temporary"
+                    response = requests.post(SESSION_URL + endpoint, headers=api_headers(), timeout=MODE_REQUEST_TIMEOUT)
+                    data = response.json()
+                    if not isinstance(data, dict):
+                        raise ValueError("invalid_session_response")
+                except Exception:
+                    data = {"ok": False, "message": "未能确认会话切换。请检查本地核心后重试；临时内容不会保存。"}
+                data.update(_session_action=action, generation=generation)
+                if not self.shutting_down:
+                    self.bridge.session_result.emit(data)
+
+        self._start_worker(worker, name="glossa-session-change")
+
+    def _clear_temporary_ui(self):
+        if self.turn_store.memory_only:
+            self.turn_store.clear()
+        self.entry.clear()
+        self.attachment_paths.clear()
+        self.refresh_attachment_bar()
+        self.set_bubble("")
+        self.last_reply_data = {}
+        self.last_turn_evidence = []
+        self.stream_partial_text = ""
+        self.stream_status_text = ""
+        self.unread_message = ""
+        self.inflight_draft = None
+        self.active_request_id = None
+        self.active_request_started_at = None
+        self.busy = False
+        self.conversation.set_busy(False)
+        self.conversation.status_strip.clear_turn()
+        self.focus_panel.set_turns([])
+        self.focus_panel.memory_editor.clear()
+        self.focus_panel.core_memory_editor.clear()
+        self.code_workspace.clear_content()
+        self.history_page_cursor = None
+        self.source_page_cursor = None
+        clear_render_caches()
+
+    def _activate_temporary_ui(self, session_id: str):
+        if not self.temporary_mode:
+            self._normal_ui_snapshot = {
+                "turn_store": self.turn_store, "bubble": self.bubble_text,
+                "draft": self.entry.text(), "attachments": list(self.attachment_paths),
+                "last_reply": self.last_reply_data, "evidence": self.last_turn_evidence,
+                "unread": self.unread_message, "mode": self.mode, "model": self.current_model_name,
+                "vision": self.vision_mode,
+                "memory_editor": self.focus_panel.memory_editor.toPlainText(),
+                "core_editor": self.focus_panel.core_memory_editor.toPlainText(),
+                "workspace": {"kind": "code", "title": self.code_workspace.current_title,
+                              "language": self.code_workspace.current_language, "content": self.code_workspace.editor.toPlainText()},
+                "workspace_visible": self.code_workspace.isVisible(),
+            }
+        self._chat_generation += 1
+        self._invalidate_async_generations()
+        self.turn_store = TurnStore(memory_only=True)
+        self.temporary_mode = True
+        self.temporary_session_id = session_id
+        self.sync_material()
+        self._clear_temporary_ui()
+        for name in ("memory", "core_memory"):
+            self.focus_panel.pages[name].setEnabled(False)
+        self.focus_panel.hide()
+        self.code_workspace.hide()
+        self.show_input()
+        self.conversation.status_strip.set_stage("本次对话只在内存中保留；退出后清空，恢复普通会话")
+
+    def _restore_normal_ui(self):
+        self._chat_generation += 1
+        self._invalidate_async_generations()
+        self._clear_temporary_ui()
+        normal = self._normal_ui_snapshot or {}
+        self.turn_store = normal.get("turn_store") or TurnStore()
+        self.temporary_mode = False
+        self.temporary_session_id = None
+        self._normal_ui_snapshot = None
+        self.sync_material()
+        for name in ("memory", "core_memory"):
+            self.focus_panel.pages[name].setEnabled(True)
+        self.entry.setText(str(normal.get("draft") or ""))
+        self.attachment_paths = list(normal.get("attachments") or [])
+        self.refresh_attachment_bar()
+        self.set_bubble(str(normal.get("bubble") or ""))
+        self.last_reply_data = dict(normal.get("last_reply") or {})
+        self.last_turn_evidence = list(normal.get("evidence") or [])
+        self.unread_message = str(normal.get("unread") or "")
+        self.conversation.status_strip.set_evidence(self.last_turn_evidence)
+        self.focus_panel.memory_editor.setPlainText(str(normal.get("memory_editor") or ""))
+        self.focus_panel.core_memory_editor.setPlainText(str(normal.get("core_editor") or ""))
+        self.set_mode_visual(str(normal.get("mode") or self.mode))
+        self.current_model_name = str(normal.get("model") or self.current_model_name)
+        self.vision_mode = bool(normal.get("vision", self.vision_mode))
+        self.code_workspace.set_workspace(normal.get("workspace") or {})
+        if not normal.get("workspace_visible"):
+            self.code_workspace.hide()
+        self.refresh_focus_turns()
+        self.conversation.status_strip.set_stage("临时会话已退出，本次内容已清除")
+
+    def apply_session_result(self, result: object):
+        if self.shutting_down or not isinstance(result, dict):
+            return
+        action = str(result.get("_session_action") or "status")
+        if result.get("_expected_chat_generation") is not None and result["_expected_chat_generation"] != self._chat_generation:
+            return
+        if action == "status" and (self.session_switching or self.busy):
+            return
+        if result.get("generation") is not None and not self._is_current_generation("session", result["generation"]):
+            return
+        if result.get("ending") and action == "exit":
+            self.conversation.status_strip.set_stage("正在停止生成并清空临时会话…")
+            QTimer.singleShot(700, lambda: self._request_session_change("exit"))
+            return
+        if not result.get("ok", True):
+            self.session_switching = False
+            self.conversation.set_temporary_mode(self.temporary_mode)
+            self.conversation.set_busy(self.busy)
+            self.conversation.status_strip.set_stage(str(result.get("message") or "切换未完成，请重试"))
+            self.refresh_send_button()
+            return
+        active = bool(result.get("temporary"))
+        if active and result.get("session_id") != self.temporary_session_id:
+            self._activate_temporary_ui(str(result["session_id"]))
+        elif not active and self.temporary_mode:
+            self._restore_normal_ui()
+        self.session_switching = False
+        self.conversation.set_temporary_mode(active)
+        if not active:
+            self.update_conversation_identity(result)
+        self.conversation.set_busy(self.busy)
+        self.refresh_send_button()
+        self.update_mode_tooltip()
+
+    def reset_chat(self):
+        if self.busy:
+            self.conversation.status_strip.set_stage("先暂停或等这一轮结束，再另开对话")
+            return
+        self.send_payload({"message": "重置对话", "reset": True}, draft={"message": self.entry.text(), "attachments": tuple(self.attachment_paths)})
+
+    def update_conversation_identity(self, data: dict):
+        cid = data.get("conversation_id")
+        if cid:
+            switched = self.active_conversation_id is not None and cid != self.active_conversation_id
+            self.active_conversation_id = str(cid)
+            self.active_conversation_title = str(data.get("conversation_title") or self.active_conversation_title or "未命名对话")
+            if switched:
+                self.set_bubble("")
+                self.last_reply_data = {}
+                self.last_turn_evidence = []
+                self.unread_message = ""
+                self.conversation.status_strip.clear_turn()
+                self.code_workspace.clear_content()
+        if not self.temporary_mode and self.active_conversation_id:
+            self.conversation.session_label.setText("普通会话 · " + self.active_conversation_title[:28])
+            self.conversation.session_label.setToolTip(self.active_conversation_title + "\n对话标识：" + self.active_conversation_id)
+
+    def send_message(self):
+        if self.busy:
+            return
+
+        text = self.entry.text().strip()
+        selected_paths = list(self.attachment_paths)
+        if not text and not selected_paths:
+            return
+
+        payload = {"message": text}
+        if text in {"/reset", "重置", "清空对话"}:
+            payload = {"message": "重置对话", "reset": True}
+            selected_paths = []
+        elif selected_paths:
+            payload["attachments"] = [{"path": str(path)} for path in selected_paths]
+
+        draft = {
+            "message": text,
+            "attachments": tuple(selected_paths),
+        }
+        self.entry.clear()
+        if selected_paths:
+            self.attachment_paths.clear()
+            self.refresh_attachment_bar()
+        self.send_payload(payload, draft=draft)
+
+    def restore_inflight_draft(self):
+        draft = self.inflight_draft
+        if not isinstance(draft, dict):
+            return
+        message = str(draft.get("message") or "")
+        raw_paths = draft.get("attachments")
+        paths = [Path(path) for path in raw_paths] if isinstance(raw_paths, (list, tuple)) else []
+        self.entry.setText(message)
+        self.attachment_paths = paths
+        if self.ui_state == UiState.SILENT:
+            self.show_input()
+        else:
+            self.conversation.show_conversation_controls()
+            self.conversation.focus_entry()
+        self.refresh_attachment_bar()
+
+    def send_payload(self, payload: dict, draft: dict[str, object] | None = None):
+        if self.busy or self.session_switching:
+            return
+        request_id = uuid.uuid4().hex
+        payload = dict(payload)
+        self._chat_generation += 1
+        chat_generation = self._chat_generation
+        private_delivery = self.temporary_mode
+        if private_delivery:
+            payload["session_id"] = self.temporary_session_id
+        payload["request_id"] = request_id
+        self.inflight_draft = dict(draft or {})
+        self.inflight_draft["request_id"] = request_id
+        self.inflight_draft["reset"] = bool(payload.get("reset"))
+        self.busy = True
+        self.active_request_id = request_id
+        self.stream_partial_text = ""
+        self.stream_status_text = ""
+        self.last_turn_evidence = []
+        self.emotion = "thinking"
+        self.set_visual_state("thinking")
+        self.answer_collapsed = False
+        self.set_bubble("")
+        self.conversation.status_strip.clear_turn()
+        self.conversation.status_strip.set_mode_model(self.mode, self.current_model_name)
+        self.conversation.status_strip.set_stage("正在生成…")
+        self.conversation.set_busy(True)
+        self.refresh_send_button()
+        request_started_at = time.monotonic()
+        self.active_request_started_at = request_started_at
+        QTimer.singleShot(
+            REQUEST_STATUS_INTERVAL_MS,
+            lambda: self.update_request_wait_status(request_started_at),
+        )
+
+        def worker():
+            response = None
+            try:
+                response = requests.post(
+                    API_STREAM_URL,
+                    json=payload,
+                    headers=api_headers(),
+                    stream=True,
+                    timeout=REQUEST_TIMEOUT,
+                )
+                if not self._register_active_response(response):
+                    raise RuntimeError("desktop_shutting_down")
+                response.raise_for_status()
+                final_result: dict | None = None
+                for raw_line in response.iter_lines(decode_unicode=False):
+                    if not raw_line:
+                        continue
+                    if isinstance(raw_line, bytes):
+                        line = raw_line.decode("utf-8")
+                    else:
+                        line = str(raw_line)
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        continue
+                    event_type = str(event.get("type") or "")
+                    if event_type == "result":
+                        candidate = event.get("result")
+                        if isinstance(candidate, dict):
+                            final_result = candidate
+                    elif event_type in {"status", "text_delta", "reset"}:
+                        self.bridge.progress.emit(event)
+                if final_result is None:
+                    raise ValueError("stream ended without a result event")
+                data = final_result
+                data.setdefault("request_id", request_id)
+                data["_delivery"] = "completed"
+            except requests.exceptions.ConnectionError:
+                LOGGER.warning("chat_request_failed error=connection")
+                data = {
+                    "ok": False,
+                    "reply": "Glossa 的本地核心还没启动。双击桌面 Glossa 再试。",
+                    "emotion": "annoyed",
+                    "action": "twitch",
+                    "intensity": 0.8,
+                    "duration_ms": 1400,
+                    "mode": self.mode,
+                    "used_model": self.current_model_name,
+                    "workspace": {},
+                    "request_id": request_id,
+                    "_delivery": "connection_failed",
+                }
+            except requests.exceptions.Timeout:
+                LOGGER.warning("chat_request_failed error=timeout")
+                data = {
+                    "ok": False,
+                    "reply": "Glossa 的本地核心连接超时，请确认它仍在运行。",
+                    "emotion": "sleepy",
+                    "action": "sleep",
+                    "intensity": 0.4,
+                    "duration_ms": 1600,
+                    "mode": self.mode,
+                    "used_model": self.current_model_name,
+                    "workspace": {},
+                    "request_id": request_id,
+                    "_delivery": "connection_timeout",
+                }
+            except Exception as exc:
+                LOGGER.exception("chat_request_failed error=%s", exc.__class__.__name__)
+                data = {
+                    "ok": False,
+                    "reply": f"连接出了点问题：{exc.__class__.__name__}",
+                    "emotion": "annoyed",
+                    "action": "twitch",
+                    "intensity": 0.8,
+                    "duration_ms": 1400,
+                    "mode": self.mode,
+                    "used_model": self.current_model_name,
+                    "workspace": {},
+                    "request_id": request_id,
+                    "_delivery": "protocol_failed",
+                }
+            finally:
+                if response is not None:
+                    self._release_active_response(response)
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+
+            if not self.shutting_down:
+                data["_chat_generation"] = chat_generation
+                data["_private_delivery"] = private_delivery
+                self.bridge.finished.emit(data)
+
+        self._start_worker(worker, name="glossa-chat-request")
+
+    def stop_active_request(self):
+        request_id = self.active_request_id
+        if (
+            not self.busy
+            or not request_id
+            or not self.conversation.status_strip.pause_available
+        ):
+            return
+        self.conversation.status_strip.set_stage("正在暂停思考…")
+        self.conversation.status_strip.set_pause_pending(True)
+
+        def worker():
+            try:
+                response = requests.post(
+                    CANCEL_URL,
+                    json={"request_id": request_id},
+                    headers=api_headers(),
+                    timeout=MODE_REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if not payload.get("cancelled"):
+                    too_late = bool(payload.get("too_late"))
+                    status = str(payload.get("status") or "")
+                    if too_late:
+                        phase = "cancel_too_late"
+                        message = "本轮已完成关键写入，无法暂停"
+                    elif status == "not_active":
+                        phase = "cancel_too_late"
+                        message = "本轮已经结束，无法再暂停"
+                    else:
+                        phase = "cancel_pending"
+                        message = "暂停信号已送达，正在等待本轮结束…"
+                    self.bridge.progress.emit(
+                        {
+                            "type": "status",
+                            "phase": phase,
+                            "message": message,
+                            "request_id": request_id,
+                        }
+                    )
+            except Exception as exc:
+                LOGGER.warning("chat_cancel_failed error=%s", exc.__class__.__name__)
+                self.bridge.progress.emit(
+                    {
+                        "type": "status",
+                        "phase": "cancel_failed",
+                        "message": "暂停信号没有送达，本轮仍会继续",
+                        "request_id": request_id,
+                    }
+                )
+
+        self._start_worker(worker, name="glossa-chat-cancel")
+
+    def update_request_wait_status(self, request_started_at: float):
+        if self.shutting_down or not self.busy or self.active_request_started_at != request_started_at:
+            return
+        if not self.stream_status_text:
+            self.conversation.status_strip.set_stage("还在认真想 · 可暂停思考")
+        QTimer.singleShot(
+            REQUEST_STATUS_INTERVAL_MS,
+            lambda: self.update_request_wait_status(request_started_at),
+        )
+
+    def apply_stream_event(self, event: object):
+        if self.shutting_down or not self.busy or not isinstance(event, dict):
+            return
+        event_request_id = str(event.get("request_id") or "")
+        if event_request_id and event_request_id != str(self.active_request_id or ""):
+            return
+        event_type = str(event.get("type") or "")
+        if event_type == "reset":
+            self.stream_partial_text = ""
+            self.stream_status_text = ""
+            self.set_bubble("")
+            self.conversation.status_strip.set_stage("正在重新生成…")
+            return
+        if event_type == "text_delta":
+            delta = str(event.get("delta") or "")
+            if not delta:
+                return
+            self.stream_partial_text += delta
+            self.stream_status_text = ""
+            self.conversation.status_strip.set_stage("")
+            self.set_bubble(self.stream_partial_text, follow_tail=True)
+            return
+        if event_type != "status":
+            return
+
+        phase = str(event.get("phase") or "")
+        message = str(event.get("message") or "").strip()
+        if phase == "quality_retry":
+            attempt = int(event.get("attempt") or 2)
+            total = int(event.get("max_attempts") or 2)
+            message = f"完整性检查未通过，重试 {attempt}/{total}"
+        elif phase == "fallback" and not message:
+            message = "切换模型…"
+        elif phase == "tool_analysis" and not message:
+            message = "正在结合屏幕/文件内容分析…"
+        elif phase == "attachment_loading" and not message:
+            message = "正在安全读取附件…"
+        elif phase == "attachment_ready" and not message:
+            message = "正在结合附件内容回答…"
+        elif phase == "attempt_started":
+            # Keep the more informative retry/fallback/tool-stage message on
+            # screen until the next real text arrives.
+            if self.stream_status_text:
+                return
+            if not message:
+                message = "正在生成…"
+        if message:
+            self.stream_status_text = message
+            self.conversation.status_strip.set_stage(message)
+        if phase == "cancel_failed":
+            self.conversation.status_strip.set_pause_pending(False)
+
+    def build_turn_evidence(self, data: dict) -> list[dict[str, object]]:
+        evidence: list[dict[str, object]] = []
+        steps = data.get("tool_steps")
+        if isinstance(steps, list):
+            # Step one is represented by the legacy top-level tool metadata.
+            # Pass only flat metadata to prevent recursive/nested tool traces.
+            for step in steps[1:5]:
+                if not isinstance(step, dict):
+                    continue
+                if not step.get("ok", True):
+                    evidence.append({"kind": "tool", "label": "读取未完成", "detail": str(step.get("error") or "调用失败、被拦截或重复调用已停止")})
+                    continue
+                metadata = {key: value for key, value in step.items() if key != "tool_steps"}
+                evidence.extend(self.build_turn_evidence(metadata))
+        attachments = data.get("attachment_results")
+        if isinstance(attachments, list):
+            for raw in attachments:
+                if not isinstance(raw, dict):
+                    continue
+                name = str(raw.get("name") or "附件")
+                chars = max(0, int(raw.get("chars_injected") or 0))
+                facts = [f"实际读入 {chars:,} 字"]
+                if raw.get("truncated"):
+                    facts.append("已截断")
+                if raw.get("sensitive_content_omitted"):
+                    facts.append("敏感值已打码")
+                evidence.append(
+                    {
+                        "kind": "attachment",
+                        "name": name,
+                        "label": f"{name} · {chars:,} 字",
+                        "detail": " · ".join(facts),
+                        "chars_injected": chars,
+                        "truncated": bool(raw.get("truncated")),
+                        "sensitive_content_omitted": bool(raw.get("sensitive_content_omitted")),
+                    }
+                )
+
+        if data.get("screen_context_triggered"):
+            title = str(data.get("screen_context_window_title") or "当前屏幕")
+            application = str(data.get("screen_context_application") or "")
+            detail = "读取屏幕"
+            if application:
+                detail += f" · {application}"
+            if data.get("screen_context_sensitive_omitted"):
+                detail += " · 敏感值已打码"
+            evidence.append(
+                {
+                    "kind": "screen",
+                    "window_title": title,
+                    "application": application,
+                    "label": f"屏幕 · {title}",
+                    "detail": detail,
+                    "sensitive_content_omitted": bool(data.get("screen_context_sensitive_omitted")),
+                    "captured_at": data.get("screen_context_timestamp"),
+                }
+            )
+
+        tool = str(data.get("tool") or "")
+        if tool == "web_search":
+            results = data.get("results")
+            rows = [row for row in results if isinstance(row, dict)] if isinstance(results, list) else []
+            urls = [str(row.get("url") or "") for row in rows if row.get("url")]
+            count = len(rows)
+            evidence.append(
+                {
+                    "kind": "web_search",
+                    "query": str(data.get("query") or ""),
+                    "label": f"联网 · {count} 条",
+                    "detail": f"搜索：{data.get('query') or '未命名检索'}",
+                    "result_count": count,
+                    "urls": urls,
+                    "fetched_at": data.get("fetched_at"),
+                }
+            )
+        elif tool == "web_fetch" or data.get("url"):
+            url = str(data.get("url") or "")
+            title = str(data.get("title") or "网页")
+            evidence.append(
+                {
+                    "kind": "web_fetch",
+                    "title": title,
+                    "url": url,
+                    "label": f"网页 · {title}",
+                    "detail": url or title,
+                    "truncated": bool(data.get("file_truncated")),
+                    "fetched_at": data.get("fetched_at"),
+                }
+            )
+        elif data.get("path"):
+            path = str(data.get("path") or "")
+            evidence.append(
+                {
+                    "kind": "file",
+                    "path": path,
+                    "label": f"文件 · {Path(path).name or path}",
+                    "detail": path,
+                    "truncated": bool(data.get("file_truncated")),
+                    "encoding": data.get("file_encoding"),
+                }
+            )
+
+        if data.get("truncated"):
+            evidence.append(
+                {
+                    "kind": "response",
+                    "label": "回答已截断",
+                    "detail": "模型达到本轮输出上限，已保留生成到的正文。",
+                    "truncated": True,
+                }
+            )
+        return evidence
+
+    def persist_turn_record(
+        self,
+        data: dict,
+        *,
+        reply: str,
+        workspace: dict | None,
+        evidence: list[dict[str, object]],
+    ):
+        if (data.get("temporary") or data.get("_private_delivery")) and not self.turn_store.memory_only:
+            return
+        draft = self.inflight_draft if isinstance(self.inflight_draft, dict) else {}
+        user_text = str(draft.get("message") or "").strip()
+        if not user_text and draft.get("attachments"):
+            user_text = "（仅发送附件）"
+        try:
+            self.turn_store.append_turn(
+                request_id=str(data.get("request_id") or self.active_request_id or ""),
+                user_text=user_text,
+                assistant_text=reply,
+                mode=str(data.get("mode") or self.mode),
+                model=str(data.get("used_model") or self.current_model_name),
+                latency_ms=data.get("latency_ms") or 0,
+                workspace=workspace or {},
+                evidence=evidence,
+            )
+        except Exception as exc:
+            LOGGER.warning("turn_ledger_write_failed error=%s", exc.__class__.__name__)
+
+    def apply_reply(self, result: object):
+        if self.shutting_down:
+            return
+        data = dict(result) if isinstance(result, dict) else {}
+        if data.get("_chat_generation") is not None and data["_chat_generation"] != self._chat_generation:
+            return
+        if (data.get("temporary") or data.get("_private_delivery")) and not self.temporary_mode:
+            return
+        if data.get("session_id") and data["session_id"] != self.temporary_session_id:
+            return
+        delivery = str(data.pop("_delivery", "completed"))
+        reset_requested = bool((self.inflight_draft or {}).get("reset"))
+        error = str(data.get("error") or "")
+        cancelled = error == "request_cancelled"
+        should_restore_draft = (
+            delivery != "completed"
+            or error in {"attachment_validation_failed", "request_cancelled"}
+        )
+        streamed_partial = self.stream_partial_text
+        new_conversation = bool(data.get("ok") and data.get("new_conversation"))
+        if new_conversation:
+            self.update_conversation_identity(data)
+            self.entry.clear()
+            self.attachment_paths.clear()
+            self.refresh_attachment_bar()
+            self.code_workspace.clear_content()
+        elif not self.temporary_mode and data.get("conversation_id"):
+            self.update_conversation_identity(data)
+        reply = str(data.get("reply") or "刚才的响应没有完整回来，请再说一次。")
+        emotion = str(data.get("emotion") or "idle")
+        mode = str(data.get("mode") or self.mode)
+        used_model = str(data.get("used_model") or self.current_model_name)
+        workspace = data.get("workspace")
+        workspace_payload = workspace if isinstance(workspace, dict) else {}
+        evidence = self.build_turn_evidence(data)
+        self.last_turn_evidence = evidence
+        self.last_reply_data = dict(data)
+
+        self.busy = False
+        self.active_request_started_at = None
+        self.stream_partial_text = ""
+        self.stream_status_text = ""
+        self.conversation.set_busy(False)
+        self.conversation.status_strip.set_pause_pending(False)
+        self.conversation.status_strip.set_evidence(evidence)
+        self.conversation.status_strip.set_mode_model(mode, used_model)
+        latency_seconds = max(0, int(data.get("latency_ms") or 0)) / 1000
+        self.conversation.status_strip.set_elapsed(int(round(latency_seconds)))
+        if cancelled:
+            if streamed_partial:
+                self.set_bubble(streamed_partial)
+            else:
+                self.set_bubble("")
+            self.conversation.status_strip.set_stage("已暂停 · 本轮未写入记忆")
+        else:
+            self.set_bubble(reply)
+            if delivery == "completed" and not error:
+                self.conversation.status_strip.set_stage("已另开对话 · 原对话已保留" if new_conversation else "")
+            elif error == "attachment_validation_failed":
+                self.conversation.status_strip.set_stage("附件未读取，本轮没有发送给模型")
+            else:
+                self.conversation.status_strip.set_stage("本轮没有完整完成")
+        self.conversation.status_strip.set_overflow(self.bubble.overflow)
+        if isinstance(workspace, dict) and (not reset_requested or data.get("ok")):
+            self.code_workspace.set_workspace(workspace)
+        if mode in {"normal", "serious"}:
+            self.set_mode_visual(mode)
+        if used_model:
+            self.current_model_name = used_model
+        self.update_mode_tooltip()
+        self.emotion = emotion
+        self.set_visual_state("normal")
+        if delivery == "completed" and not cancelled and error != "attachment_validation_failed" and data.get("source") != "reset" and not reset_requested:
+            self.persist_turn_record(
+                data,
+                reply=reply,
+                workspace=workspace_payload,
+                evidence=evidence,
+            )
+            if self.ui_state == UiState.FOCUS:
+                self.refresh_focus_turns()
+        if self.ui_state == UiState.SILENT and not cancelled:
+            self.unread_message = reply
+        if should_restore_draft:
+            self.restore_inflight_draft()
+        self.inflight_draft = None
+        self.active_request_id = None
+        self.refresh_send_button()
+
+    def set_mode_visual(self, mode: str):
+        normalized = "serious" if mode == "serious" else "normal"
+        if normalized == self.mode:
+            self.sync_material()
+            return
+        self.previous_mode = self.mode
+        self.previous_visual_state = self.visual_state
+        self.mode = normalized
+        self.transition_started = time.monotonic()
+        self.sync_material()
+        self.update()
+
+    def set_visual_state(self, state: str):
+        if state == self.visual_state:
+            return
+        self.previous_mode = self.mode
+        self.previous_visual_state = self.visual_state
+        self.visual_state = state
+        self.transition_started = time.monotonic()
+        self.update()
+
+    def set_bubble(self, text: str, *, follow_tail: bool = False):
+        normalized = str(text or "")
+        self.bubble_text = normalized
+        self.display_text = normalized
+        self.bubble.set_text(normalized, follow_tail=follow_tail)
+        self._sync_answer_body_visibility()
+        self.update()
+
+
+def render_preview(path: Path) -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    widget = GlossaWindow()
+    image = QImage(widget.size(), QImage.Format_ARGB32_Premultiplied)
+    image.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(image)
+    widget.render(painter, QPoint(0, 0))
+    painter.end()
+    image.save(str(path))
+    app.quit()
+    return 0
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(True)
+    app.setApplicationName(DISPLAY_NAME)
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--render-preview":
+        return render_preview(Path(sys.argv[2]))
+
+    window = GlossaWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
