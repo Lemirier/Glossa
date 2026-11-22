@@ -9,7 +9,7 @@ const sandbox={document:{getElementById:element,querySelectorAll:()=>[]},window:
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../console/app.js'),'utf8'),sandbox);
 async function test(){
-  vm.runInContext("state.memoryOriginal='旧内容';$('memory-editor').value='第一次提交';",sandbox);
+  vm.runInContext("state.loadedMemoryType='long';state.memoryOriginal='旧内容';$('memory-editor').value='第一次提交';",sandbox);
   const pending=vm.runInContext('saveMemory()',sandbox);
   element('memory-editor').value='请求发出后新增的内容';
   vm.runInContext('memoryCount()',sandbox);

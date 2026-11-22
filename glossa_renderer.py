@@ -17,6 +17,9 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 
+from chat_modes import MODE_CYCLE, normalize_mode
+from glossa_maple import MapleCompanion
+
 
 BASE_DIR = Path(__file__).resolve().parent
 GLOSSA_ASSET_DIR = BASE_DIR / "assets" / "glossa"
@@ -27,6 +30,11 @@ GLOSSA_SERIOUS_THINKING_PATH = GLOSSA_ASSET_DIR / "glossa_serious_thinking.png"
 GLOSSA_FIRE_SPIRIT_PATH = GLOSSA_ASSET_DIR / "glossa_fire_spirit.png"
 GLOSSA_SPEECH_BUBBLE_PATH = GLOSSA_ASSET_DIR / "glossa_speech_bubble.png"
 CHARACTER_Y_OFFSET = 140.0
+CHARACTER_SPRITE_FILES = {
+    (mode, state): f"glossa_{mode}_{pose}.png"
+    for mode in MODE_CYCLE
+    for state, pose in (("normal", "idle"), ("thinking", "thinking"))
+}
 
 RenderStrategy = Literal["glossa_sprites", "branded_fallback"]
 
@@ -58,18 +66,11 @@ class GlossaAssets:
 
     character_sprites: Mapping[tuple[str, str], QImage] = field(default_factory=dict)
     character_bounds: Mapping[tuple[str, str], QRectF] = field(default_factory=dict)
-    fire_spirit: QImage = field(default_factory=QImage)
-    fire_spirit_bounds: QRectF = field(default_factory=QRectF)
 
     @classmethod
     def load(cls, base_dir: Path = BASE_DIR) -> "GlossaAssets":
         asset_dir = base_dir / "assets" / "glossa"
-        sprite_paths = {
-            ("normal", "normal"): asset_dir / "glossa_normal_idle.png",
-            ("normal", "thinking"): asset_dir / "glossa_normal_thinking.png",
-            ("serious", "normal"): asset_dir / "glossa_serious_idle.png",
-            ("serious", "thinking"): asset_dir / "glossa_serious_thinking.png",
-        }
+        sprite_paths = {key: asset_dir / name for key, name in CHARACTER_SPRITE_FILES.items()}
         original_sprites = {key: _load_image(path) for key, path in sprite_paths.items()}
         sprites = {
             key: image.flipped(Qt.Horizontal) if not image.isNull() else image
@@ -87,25 +88,16 @@ class GlossaAssets:
                     bounds.height(),
                 )
             character_bounds[key] = bounds
-        fire_path = asset_dir / "glossa_fire_spirit.png"
         return cls(
             character_sprites=sprites,
             character_bounds=character_bounds,
-            fire_spirit=_load_image(fire_path),
-            fire_spirit_bounds=_load_alpha_bounds(fire_path),
         )
 
     def has_any_character_sprite(self) -> bool:
         return any(not image.isNull() for image in self.character_sprites.values())
 
     def has_complete_character_set(self) -> bool:
-        required = {
-            ("normal", "normal"),
-            ("normal", "thinking"),
-            ("serious", "normal"),
-            ("serious", "thinking"),
-        }
-        return all(not self.character_sprites.get(key, QImage()).isNull() for key in required)
+        return all(not self.character_sprites.get(key, QImage()).isNull() for key in CHARACTER_SPRITE_FILES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,13 +114,20 @@ class GlossaRenderState:
     visual_state: str = "normal"
     previous_visual_state: str = "normal"
     transition_progress: float = 1.0
+    maple_age: float = math.inf
+    maple_quiver: float = math.inf
+    reduced_motion: bool = False
 
 
 class GlossaRenderer:
-    """Paint the Glossa girl and her fire spirit without owning a QWidget."""
+    """Paint the Glossa girl and her maple branch without owning a QWidget."""
 
     def __init__(self, assets: GlossaAssets):
         self.assets = assets
+        self.maple = MapleCompanion()
+        self.mode_hit_area = QPainterPath()
+        # The outermost swaying leaf reaches 80 logical pixels from the centre.
+        self.mode_hit_area.addEllipse(self.mode_button_rect().adjusted(-11, -11, 11, 11))
         self._content_rect = self._calculate_content_rect()
 
     def content_rect(self) -> QRectF:
@@ -153,26 +152,9 @@ class GlossaRenderer:
             )
             combined = mapped if combined.isNull() else combined.united(mapped)
 
-        fire = self.assets.fire_spirit
-        fire_source = self.assets.fire_spirit_bounds
-        if not fire.isNull() and not fire_source.isNull() and fire.width() > 0 and fire.height() > 0:
-            # Reserve the largest hover/generation scale so the glow never gets
-            # mistaken for free panel space.
-            fire_bounds = self.mode_button_rect()
-            fire_bounds = QRectF(0, 0, fire_bounds.width() * 1.11, fire_bounds.height() * 1.11)
-            fire_bounds.moveCenter(self.mode_button_rect().center())
-            fitted = self.fit_image_rect(fire, fire_bounds)
-            mapped_fire = QRectF(
-                fitted.left() + fire_source.left() / fire.width() * fitted.width(),
-                fitted.top() + fire_source.top() / fire.height() * fitted.height(),
-                fire_source.width() / fire.width() * fitted.width(),
-                fire_source.height() / fire.height() * fitted.height(),
-            )
-            combined = mapped_fire if combined.isNull() else combined.united(mapped_fire)
-
         if combined.isNull():
             combined = QRectF(80, 260, 420, 390)
-        return combined.adjusted(-8, -8, 8, 8)
+        return combined.united(self.mode_button_rect()).adjusted(-8, -8, 8, 8)
 
     @staticmethod
     def mode_button_rect() -> QRectF:
@@ -194,7 +176,7 @@ class GlossaRenderer:
         return "branded_fallback"
 
     def character_sprite_for(self, mode: str, state: str) -> QImage:
-        normalized_mode = "serious" if mode == "serious" else "normal"
+        normalized_mode = normalize_mode(mode)
         normalized_state = "thinking" if state == "thinking" else "normal"
         candidates = (
             (normalized_mode, normalized_state),
@@ -313,140 +295,4 @@ class GlossaRenderer:
         painter.setPen(Qt.NoPen)
 
     def draw_mode_button(self, painter: QPainter, state: GlossaRenderState) -> None:
-        if not self.assets.fire_spirit.isNull():
-            self.draw_fire_spirit_button(painter, state)
-            return
-        self.draw_fallback_fire_spirit(painter, state)
-
-    def draw_fire_spirit_button(self, painter: QPainter, state: GlossaRenderState) -> None:
-        signal = state.companion_signal if state.companion_signal in {
-            "generating",
-            "unavailable",
-            "unread",
-            "mode",
-        } else "mode"
-        active = state.mode == "serious" and signal == "mode"
-        rect = self.mode_button_rect()
-        if signal == "generating":
-            pulse = (math.sin(state.phase * 15.5) + 1.0) / 2.0
-        elif signal == "unread":
-            pulse = (math.sin(state.phase * 2.35) + 1.0) / 2.0
-        elif active:
-            pulse = (math.sin(state.phase * 4.8) + 1.0) / 2.0
-        else:
-            pulse = 0.0
-        hover_scale = 0.06 if state.companion_hover else 0.0
-        signal_scale = 0.075 * pulse if signal == "generating" else 0.035 * pulse
-        scale = 1.0 + hover_scale + signal_scale
-        bounds = QRectF(0, 0, rect.width() * scale, rect.height() * scale)
-        lift = -5.0 * pulse if signal == "generating" else (-3.5 * pulse if active else 0.0)
-        bounds.moveCenter(rect.center() + QPointF(0, lift))
-        image_rect = self.fit_image_rect(self.assets.fire_spirit, bounds)
-
-        painter.save()
-        painter.setPen(Qt.NoPen)
-        if signal == "generating":
-            glow_alpha = 116 + int(105 * pulse)
-            inner_color = QColor(255, 225, 116, glow_alpha)
-            outer_color = QColor(255, 82, 24, max(22, glow_alpha // 2))
-        elif signal == "unread":
-            glow_alpha = 58 + int(82 * pulse)
-            inner_color = QColor(255, 200, 92, glow_alpha)
-            outer_color = QColor(255, 91, 24, max(18, glow_alpha // 2))
-        elif signal == "unavailable":
-            glow_alpha = 18
-            inner_color = QColor(142, 137, 132, glow_alpha)
-            outer_color = QColor(96, 92, 89, 8)
-        elif active:
-            glow_alpha = 86 + int(72 * pulse)
-            inner_color = QColor(255, 190, 76, glow_alpha)
-            outer_color = QColor(255, 91, 24, max(18, glow_alpha // 2))
-        else:
-            glow_alpha = 22
-            inner_color = QColor(255, 190, 76, glow_alpha)
-            outer_color = QColor(255, 91, 24, 18)
-        if state.companion_hover:
-            glow_alpha += 34
-        glow = QRadialGradient(bounds.center(), bounds.width() * 0.62)
-        inner_color.setAlpha(min(255, glow_alpha))
-        glow.setColorAt(0.0, inner_color)
-        glow.setColorAt(0.48, outer_color)
-        glow.setColorAt(1.0, QColor(255, 58, 12, 0))
-        painter.setBrush(glow)
-        painter.drawEllipse(bounds.adjusted(6, 4, -6, -4))
-        if signal == "unavailable":
-            opacity = 0.35 if not state.companion_hover else 0.5
-        elif signal == "generating":
-            opacity = 0.82 + 0.18 * pulse
-        elif signal == "unread":
-            opacity = 0.64 + 0.30 * pulse
-        else:
-            opacity = 0.98 if active else (0.86 if state.companion_hover else 0.64)
-        painter.setOpacity(opacity)
-        painter.drawImage(image_rect, self.assets.fire_spirit)
-        if signal == "unavailable":
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
-            painter.fillRect(image_rect, QColor(108, 105, 102, 185))
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        painter.setOpacity(1.0)
-        if state.mode_switching and signal == "mode":
-            painter.setPen(QPen(QColor(255, 213, 126, 210), 2.2, Qt.SolidLine, Qt.RoundCap))
-            painter.drawArc(
-                bounds.adjusted(5, 5, -5, -5),
-                int((state.phase * 220) % 360) * 16,
-                120 * 16,
-            )
-        painter.restore()
-
-    def draw_fallback_fire_spirit(self, painter: QPainter, state: GlossaRenderState) -> None:
-        signal = state.companion_signal if state.companion_signal in {
-            "generating",
-            "unavailable",
-            "unread",
-            "mode",
-        } else "mode"
-        active = state.mode == "serious" and signal == "mode"
-        rect = self.mode_button_rect().adjusted(26, 16, -26, -16)
-        speed = 15.5 if signal == "generating" else (2.35 if signal == "unread" else 5.0)
-        pulse = (math.sin(state.phase * speed) + 1.0) / 2.0 if active or signal in {"generating", "unread"} else 0.0
-        if state.companion_hover:
-            rect.adjust(-4, -4, 4, 4)
-
-        flame = QPainterPath()
-        flame.moveTo(rect.center().x(), rect.top())
-        flame.cubicTo(rect.right() + 8, rect.top() + 28, rect.right(), rect.bottom() - 8, rect.center().x(), rect.bottom())
-        flame.cubicTo(rect.left(), rect.bottom() - 8, rect.left() - 8, rect.top() + 32, rect.center().x(), rect.top())
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        if signal == "unavailable":
-            gradient.setColorAt(0.0, QColor(173, 169, 165, 170))
-            gradient.setColorAt(0.46, QColor(112, 108, 105, 160))
-            gradient.setColorAt(1.0, QColor(78, 76, 74, 150))
-        else:
-            gradient.setColorAt(0.0, QColor(255, 236, 135, 245))
-            gradient.setColorAt(0.46, QColor(255, 147, 48, 240))
-            gradient.setColorAt(1.0, QColor(234, 68, 22, 235))
-        painter.save()
-        painter.setOpacity(0.96 if active else 0.72 + pulse * 0.08)
-        painter.fillPath(flame, gradient)
-        painter.setPen(QPen(QColor(114, 45, 24, 210), 2.2, Qt.SolidLine, Qt.RoundCap))
-        eye_y = rect.center().y() + 8
-        painter.drawPoint(QPointF(rect.center().x() - 12, eye_y))
-        painter.drawPoint(QPointF(rect.center().x() + 12, eye_y))
-        painter.drawArc(QRectF(rect.center().x() - 9, eye_y + 4, 18, 11), 200 * 16, 140 * 16)
-        painter.restore()
-
-    @staticmethod
-    def fit_image_rect(image: QImage, bounds: QRectF) -> QRectF:
-        if image.isNull() or image.width() <= 0 or image.height() <= 0:
-            return QRectF(bounds)
-        image_ratio = image.width() / image.height()
-        bounds_ratio = bounds.width() / bounds.height()
-        if image_ratio > bounds_ratio:
-            width = bounds.width()
-            height = width / image_ratio
-        else:
-            height = bounds.height()
-            width = height * image_ratio
-        result = QRectF(0, 0, width, height)
-        result.moveCenter(bounds.center())
-        return result
+        self.maple.paint(painter, self.mode_button_rect(), state)

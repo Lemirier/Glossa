@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from collections import deque
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -35,6 +36,18 @@ class ConsoleStoreTests(unittest.TestCase):
             restarted = ConsoleStore(root)
             self.assertEqual(restarted.get("desktop")["context"], [])
             self.assertEqual(len(restarted.messages("desktop")["items"]), 2)
+
+    def test_daily_chart_uses_latest_14_active_days_but_totals_cover_all_45(self):
+        with tempfile.TemporaryDirectory() as raw:
+            store = ConsoleStore(Path(raw))
+            dates = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(45)]
+            for i, day in enumerate(dates, 1):
+                store.add_usage(dict(id=str(i), created_at=day, model="m", purpose="chat",
+                                     input_tokens=i, output_tokens=1, status="ok"))
+            usage = store.usage()
+            self.assertEqual([row["date"] for row in usage["daily"]], dates[31:])
+            self.assertEqual(usage["total"]["calls"], 45)
+            self.assertEqual(usage["total"]["input_tokens"], sum(range(1, 46)))
 
     def test_search_is_literal_and_turns_are_deduplicated(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -263,6 +276,9 @@ class ConsoleApiTests(unittest.TestCase):
     def test_public_assets_whitelist_serves_tokens_and_webp_and_blocks_traversal(self):
         self.assertEqual(self.client.get("/console/assets/tokens.css").status_code, 200)
         self.assertIn("--paper:", self.client.get("/console/assets/tokens.css").text)
+        math = self.client.get("/console/assets/katex.min.js")
+        self.assertEqual(math.status_code, 200)
+        self.assertIn("javascript", math.headers["content-type"])
         webp = self.client.get("/console/assets/img/glossa_idle.webp")
         self.assertEqual(webp.status_code, 200)
         self.assertEqual(webp.headers["content-type"], "image/webp")

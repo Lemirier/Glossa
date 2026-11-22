@@ -8,3 +8,16 @@ __pycache__/
 credentials*.json
 data/
 Glossa Captures/
+
+# Local records, evaluation transcripts and workstation-specific artifacts
+/maintenance/
+/evaluation/inkling/results/
+/.impeccable/review/
+/docs/redesign/mockup_*.jpg
+*.log
+*.sqlite
+*.sqlite3
+*.gguf
+*.safetensors
+*.local.md
+*.local.json

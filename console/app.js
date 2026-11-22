@@ -7,15 +7,26 @@ const state = {
   rows: [],
   messages: [],
   hasMore: false,
-  pending: null,
+  selectionSeq: 0,
+  messagesSeq: 0,
+  listSeq: 0,
+  drafts: new Map(),
+  modes: new Map(),
+  turns: new Map(),
+  get pending() {
+    const turn = this.turns.get(this.selected?.id);
+    return turn?.running ? turn : null;
+  },
   listOffset: 0,
   historyOffset: 0,
   historyQuery: '',
   historyItems: [],
   memoryType: 'long',
+  loadedMemoryType: null,
+  memorySeq: 0,
   memoryOriginal: '',
   memoryDirty: false,
-  memorySaving: false,
+  memorySaving: null,
   limits: { memory: 1600, core: 6000 },
   online: false,
   paletteIndex: 0,
@@ -69,15 +80,13 @@ function connection(online, message) {
   $('reconnect').hidden = online;
 }
 
-function appendInlineMarkdown(parent, text) {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+function appendEmphasis(parent, text) {
+  const pattern = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
   let last = 0, match;
   while ((match = pattern.exec(text)) !== null) {
     if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
     const token = match[0];
-    if (token.startsWith('`')) {
-      parent.append(node('code', token.slice(1, -1), 'inline-code'));
-    } else if (token.startsWith('**')) {
+    if (token.startsWith('**')) {
       parent.append(node('strong', token.slice(2, -2)));
     } else {
       parent.append(node('em', token.slice(1, -1)));
@@ -87,38 +96,171 @@ function appendInlineMarkdown(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+const codeFence = /^\s*(`{3,}|~{3,})[ \t]*([\w+#.-]*)[ \t]*$/;
+const mathClose = { '$': '$', '$$': '$$', '\\(': '\\)', '\\[': '\\]' };
+
+function closingFence(marker) {
+  return new RegExp('^\\s*' + marker[0] + '{' + marker.length + ',}\\s*$');
+}
+
+function escapedAt(text, index) {
+  let start = index;
+  while (start > 0 && text[start - 1] === '\\') start--;
+  return (index - start) % 2 === 1;
+}
+
+// Protect code and math before parsing lists, headings or paragraph breaks.
+function inlineTokens(text, prefix, tokens) {
+  const opener = /`+|\\\(|\\\[|\$\$?/g;
+  let start = 0, output = '', match;
+  while ((match = opener.exec(text))) {
+    const mark = match[0];
+    if (escapedAt(text, match.index)) continue;
+    const code = mark[0] === '`', close = code ? mark : mathClose[mark];
+    let end = text.indexOf(close, opener.lastIndex);
+    while (end >= 0 && (code
+      ? text[end - 1] === '`' || text[end + close.length] === '`'
+      : escapedAt(text, end))) {
+      end = text.indexOf(close, end + 1);
+    }
+    if (code && end < 0) continue;
+    let stop = end < 0 ? text.length : end + close.length;
+    if (mark === '$') {
+      const newline = text.indexOf('\n', opener.lastIndex);
+      if (newline >= 0 && (end < 0 || newline < end)) {
+        stop = newline;
+        end = -1;
+      }
+    }
+    if (mark === '$' && end >= 0 && (/\s/.test(text[opener.lastIndex]) ||
+        /\s/.test(text[end - 1]) || /[\d$]/.test(text[end + 1] || ''))) continue;
+    const inner = text.slice(opener.lastIndex, end < 0 ? stop : end);
+    tokens.push({ code, inner, display: mark === '$$' || mark === '\\[',
+      raw: text.slice(match.index, stop), complete: end >= 0 });
+    output += text.slice(start, match.index) + prefix + (tokens.length - 1) + '\u0003';
+    start = opener.lastIndex = stop;
+  }
+  return output + text.slice(start);
+}
+
+function codeCopyButton(codeText) {
+  const button = node('button', null, 'code-copy-btn');
+  button.type = 'button';
+  button.disabled = !codeText;
+  function feedback(state, label) {
+    button.dataset.state = state;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  }
+  feedback('', '复制整段代码');
+  let timer;
+  button.addEventListener('click', async () => {
+    clearTimeout(timer);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(codeText);
+      } else {
+        const field = document.createElement('textarea');
+        field.value = codeText;
+        field.readOnly = true;
+        field.style.cssText = 'position:fixed;top:0;left:-9999px';
+        document.body.append(field);
+        try {
+          field.select();
+          if (!document.execCommand('copy')) throw new Error('copy');
+        } finally {
+          field.remove();
+          button.focus({ preventScroll: true });
+        }
+      }
+      feedback('copied', '已复制这段代码');
+    } catch {
+      feedback('error', '复制失败，可选中代码手动复制');
+    }
+    timer = setTimeout(() => feedback('', '复制整段代码'), 1400);
+  });
+  return button;
+}
+
 function renderMarkdownContent(container, rawText, isAssistant = false) {
   const text = String(rawText ?? '');
-  if (!isAssistant || typeof document.createTextNode !== 'function' || !/[`*#>\-\d]/.test(text)) {
+  if (!isAssistant || typeof document.createTextNode !== 'function') {
     container.classList?.remove?.('markdown-rendered');
     container.textContent = text;
     return;
   }
   container.replaceChildren();
   container.classList?.add?.('markdown-rendered');
-  const lines = text.split(/\r?\n/);
+  let prefix = '\u0002';
+  while (text.includes(prefix)) prefix += '\u0002';
+  const tokens = [], lines = [], prose = [];
+  const flushProse = () => {
+    if (prose.length) {
+      for (const line of inlineTokens(prose.join('\n'), prefix, tokens).split('\n')) lines.push(line);
+      prose.length = 0;
+    }
+  };
+  let closing = null;
+  for (const line of text.split(/\r?\n/)) {
+    const fence = line.match(codeFence);
+    if (closing) {
+      lines.push(line);
+      if (closing.test(line)) closing = null;
+    } else if (fence) {
+      flushProse();
+      lines.push(line);
+      closing = closingFence(fence[1]);
+    } else if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
+      // Unsupported fence metadata is literal, including its inline punctuation.
+      flushProse();
+      tokens.push({ raw: line });
+      lines.push(prefix + (tokens.length - 1) + '\u0003');
+    } else {
+      prose.push(line);
+    }
+  }
+  flushProse();
+
+  function appendInlineMarkdown(parent, value) {
+    for (const part of value.split(new RegExp('(' + prefix + '\\d+\\u0003)', 'g'))) {
+      if (!part.startsWith(prefix)) {
+        appendEmphasis(parent, part);
+        continue;
+      }
+      const token = tokens[Number(part.slice(prefix.length, -1))];
+      if (token.code) {
+        parent.append(node('code', token.inner, 'inline-code'));
+        continue;
+      }
+      if (token.complete && window.katex) {
+        const math = node('span', null, token.display ? 'math-display' : 'math-inline');
+        try {
+          window.katex.render(token.inner, math, {
+            output: 'mathml', displayMode: token.display, throwOnError: true, maxSize: 20
+          });
+          parent.append(math);
+          continue;
+        } catch { /* Preserve unsupported TeX verbatim. */ }
+      }
+      parent.append(document.createTextNode(token.raw));
+    }
+  }
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)\s*$/);
+    const fence = line.match(codeFence);
     if (fence) {
       const marker = fence[1], lang = (fence[2] || '代码').trim();
+      const endFence = closingFence(marker);
       const codeLines = [];
       i++;
-      while (i < lines.length && !lines[i].startsWith(marker)) { codeLines.push(lines[i]); i++; }
+      while (i < lines.length && !endFence.test(lines[i])) { codeLines.push(lines[i]); i++; }
       if (i < lines.length) i++;
       const block = node('div', null, 'code-block');
       const header = node('div', null, 'code-block-header');
       header.append(node('span', lang.toUpperCase()));
-      const copyBtn = node('button', '复制代码', 'code-copy-btn');
-      copyBtn.type = 'button';
       const codeText = codeLines.join('\n');
-      copyBtn.addEventListener('click', () => {
-        navigator.clipboard?.writeText?.(codeText);
-        copyBtn.textContent = '已复制 ✓';
-        setTimeout(() => { copyBtn.textContent = '复制代码'; }, 1400);
-      });
-      header.append(copyBtn);
+      header.append(codeCopyButton(codeText));
       const pre = node('pre');
       pre.append(node('code', codeText));
       block.append(header, pre);
@@ -164,11 +306,11 @@ function renderMarkdownContent(container, rawText, isAssistant = false) {
       container.append(ol);
       continue;
     }
-    const paraLines = [];
+    const paraLines = [lines[i++]];
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
+      !codeFence.test(lines[i]) &&
       !/^(#{1,4})\s+/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
@@ -226,7 +368,12 @@ function action(text, fn, cls = 'secondary') {
 
 function setView(view) {
   if (state.memoryDirty && view !== state.view && !confirm('记忆内容还没有保存。放弃这些修改并离开？')) return false;
-  if (view !== state.view) state.memoryDirty = false;
+  if (view !== state.view) {
+    state.memoryDirty = false;
+    state.memorySeq++;
+    state.loadedMemoryType = null;
+    state.selectionSeq++;
+  }
   state.view = view;
   document.querySelectorAll('.view').forEach(n => { n.hidden = n.id !== `view-${view}`; });
   document.querySelectorAll('[data-view]').forEach(n => {
@@ -238,13 +385,17 @@ function setView(view) {
 }
 
 async function showView(view) {
+  const returningToChat = view === 'conversations' && view !== state.view;
+  if (view === 'memory' && view === state.view && state.loadedMemoryType) return;
   if (!setView(view)) return;
+  if (returningToChat && state.selected) await selectConversation(state.selected.id);
   if (view === 'memory') await loadMemory();
   if (view === 'usage') await loadUsage();
   if (view === 'status') await loadStatus();
 }
 
 async function loadList(append = false) {
+  const seq = ++state.listSeq;
   if (!append) state.listOffset = 0;
   const params = new URLSearchParams({
     q: $('conversation-query').value,
@@ -252,6 +403,7 @@ async function loadList(append = false) {
     offset: state.listOffset
   });
   const data = await api(`/console/api/conversations?${params}`);
+  if (seq !== state.listSeq) return;
   state.active = data.active_conversation_id;
   state.rows = append ? [...state.rows, ...data.items] : data.items;
   state.listOffset = state.rows.length;
@@ -298,11 +450,13 @@ function renderList() {
 }
 
 async function newConversation() {
+  const selection = ++state.selectionSeq;
   const created = await api('/console/api/conversations', { method: 'POST', body: JSON.stringify({ title: '新对话' }) });
   $('archived-filter').checked = false;
   $('conversation-query').value = '';
   await loadList();
-  await selectConversation(created.id);
+  if (selection !== state.selectionSeq) return;
+  if (!await selectConversation(created.id)) return;
   $('conversation-details').hidden = false;
   $('details-toggle').setAttribute('aria-expanded', 'true');
   $('conversation-title').focus();
@@ -311,8 +465,33 @@ async function newConversation() {
 
 async function selectConversation(cid, focus = null) {
   if (!setView('conversations')) return;
-  const selected = await api(`/console/api/conversations/${encodeURIComponent(cid)}`);
+  const seq = ++state.selectionSeq;
+  const changed = state.selected?.id !== cid;
+  if (changed) {
+    if (state.selected) state.drafts.set(state.selected.id, $('chat-input').value);
+    $('chat-input').value = state.drafts.get(cid) || '';
+    $('chat-mode').value = state.modes.get(cid) || 'normal';
+    state.messages = [];
+    state.hasMore = false;
+    showSelection({ title: '正在载入…', ...state.rows.find(row => row.id === cid), id: cid, loading: true });
+    renderMessages(null, false, true);
+  }
+  let selected;
+  try {
+    selected = await api('/console/api/conversations/' + encodeURIComponent(cid));
+  } catch (error) {
+    if (seq !== state.selectionSeq) return;
+    throw error;
+  }
+  if (seq !== state.selectionSeq) return;
+  showSelection(selected);
+  await loadMessages(focus);
+  return seq === state.selectionSeq;
+}
+
+function showSelection(selected) {
   state.selected = selected;
+  const cid = selected.id;
   $('view-conversations').classList.add('has-selection');
   $('chat-title').textContent = selected.title;
   $('chat-subtitle').textContent = selected.archived
@@ -326,21 +505,22 @@ async function selectConversation(cid, focus = null) {
   $('memory-enabled').checked = !!selected.memory_enabled;
   $('archive-conversation').textContent = selected.archived ? '恢复对话' : '归档';
   $('export-conversation').href = `/console/api/conversations/${encodeURIComponent(cid)}/export`;
-  $('activate-conversation').disabled = cid === state.active || !!state.pending;
   $('conversation-details').hidden = true;
   $('details-toggle').setAttribute('aria-expanded', 'false');
   updateComposer();
   renderList();
-  await loadMessages(focus);
 }
 
 function updateComposer() {
   const disabled = !state.selected || !!state.selected.archived || !!state.pending || !!state.selected.busy;
   $('chat-input').disabled = disabled;
-  $('send-chat').disabled = disabled;
+  $('send-chat').disabled = disabled || !!state.selected?.loading;
   $('stop-chat').hidden = !state.pending;
   $('chat-mode').disabled = !!state.pending;
-  $('new-conversation').disabled = !!state.pending;
+  const turn = state.pending;
+  $('stop-chat').disabled = !!turn?.stop;
+  $('stop-chat').textContent = turn?.stop || '停止生成';
+  $('activate-conversation').disabled = !state.selected || state.selected.id === state.active || !!turn;
   $('chat-input').placeholder = state.selected?.archived
     ? '恢复这册手账后即可继续书写。'
     : state.selected?.busy
@@ -353,6 +533,7 @@ function messageElement(message, pending = false) {
   const isAssistant = message.role !== 'user';
   const article = node('article', null, `message ${message.role}${pending ? ' pending' : ''}`);
   article.dataset.messageId = message.id || '';
+  article.dataset.readKey = (message.request_id || message.id || '') + '/' + message.role;
   const header = node('div', null, 'message-header');
   header.append(node('strong', message.role === 'user' ? '你' : 'Glossa'));
   if (message.created_at) {
@@ -390,25 +571,132 @@ function messageElement(message, pending = false) {
   return article;
 }
 
-async function loadMessages(focus = null, earlier = false) {
+async function loadMessages(focus = null, earlier = false, keepHistory = false, openLatest = false) {
   if (!state.selected) return;
   const cid = state.selected.id;
+  const seq = ++state.messagesSeq, selection = state.selectionSeq;
   const before = earlier ? state.messages[0]?.id : focus ? focus + 2 : null;
   const data = await api(`/console/api/conversations/${encodeURIComponent(cid)}/messages${before ? `?before=${before}` : ''}`);
-  if (state.selected?.id !== cid) return;
-  state.messages = earlier ? [...data.items, ...state.messages] : data.items;
-  state.hasMore = data.has_more;
-  renderMessages(focus, earlier);
+  if (state.selected?.id !== cid || selection !== state.selectionSeq || seq !== state.messagesSeq) return;
+  const first = data.items[0]?.id;
+  if (keepHistory && first && state.messages.some(m => m.id === first)) {
+    state.messages = [...state.messages.filter(m => m.id < first), ...data.items];
+  } else {
+    state.messages = earlier ? [...data.items, ...state.messages] : data.items;
+    state.hasMore = data.has_more;
+  }
+  renderMessages(focus, earlier, openLatest);
 }
 
-function renderMessages(focus = null, earlier = false) {
+function nearBottom(list) {
+  return list.scrollHeight - list.clientHeight - list.scrollTop <= 4;
+}
+
+function readingPosition(list) {
+  const position = { top: list.scrollTop, follow: nearBottom(list) };
+  if (position.follow) return position;
+  const edge = list.getBoundingClientRect().top;
+  const article = [...list.querySelectorAll('.message')].find(el => el.getBoundingClientRect().bottom > edge);
+  if (article) {
+    position.key = article.dataset.readKey;
+    const blocks = [...article.querySelector('.message-content').children];
+    position.block = blocks.findIndex(el => el.getBoundingClientRect().bottom > edge);
+    position.offset = (blocks[position.block] || article).getBoundingClientRect().top - edge;
+  }
+  return position;
+}
+
+function restoreReading(list, position) {
+  if (position.follow) {
+    list.scrollTop = list.scrollHeight;
+  } else {
+    list.scrollTop = position.top;
+    const article = [...list.querySelectorAll('.message')].find(el => el.dataset.readKey === position.key);
+    if (article) {
+      const anchor = article.querySelector('.message-content').children[position.block] || article;
+      list.scrollTop += anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - position.offset;
+    }
+  }
+  updateLatest();
+}
+
+function updateLatest() {
+  $('chat-latest').hidden = nearBottom($('messages'));
+}
+
+// Keep arrival times across Markdown rebuilds so a second delta doesn't restart the first.
+function fadeStreamText(container, turn, append) {
+  if (!turn.body) {
+    turn.ink = null;
+    return;
+  }
+  const parts = [];
+  function visit(el) {
+    if (el.nodeType === Node.TEXT_NODE) {
+      if (el.length) parts.push([el, el.data]);
+    } else if (el.matches('.math-inline, .math-display')) {
+      parts.push([el, '\uFFFC']); // Keep the rendered MathML subtree intact.
+    } else if (!el.matches('.code-block-header')) {
+      el.childNodes.forEach(visit);
+    }
+  }
+  visit(container);
+  const text = parts.map(([, value]) => value).join('');
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    turn.ink = { raw: turn.body, text, runs: [] };
+    return;
+  }
+  const prev = turn.ink || { raw: '', text: '', runs: [] };
+  const now = performance.now(), duration = 280;
+  let runs = prev.runs.filter(run => now - run.born < duration);
+  const stable = text.startsWith(prev.text);
+  if (!stable || !turn.body.startsWith(prev.raw)) runs = [];
+  if (append && turn.body.startsWith(prev.raw) && turn.body !== prev.raw) {
+    let start = prev.text.length;
+    if (!stable) {
+      // Closing a Markdown delimiter can rewrite old text. Fade only a matching new suffix.
+      start = text.length;
+      let i = turn.body.length;
+      while (i > prev.raw.length && start && turn.body[i - 1] === text[start - 1]) { i--; start--; }
+    }
+    if (start < text.length) runs.push({ start, end: text.length, born: now });
+  }
+  turn.ink = { raw: turn.body, text, runs };
+  if (!runs.length) return;
+
+  let offset = 0;
+  for (const [el, value] of parts) {
+    const end = offset + value.length;
+    // Split from the end to keep offsets in the original text node valid.
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const run = runs[i], left = Math.max(offset, run.start), right = Math.min(end, run.end);
+      if (right <= left) continue;
+      let target = el;
+      if (el.nodeType === Node.TEXT_NODE) {
+        if (right - offset < el.length) el.splitText(right - offset);
+        const tail = left > offset ? el.splitText(left - offset) : el;
+        target = document.createElement('span');
+        tail.replaceWith(target);
+        target.append(tail);
+      }
+      target.classList.add('stream-ink');
+      target.style.animationDuration = duration + 'ms';
+      target.style.animationDelay = (run.born - now) + 'ms';
+    }
+    offset = end;
+  }
+}
+
+function renderMessages(focus = null, earlier = false, openLatest = false, finalDelta = false) {
   const list = $('messages'), oldHeight = list.scrollHeight, oldScroll = list.scrollTop;
+  const position = openLatest ? { follow: true } : readingPosition(list);
   list.replaceChildren();
   const controls = node('div', null, 'history-controls');
   if (state.hasMore) controls.append(action('翻阅更早的手账页', () => loadMessages(null, true), 'quiet'));
-  if (focus) controls.append(action('回到最新页', () => loadMessages(), 'quiet'));
+  if (focus) controls.append(action('回到最新页', () => loadMessages(null, false, false, true), 'quiet'));
   if (controls.children.length) list.append(controls);
-  if (!state.messages.length) {
+  const turn = state.turns.get(state.selected?.id);
+  if (!state.messages.length && !turn) {
     const empty = node('div', null, 'empty');
     const img = node('img', null, 'empty-illustration');
     img.src = '/console/assets/img/glossa_idle.webp';
@@ -432,21 +720,34 @@ function renderMessages(focus = null, earlier = false) {
       list.append(stamp);
     }
     const article = messageElement(message);
+    if (turn?.ink && message.role === 'assistant' && message.request_id === turn.id && message.content === turn.body) {
+      fadeStreamText(article.querySelector('.message-content'), turn, false);
+    }
     if (message.id === focus) article.classList.add('focused');
     list.append(article);
+  }
+  if (turn && !state.messages.some(m => m.request_id === turn.id)) {
+    list.append(messageElement({ request_id: turn.id, role: 'user', content: turn.question, created_at: turn.created }));
+    const answer = messageElement({ request_id: turn.id, role: 'assistant', content: turn.body || turn.status }, turn.running);
+    answer.dataset.turnId = turn.id;
+    if (turn.body && turn.running) renderMarkdownContent(answer.querySelector('.message-content'), turn.body, true);
+    if (turn.body) fadeStreamText(answer.querySelector('.message-content'), turn, finalDelta);
+    if (turn.body && turn.status) answer.append(node('div', turn.status, 'message-meta'));
+    list.append(answer);
   }
   if (focus) {
     list.querySelector('.focused')?.scrollIntoView({ block: 'center' });
   } else if (earlier) {
     list.scrollTop = oldScroll + list.scrollHeight - oldHeight;
   } else {
-    list.scrollTop = list.scrollHeight;
+    restoreReading(list, position);
   }
+  updateLatest();
 }
 
 async function editConversation(changes) {
   if (!state.selected) return;
-  const cid = state.selected.id;
+  const cid = state.selected.id, selection = state.selectionSeq;
   try {
     await api(`/console/api/conversations/${encodeURIComponent(cid)}`, { method: 'PATCH', body: JSON.stringify(changes) });
   } catch (error) {
@@ -455,28 +756,27 @@ async function editConversation(changes) {
     throw error;
   }
   await loadList();
-  await selectConversation(cid);
+  if (state.selected?.id === cid && selection === state.selectionSeq) await selectConversation(cid);
 }
 
 async function sendChat(event) {
   event.preventDefault();
   const text = $('chat-input').value.trim();
-  if (!text || !state.selected || state.pending) return;
+  if (!text || $('send-chat').disabled) return;
   const cid = state.selected.id, id = crypto.randomUUID(), mode = $('chat-mode').value;
-  state.pending = { cid, id };
-  $('stop-chat').textContent = '停止生成';
+  const turn = {
+    cid, id, question: $('chat-input').value, body: '', status: '正在生成…', stop: '',
+    created: new Date().toISOString(), running: true, controller: new AbortController()
+  };
+  state.turns.set(cid, turn);
+  state.drafts.delete(cid);
   $('chat-input').value = '';
   updateComposer();
-  const list = $('messages');
-  list.querySelector('.empty')?.remove();
-  list.append(messageElement({ role: 'user', content: text, created_at: new Date().toISOString() }));
-  const answer = messageElement({ role: 'assistant', content: '正在研墨准备回答…' }, true);
-  list.append(answer);
-  const content = answer.querySelector('.message-content');
-  list.scrollTop = list.scrollHeight;
-  let result = null, accumulated = '';
+  renderMessages();
+  let result;
   try {
     const response = await fetch('/chat/stream', {
+      signal: turn.controller.signal,
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -489,21 +789,34 @@ async function sendChat(event) {
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let buffer = '';
     const handle = event => {
-      if (event.type === 'text_delta') {
-        accumulated += event.delta || '';
-        renderMarkdownContent(content, accumulated, true);
-      } else if (event.type === 'reset') {
-        accumulated = '';
-        renderMarkdownContent(content, '正在重新生成…', false);
-      } else if (event.type === 'status' && !accumulated) {
-        renderMarkdownContent(content, event.message || '正在生成…', false);
-      } else if (event.type === 'result') {
+      if (!turn.running) return;
+      if (event.request_id && event.request_id !== id) return;
+      if (event.type === 'result') {
         result = event.result;
-        renderMarkdownContent(content, result.reply || result.text || '回复未完成。', true);
+        return;
       }
-      if (state.selected?.id === cid && list.scrollHeight - list.scrollTop - list.clientHeight < 350) {
-        list.scrollTop = list.scrollHeight;
-      }
+      if (event.type === 'text_delta') {
+        turn.body += event.delta || '';
+        turn.status = '';
+      } else if (event.type === 'reset') {
+        turn.ink = null;
+        turn.body = '';
+        turn.status = '正在重新生成…';
+      } else if (event.type === 'status' && !turn.body) {
+        turn.status = event.message || '正在生成…';
+      } else return;
+      if (turn.frame || state.selected?.id !== cid) return;
+      turn.frame = requestAnimationFrame(() => {
+        turn.frame = 0;
+        if (state.pending !== turn) return;
+        const list = $('messages'), position = readingPosition(list);
+        const content = list.querySelector('[data-turn-id="' + id + '"] .message-content');
+        if (content) {
+          renderMarkdownContent(content, turn.body || turn.status, !!turn.body);
+          fadeStreamText(content, turn, true);
+        }
+        restoreReading(list, position);
+      });
     };
     while (true) {
       const { value, done } = await reader.read();
@@ -517,37 +830,67 @@ async function sendChat(event) {
       if (done) break;
     }
     if (buffer.trim()) handle(JSON.parse(buffer));
+    if (!turn.running) return;
     if (!result) throw new Error('连接在回复完成前中断。本轮可能没有保存，请刷新记录确认。');
-    if (!result.ok) {
-      notice(result.reply || result.message || '这次请求未完成。');
-      answer.append(node('div', '本轮未保存为完整对话', 'message-meta'));
-    } else if (state.selected?.id === cid) {
-      await loadMessages();
+    if (result.ok) {
+      turn.body = result.reply || result.text || turn.body;
+      turn.status = '';
+    } else {
+      turn.status = result.error === 'request_cancelled' ? '已停止生成' : result.reply || '本轮未完成';
     }
   } catch (error) {
-    notice(error.message);
-    renderMarkdownContent(content, accumulated || '请求未完成。', Boolean(accumulated));
-    answer.append(node('div', '回复未完成，请检查连接后重试。', 'message-meta'));
-  } finally {
-    state.pending = null;
-    try {
-      if (state.selected) {
-        const selected = await api(`/console/api/conversations/${encodeURIComponent(state.selected.id)}`);
-        if (selected.id === state.selected?.id) state.selected.busy = selected.busy;
-      }
-      await loadList();
-    } catch (error) {
-      notice(error.message);
-    }
-    updateComposer();
+    if (turn.running) turn.status = error.message;
+  }
+  if (!finishTurn(turn, !result?.ok)) return;
+  try {
+    if (result?.ok && state.selected?.id === cid) await loadMessages(null, false, true);
+    if (result?.ok && state.turns.get(cid) === turn && (state.selected?.id !== cid ||
+        state.messages.some(m => m.request_id === id))) state.turns.delete(cid);
+    await loadList();
+  } catch (error) {
+    if (state.selected?.id === cid) notice(error.message);
   }
 }
 
+function finishTurn(turn, restoreDraft) {
+  if (!turn.running) return false;
+  turn.running = false;
+  if (restoreDraft) {
+    turn.ink = null;
+    state.drafts.set(turn.cid, turn.question);
+  }
+  if (state.selected?.id === turn.cid && state.turns.get(turn.cid) === turn) {
+    state.selected.busy = false;
+    if (restoreDraft) $('chat-input').value = turn.question;
+    renderMessages(null, false, false, !restoreDraft);
+    updateComposer();
+  }
+  return true;
+}
+
 async function stopChat() {
-  if (!state.pending) return;
-  const data = await api('/chat/cancel', { method: 'POST', body: JSON.stringify({ request_id: state.pending.id }) });
-  if (data.status === 'committing') notice('回复正在保存，已经无法取消。');
-  else $('stop-chat').textContent = '正在停止…';
+  const turn = state.pending;
+  if (!turn || turn.stop) return;
+  turn.stop = '正在停止…';
+  updateComposer();
+  try {
+    const data = await api('/chat/cancel', {
+      method: 'POST', body: JSON.stringify({ request_id: turn.id, allow_early: true })
+    });
+    if (!turn.running) return;
+    if (data.too_late) turn.stop = data.status === 'committed' ? '写入已提交' : '正在保存…';
+    else if (data.cancelled) {
+      turn.status = '已停止生成';
+      finishTurn(turn, true);
+      turn.controller.abort();
+    } else throw new Error('未能停止生成，请重试。');
+  } catch (error) {
+    if (!turn.running) return;
+    turn.stop = '';
+    if (state.pending === turn) notice(error.message);
+  } finally {
+    if (state.pending === turn) updateComposer();
+  }
 }
 
 function renderMemoryDiff() {
@@ -598,47 +941,77 @@ function renderMemoryDiff() {
 }
 
 async function loadMemory() {
-  const core = state.memoryType === 'core', data = await api(core ? '/core-memory' : '/memory');
-  if (data.status?.temporary) throw new Error('请先退出临时会话，再管理共享记忆。');
-  state.memoryOriginal = core ? data.content : data.summary;
+  const type = state.memoryType, seq = ++state.memorySeq, core = type === 'core';
+  state.loadedMemoryType = null;
+  state.memoryDirty = false;
+  $('memory-editor').disabled = true;
+  $('save-memory').disabled = true;
+  $('memory-state').textContent = '正在载入…';
+  document.querySelectorAll('[data-memory]').forEach(n => n.classList.toggle('selected', n.dataset.memory === type));
+  $('memory-editor').value = '';
+  $('memory-label').textContent = core ? '核心记忆内容' : '长期记忆内容';
+  state.memoryOriginal = '';
+  memoryCount();
+  const write = state.memorySaving;
+  if (write?.type === type) {
+    // Revisiting a layer during its PUT must read the newly committed baseline.
+    await write.response.catch(() => {});
+    if (seq !== state.memorySeq) return;
+  }
+  let data;
+  try {
+    data = await api(core ? '/core-memory' : '/memory');
+  } catch (error) {
+    if (seq !== state.memorySeq) return;
+    $('memory-state').textContent = '读取失败，可重新载入';
+    throw error;
+  }
+  if (seq !== state.memorySeq || state.memoryType !== type) return;
+  if (data.status?.temporary) {
+    $('memory-state').textContent = '临时会话中';
+    throw new Error('请先退出临时会话，再管理共享记忆。');
+  }
+  state.loadedMemoryType = type;
+  $('memory-editor').disabled = false;
+  state.memoryOriginal = (core ? data.content : data.summary) || '';
   state.memoryDirty = false;
   $('memory-editor').value = state.memoryOriginal || '';
   $('memory-editor').maxLength = core ? state.limits.core : state.limits.memory;
   $('memory-description').textContent = core
     ? '人工维护的稳定身份与交互原则，自动记忆总结不会覆盖。'
     : '从普通对话整理的长期摘要，与所有普通对话共享。支持直接编辑整份摘要并在右侧实时对照改动。';
-  $('memory-label').textContent = core ? '核心记忆内容' : '长期记忆内容';
   $('memory-state').textContent = '已载入';
-  document.querySelectorAll('[data-memory]').forEach(n => n.classList.toggle('selected', n.dataset.memory === state.memoryType));
   memoryCount();
 }
 
 function memoryCount() {
   const editor = $('memory-editor');
   $('memory-count').textContent = `${editor.value.length.toLocaleString('zh-CN')} / ${editor.maxLength.toLocaleString('zh-CN')} 字符`;
-  state.memoryDirty = editor.value !== state.memoryOriginal;
-  $('save-memory').disabled = !state.memoryDirty || state.memorySaving;
+  state.memoryDirty = !!state.loadedMemoryType && editor.value !== state.memoryOriginal;
+  $('save-memory').disabled = !state.memoryDirty || !!state.memorySaving;
   renderMemoryDiff();
 }
 
 async function saveMemory() {
-  if (state.memorySaving) return;
-  const submittedType = state.memoryType, submittedValue = $('memory-editor').value, core = submittedType === 'core';
-  state.memorySaving = true;
+  if (state.memorySaving || !state.loadedMemoryType) return;
+  const seq = state.memorySeq;
+  const submittedType = state.loadedMemoryType, submittedValue = $('memory-editor').value, core = submittedType === 'core';
+  const response = api(core ? '/core-memory' : '/memory', {
+    method: 'PUT',
+    body: JSON.stringify(core ? { content: submittedValue } : { summary: submittedValue })
+  });
+  state.memorySaving = { type: submittedType, response };
   memoryCount();
   try {
-    const saved = await api(core ? '/core-memory' : '/memory', {
-      method: 'PUT',
-      body: JSON.stringify(core ? { content: submittedValue } : { summary: submittedValue })
-    });
-    if (state.memoryType === submittedType) {
+    const saved = await response;
+    if (state.loadedMemoryType === submittedType && seq === state.memorySeq) {
       state.memoryOriginal = (core ? saved.content : saved.summary) || '';
       if ($('memory-editor').value === submittedValue) $('memory-editor').value = state.memoryOriginal;
       memoryCount();
       $('memory-state').textContent = state.memoryDirty ? '尚未保存' : '已保存';
     }
   } finally {
-    state.memorySaving = false;
+    state.memorySaving = null;
     memoryCount();
   }
 }
@@ -727,11 +1100,11 @@ function renderUsageCharts(data) {
   host.replaceChildren();
 
   // 1. 每日炉温 (Daily Stacked Bar Chart)
-  const dailyRows = (Array.isArray(data.daily) && data.daily.length) ? data.daily.slice(-14) : [];
+  const dailyRows = (Array.isArray(data.daily) && data.daily.length) ? data.daily : [];
   const dailyCard = node('div', null, 'chart-card');
   dailyCard.append(
     node('h3', '每日炉温 · Token 消耗趋势'),
-    node('p', '琥珀色为输入 token，朱砂色为输出 token；虚线顶边表示当日存在中断调用。')
+    node('p', '所选范围内最近 14 个有调用记录的日期。琥珀色为输入，朱砂色为输出，虚线表示当日存在中断调用。')
   );
   const svg1 = svgNode('svg', { viewBox: '0 0 360 150', class: 'chart-svg', role: 'img', 'aria-label': '每日 token 堆叠柱状图' });
   svg1.append(svgNode('line', { x1: 24, y1: 124, x2: 348, y2: 124, stroke: '#cfb499', 'stroke-width': 1 }));
@@ -933,7 +1306,7 @@ function renderPaletteItems(query) {
   list.replaceChildren();
   const q = String(query || '').trim().toLocaleLowerCase();
   const commands = [
-    { label: '＋ 新建空白手账对话', hint: '命令', run: () => newConversation() },
+    { label: '新建对话', hint: '命令', run: () => newConversation() },
     { label: '📖 切换到：对话卡片匣', hint: '视图', run: () => showView('conversations') },
     { label: '🔖 切换到：共享记忆手账', hint: '视图', run: () => showView('memory') },
     { label: '🔍 切换到：历史检索柜', hint: '视图', run: () => showView('history') },
@@ -962,17 +1335,19 @@ function renderPaletteItems(query) {
 }
 
 async function boot() {
+  const selection = state.selectionSeq;
   const data = await api('/console/api/bootstrap');
   state.active = data.active_conversation_id;
   state.limits = data.limits;
   state.rows = data.conversations;
   connection(true);
   renderList();
-  await selectConversation(state.active);
+  if (selection === state.selectionSeq) await selectConversation(state.active);
 }
 
 document.querySelectorAll('[data-view]').forEach(n => n.addEventListener('click', run(() => showView(n.dataset.view))));
 document.querySelectorAll('[data-memory]').forEach(n => n.addEventListener('click', run(async () => {
+  if (n.dataset.memory === state.loadedMemoryType && state.memoryType === n.dataset.memory) return;
   if (state.memoryDirty && !confirm('放弃尚未保存的记忆修改？')) return;
   state.memoryType = n.dataset.memory;
   await loadMemory();
@@ -1000,13 +1375,21 @@ $('activate-conversation').addEventListener('click', run(async () => {
   await loadList();
   await selectConversation(state.selected.id);
 }));
-$('chat-mode').addEventListener('change', () => syncConsoleMaterial($('chat-mode').value, false));
+$('chat-mode').addEventListener('change', () => {
+  if (state.selected) state.modes.set(state.selected.id, $('chat-mode').value);
+  syncConsoleMaterial($('chat-mode').value, false);
+});
 $('chat-form').addEventListener('submit', sendChat);
 $('chat-input').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     if (!$('send-chat').disabled) $('chat-form').requestSubmit();
   }
+});
+$('messages').addEventListener('scroll', updateLatest);
+$('chat-latest').addEventListener('click', () => {
+  $('messages').scrollTop = $('messages').scrollHeight;
+  updateLatest();
 });
 $('stop-chat').addEventListener('click', run(stopChat));
 $('memory-editor').addEventListener('input', () => {
@@ -1059,12 +1442,13 @@ setInterval(async () => {
         await loadList();
       }
       if (!data.temporary && state.view === 'conversations' && state.selected && !state.pending) {
-        const cid = state.selected.id, selected = await api(`/console/api/conversations/${encodeURIComponent(cid)}`);
-        if (state.selected?.id === cid) {
+        const snapshot = state.selected, cid = snapshot.id, turn = state.turns.get(cid);
+        const selected = await api(`/console/api/conversations/${encodeURIComponent(cid)}`);
+        if (state.selected === snapshot && state.turns.get(cid) === turn && !state.pending) {
           const finished = state.selected.busy && !selected.busy;
           state.selected.busy = selected.busy;
           updateComposer();
-          if (finished) await loadMessages();
+          if (finished) await loadMessages(null, false, true);
         }
       }
     }

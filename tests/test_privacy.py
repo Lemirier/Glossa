@@ -35,7 +35,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_known_identity_card_token_and_private_key_are_redacted(self):
         source = (
-            "身份证 11010519491231002X\n"
+            "身份证 99000020000101999X\n"
             "token ghp_abcdefghijklmnopqrstuvwxyz123456\n"
             "-----BEGIN PRIVATE KEY-----\n"
             "very-secret-material\n"
@@ -45,7 +45,7 @@ class PrivacyTests(unittest.TestCase):
         safe, found = redact_sensitive_text(source)
 
         self.assertTrue(found)
-        self.assertNotIn("11010519491231002X", safe)
+        self.assertNotIn("99000020000101999X", safe)
         self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz123456", safe)
         self.assertNotIn("very-secret-material", safe)
 
@@ -132,6 +132,47 @@ class PrivacyTests(unittest.TestCase):
         self.assertTrue(result["sensitive_content_omitted"])
         self.assertNotIn(secret, serialized)
         self.assertIn("name = Glossa", result["context"])
+
+    def test_internal_data_is_private_for_both_locations_and_all_file_entry_points(self):
+        from attachments import AttachmentBatchError, inspect_attachment_sources
+        from designated_workspace import set_designated_workspace
+        from desktop_tools import choose_search_roots, execute_model_tool, find_files
+        from workspace_tools import execute_workspace_tool
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            project = parent / "project"
+            project.mkdir()
+            default, relocated = parent / "default-state", parent / "current-state"
+            for folder in (default, relocated):
+                folder.mkdir()
+                (folder / "sentinel.txt").write_text("private fixture", encoding="utf-8")
+            with (
+                patch("data_paths.DEFAULT_DATA_DIR", default),
+                patch.dict("os.environ", {"GLOSSA_DATA_DIR": str(relocated)}),
+                patch("designated_workspace.store_path", return_value=parent / "selection.json"),
+            ):
+                self.assertFalse(set_designated_workspace(str(parent))["ok"])
+                self.assertTrue(set_designated_workspace(str(project))["ok"])
+                for folder in (default, relocated):
+                    target = folder / "sentinel.txt"
+                    self.assertFalse(set_designated_workspace(str(folder))["ok"])
+                    for tool, path in (("directory_list", folder), ("file_read", target), ("file_read", folder)):
+                        result = execute_model_tool(tool, {"path": str(path), "latest_file": path == folder})
+                        self.assertEqual(result["error"], "protected_app_data")
+                        self.assertNotIn("private fixture", str(result))
+                    self.assertFalse(execute_workspace_tool("workspace_read", {"path": str(target)})["ok"])
+                    self.assertFalse(execute_workspace_tool("workspace_write", {"path": str(target), "content": "changed"})["ok"])
+                    self.assertEqual(choose_search_roots(str(folder)), [])
+                    with self.assertRaises(AttachmentBatchError) as exc:
+                        inspect_attachment_sources([target])
+                    self.assertEqual(exc.exception.errors[0].code, "protected_app_data")
+                    self.assertEqual(target.read_text(), "private fixture")
+                listing = execute_model_tool("directory_list", {"path": str(parent)})
+                self.assertNotIn("sentinel.txt", str(listing))
+                self.assertNotIn("current-state", str(listing))
+                self.assertNotIn("default-state", str(listing))
+                self.assertEqual(find_files("sentinel", str(parent))["matches"], [])
 
     def test_direct_read_command_rejects_environment_files_before_opening(self):
         with tempfile.TemporaryDirectory() as raw_dir:

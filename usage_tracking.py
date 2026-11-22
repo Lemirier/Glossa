@@ -1,6 +1,7 @@
 """Numeric-only provider accounting; missing final metrics stay unknown."""
 from __future__ import annotations
 
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,12 +13,60 @@ from temporary_session import privacy_active
 LOGGER = get_logger(__name__)
 _scope = ContextVar("usage_scope", default={})
 _call = ContextVar("usage_call", default=None)
+_live_output = ContextVar("live_output", default=None)
 _sink = None
 
 
 def configure_sink(callback):
     global _sink
     _sink = callback
+
+
+class LiveOutputTokens:
+    """Request-local numeric progress across provider calls, including retries."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.counts = {}
+        self.estimated = set()
+        self.next_publish = 0.0
+        self.last_published = None
+
+    def update(self, count, *, cumulative=False, estimated=False):
+        call = _call.get()
+        if call is None:
+            return
+        key = call["id"]
+        if cumulative:
+            self.counts[key] = count
+            self.estimated.discard(key)
+        else:
+            self.counts[key] = self.counts.get(key, 0) + count
+            if estimated:
+                self.estimated.add(key)
+        now = time.monotonic()
+        if cumulative or now >= self.next_publish:
+            self.next_publish = now + 0.25
+            self.publish()
+
+    def publish(self):
+        total, estimated = sum(self.counts.values()), bool(self.estimated)
+        if self.counts and (total, estimated) != self.last_published:
+            self.last_published = (total, estimated)
+            self.emit({"type": "token_usage", "output_tokens": total, "estimated": estimated})
+
+
+@contextmanager
+def live_output_scope(emit):
+    binding = _live_output.set(LiveOutputTokens(emit) if emit is not None else None)
+    try:
+        yield
+    finally:
+        _live_output.reset(binding)
+
+
+def current_live_output() -> LiveOutputTokens | None:
+    return _live_output.get()
 
 
 @contextmanager
@@ -36,6 +85,8 @@ def report_metrics(event):
             value = event.get(source)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 target[dest] = value
+                if dest == "output_tokens" and (progress := current_live_output()) is not None:
+                    progress.update(value, cumulative=True)
 
 
 @contextmanager
@@ -47,6 +98,8 @@ def usage_call(model, purpose="chat"):
         yield
     finally:
         _call.reset(token)
+        if (progress := current_live_output()) is not None:
+            progress.publish()
         if row["input_tokens"] is not None and row["output_tokens"] is not None:
             row["status"] = "measured"
         if _sink is not None and not scope.get("private") and not privacy_active():

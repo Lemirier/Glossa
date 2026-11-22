@@ -119,16 +119,16 @@ Glossa 的桌面端（PySide6）与浏览器控制台（`/console`）共享同�
 
 **Key Characteristics:**
 - **三态纸面材质（State-Driven Materials）**：
-  - `daylight`（日间纸面）：普通模式下的暖白羊皮纸（`#faf5ee`）配朱砂竖边线与浅褐横格线。
+  - `daylight`（日间纸面）采用暖白纸色（`#faf5ee`）与淡纸纹，正文区域留白。
   - `lamplit`（灯下纸面）：认真模式下的琥珀受热纸面（`#f3e3cc`），四角微暗角，靠近小火灵一侧透出余烬橙径向光晕。
   - `carbon`（复写纸）：临时会话模式下的半透明冷灰薄纸（`#eef0f2 @ 88%`），虚线描边，斜印半透明 `临时 · 不留档` 水印。
-- **程序化矢量活页纸（`LedgerSheetPainter`）**：支持连续自适应宽高、随滚动偏移的横格线、朝向 Glossa 侧的火焰流线尾角、流式生成时沿边框游走的引信光点、顶部巫师帽黄铜书夹与物理阻尼流苏（可通过 `GLOSSA_UI_SKIN=classic` 回退传统贴图）。
+- **程序化矢量活页纸（`LedgerSheetPainter`）** 随回复内容调整宽高。左上角悬着一枚束珠流苏，拖动时随之轻摆。右上角的三花梅枝可点击收起回答。尾角朝向 Glossa，生成时光点沿纸边移动。`GLOSSA_UI_SKIN=classic` 可切换到传统贴图。
 - **零外部字体依赖**：正文采用 `"Segoe UI", "Microsoft YaHei", sans-serif`；手账标题与引用块采用本机衬线回退栈 `"Songti SC", "SimSun", "STSong", "Noto Serif CJK SC", Georgia, serif`；代码与用量采用 `"Cascadia Mono", "Consolas", monospace`。
 
 ## Architecture & Single Source of Truth
 
 1. **`design/tokens.json`**：定义三态材质色板、功能色、五类证据色（`screen`/`attachment`/`file`/`web`/`directory`）、圆角、字号与弹簧阻尼参数。
 2. **`glossa_theme.py`**：桌面端色彩解析、富文本样式生成与组件 QSS 模板（`status_strip`、`input_bar`、`focus_panel`、`workspace`、`context_panel`、`designated_dialog`）。
-3. **`glossa_paint.py`**：`LedgerSheetPainter` 七层程序化手账纸绘制（L0 暖投影、L1 纸面与纹理、L2 装订双红竖线与横格线、L3 描边、L4 流式引信光点、L5 巫师帽铜夹与流苏、L6 火焰尾角）。
+3. **`glossa_paint.py`** 中的 `LedgerSheetPainter` 绘制纸面纹理、投影、描边、尾角、生成光点与流苏等装饰。可点击的梅枝由 `glossa_frontend.py` 绘制。
 4. **`glossa_motion.py`**：封装二阶阻尼弹簧 `DampedSpring` 并遵循 Windows 系统动效开关 `SPI_GETCLIENTAREAANIMATION`。
 5. **`console/`（手账档案馆）**：顶栏巫师帽徽章与 `Ctrl+K` 命令面板、索引卡抽屉、带日期戳与悬浮工具栏的手账阅读区、带配额条与行级 Diff 预览的记忆双栏工作台、按对话分组的检索档案柜、手写 SVG 用量图表与服务拓扑图。

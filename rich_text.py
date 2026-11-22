@@ -23,16 +23,21 @@ import base64
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Iterable
+from uuid import uuid4
 
+from markdown_it import MarkdownIt
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt, QUrl
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QFontMetrics,
+    QGuiApplication,
     QImage,
     QPainter,
+    QPen,
     QTextBlock,
     QTextCharFormat,
     QTextCursor,
@@ -50,10 +55,10 @@ LOGGER = get_logger(__name__)
 # Characters whose presence means the text may need Markdown or TeX handling.
 # Ordinary chat sentences skip the whole pipeline and stay plain text.
 _RICH_HINT = re.compile(
-    r"[*_`#|>$~\\]|\[[^\]]*\]\(|^\s*(?:[-+]\s|\d{1,3}[.)]\s|-{3,}\s*$|={3,}\s*$)",
+    r"[*_`#|>$~\\]|\[[^\]]*\]\(|^(?: {4}|\t)\s*\S|^\s*(?:[-+]\s|\d{1,3}[.)]\s|-{3,}\s*$|={3,}\s*$)",
     re.MULTILINE,
 )
-_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_MARKDOWN_BLOCKS = MarkdownIt("commonmark", {"html": False}).disable("inline")
 _INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 _DISPLAY_DOLLAR = re.compile(r"(?<!\\)\$\$(.+?)(?<!\\)\$\$", re.DOTALL)
 _DISPLAY_BRACKET = re.compile(r"\\\[(.+?)\\\]", re.DOTALL)
@@ -111,6 +116,29 @@ class _MathSpan:
 class _Prepared:
     markdown: str
     math: list[_MathSpan] = field(default_factory=list)
+    code: list[str] = field(default_factory=list)
+
+
+class CodeCopyLinks:
+    """Only links generated for this answer view can write its code to the clipboard."""
+
+    def __init__(self):
+        self.marker = "GlossaCopy" + uuid4().hex + "X"
+        self.prefix = "glossa-copy:/" + self.marker + "/"
+        self.blocks: list[str] = []
+
+    def activate(self, link: str | QUrl) -> bool:
+        href = link.toString() if isinstance(link, QUrl) else link
+        if not href.startswith(self.prefix):
+            return False
+        index = href[len(self.prefix):]
+        if not index.isascii() or not index.isdigit() or len(index) > 9 or int(index) >= len(self.blocks):
+            return False
+        text = self.blocks[int(index)]
+        if not text:
+            return False
+        QGuiApplication.clipboard().setText(text)
+        return True
 
 
 def looks_rich(text: str) -> bool:
@@ -121,27 +149,46 @@ def looks_rich(text: str) -> bool:
 # Source preparation: protect code, lift formulas out, keep line breaks.
 
 
-def _protect_code(text: str, stash: list[str]) -> str:
+def _protect_code(text: str, stash: list[str], code: list[str], marker: str = "") -> str:
     lines = text.split("\n")
     out: list[str] = []
-    index = 0
-    while index < len(lines):
-        match = _FENCE_OPEN.match(lines[index])
-        if not match:
-            out.append(lines[index])
-            index += 1
+    next_line = 0
+    may_have_code = any(hint in text for hint in ("```", "~~~", "    ", "\t"))
+    tokens = _MARKDOWN_BLOCKS.parse(text) if may_have_code else ()
+    for token in tokens:
+        if token.type not in ("fence", "code_block"):
             continue
-        fence = match.group(1)
-        block = [lines[index]]
-        index += 1
-        while index < len(lines):
-            block.append(lines[index])
-            closing = lines[index].strip()
-            index += 1
-            if closing.startswith(fence[0] * len(fence)) and not closing.strip(fence[0]):
-                break
+        start, end = token.map
+        out.extend(lines[next_line:start])
+        block = lines[start:end]
+        contents = token.content
+        if token.type == "fence":
+            # Exclude the separator before the closing fence. In a stream, the
+            # last received newline is still part of the unfinished code.
+            line_count = contents.count("\n") + int(bool(contents) and not contents.endswith("\n"))
+            if end - start == line_count + 2:
+                contents = contents.removesuffix("\n")
+            if marker:
+                prefix = block[0][:block[0].index(token.markup)]
+                continuation = re.sub(r"[^>\s]", " ", prefix)
+                block.insert(1, continuation + marker + str(len(code)))
+        else:
+            contents = contents.removesuffix("\n")
+            if marker:
+                # Keep a list bullet on the header and indent its continuation.
+                first = contents.partition("\n")[0]
+                if first and block[0].endswith(first):
+                    prefix = block[0].removesuffix(first)
+                else:
+                    prefix = re.match(r"[> \t]*", block[0])[0]
+                continuation = re.sub(r"[^>\s]", " ", prefix)
+                block[0] = continuation + block[0][len(prefix):]
+                block.insert(0, prefix + marker + str(len(code)))
+        code.append(contents)
         stash.append("\n".join(block))
         out.append(f"GLSBLOCK{len(stash) - 1}END")
+        next_line = end
+    out.extend(lines[next_line:])
     protected = "\n".join(out)
 
     def inline(match: re.Match[str]) -> str:
@@ -227,15 +274,17 @@ def _restore_code(text: str, stash: list[str]) -> str:
     return _TOKEN.sub(restore, text)
 
 
-def prepare(text: str) -> _Prepared:
+def prepare(text: str, *, code_marker: str = "") -> _Prepared:
     stash: list[str] = []
     spans: list[_MathSpan] = []
-    working = _protect_code(text, stash)
+    code: list[str] = []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    working = _protect_code(normalized, stash, code, code_marker)
     working = _lift_math(working, spans)
     working = _separate_tables(working)
     working = _hard_breaks(working)
     working = _restore_code(working, stash)
-    return _Prepared(markdown=working, math=spans)
+    return _Prepared(markdown=working, math=spans, code=code)
 
 
 # --------------------------------------------------------------------------
@@ -465,7 +514,68 @@ def _iter_tables(frame) -> Iterable[QTextTable]:
 
 def _is_code_block(block: QTextBlock) -> bool:
     fmt = block.blockFormat()
-    return fmt.hasProperty(QTextFormat.Property.BlockCodeFence) or fmt.nonBreakableLines()
+    return fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage) or fmt.hasProperty(
+        QTextFormat.Property.BlockCodeFence
+    ) or fmt.nonBreakableLines()
+
+
+@lru_cache(maxsize=12)
+def copy_icon(color: str) -> QImage:
+    """Two sheets, with padding for a 24-pixel click target at any display scale."""
+    image = QImage(72, 72, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    painter.scale(3, 3)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor(color), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawLine(6, 14, 6, 5)
+    painter.drawLine(6, 5, 14, 5)
+    painter.drawRoundedRect(QRectF(9, 8, 10, 12), 1.5, 1.5)
+    painter.end()
+    return image
+
+
+@lru_cache(maxsize=12)
+def _copy_icon_uri(color: str) -> str:
+    return _png_uri(copy_icon(color))
+
+
+def _add_copy_icons(document: QTextDocument, links: CodeCopyLinks, source_blocks: list[str], style: RichTextStyle) -> None:
+    # Markers identify adjacent blocks, including two with the same language.
+    # Keep source text separately because the Qt importer expands literal tabs.
+    headers = []
+    links.blocks = source_blocks
+    for block in _iter_blocks(document):
+        marker = block.text().strip()
+        if not marker.startswith(links.marker):
+            continue
+        index = marker[len(links.marker):]
+        if index.isascii() and index.isdigit() and len(index) < 10 and int(index) < len(source_blocks):
+            headers.append((block, int(index)))
+    if not headers:
+        return
+    uri = _copy_icon_uri(style.accent)
+    document.addResource(QTextDocument.ImageResource, QUrl(uri), copy_icon(style.accent))
+    for block, index in reversed(headers):
+        cursor = QTextCursor(block)
+        cursor.setPosition(block.position() + block.length() - 1, QTextCursor.KeepAnchor)
+        cursor.removeSelectedText()
+        fmt = cursor.blockFormat()
+        fmt.setAlignment(Qt.AlignRight | Qt.AlignAbsolute)
+        fmt.setRightMargin(fmt.rightMargin() + 3)
+        fmt.setBottomMargin(0)
+        fmt.setTopMargin(3)
+        cursor.setBlockFormat(fmt)
+        icon = QTextImageFormat()
+        icon.setName(uri)
+        icon.setWidth(24)
+        icon.setHeight(24)
+        icon.setProperty(QTextFormat.ImageAltText, "复制整段代码")
+        if source_blocks[index]:
+            icon.setToolTip("复制整段代码")
+            icon.setAnchor(True)
+            icon.setAnchorHref(links.prefix + str(index))
+        cursor.insertImage(icon)
 
 
 def _insert_formula(
@@ -713,7 +823,8 @@ def _style_document(document: QTextDocument, style: RichTextStyle, display_block
 
 
 
-def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_MIN) -> bool:
+def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_MIN,
+                copy_links: CodeCopyLinks | None = None) -> bool:
     """Render ``text`` into ``document``.  Returns False when it stayed plain."""
     text = text or ""
     prose_families = list(style.font_families) if style.font_families else [style.font_family]
@@ -722,9 +833,11 @@ def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, sca
     default_font.setPixelSize(style.pixel_size)
     document.setDefaultFont(default_font)
     if not looks_rich(text):
+        if copy_links is not None:
+            copy_links.blocks.clear()
         document.setPlainText(text)
         return False
-    prepared = prepare(text)
+    prepared = prepare(text, code_marker=copy_links.marker if copy_links else "")
     features = (
         QTextDocument.MarkdownFeature.MarkdownDialectGitHub
         | QTextDocument.MarkdownFeature.MarkdownNoHTML
@@ -733,10 +846,13 @@ def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, sca
     document.setMarkdown(prepared.markdown, features)
     display_blocks = _replace_math(document, prepared, style, max(RASTER_SCALE_MIN, scale))
     _style_document(document, style, display_blocks)
+    if copy_links is not None:
+        _add_copy_icons(document, copy_links, prepared.code, style)
     return True
 
 
-def render_html(text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_MIN) -> str:
+def render_html(text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_MIN,
+                copy_links: CodeCopyLinks | None = None) -> str:
     """Rich HTML for a QLabel.  Formula images travel inside data: URIs."""
     document = QTextDocument()
     prose_families = list(style.font_families) if style.font_families else [style.font_family]
@@ -744,5 +860,5 @@ def render_html(text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_
     font.setFamilies(prose_families)
     font.setPixelSize(style.pixel_size)
     document.setDefaultFont(font)
-    render_into(document, text, style, scale=scale)
+    render_into(document, text, style, scale=scale, copy_links=copy_links)
     return document.toHtml()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -16,11 +17,15 @@ import requests
 from app_logging import configure_logging, get_logger
 from api_auth import api_headers
 from attachments import (
+    MAX_ATTACHMENTS,
+    MAX_IMAGE_PIXELS,
     SUPPORTED_FILE_DIALOG_FILTER,
     AttachmentBatchError,
+    AttachmentPolicyError,
+    ClipboardImage,
     inspect_attachment_sources,
 )
-from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal, QUrl
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal, QUrl
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -33,10 +38,10 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPen,
+    QPixmap,
     QRadialGradient,
     QSyntaxHighlighter,
     QTextCharFormat,
-    QTextCursor,
     QTextOption,
 )
 from PySide6.QtWidgets import (
@@ -48,32 +53,37 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QToolTip,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from chat_modes import MODE_LABELS, next_mode, normalize_mode
 from glossa_renderer import (
     BASE_DIR,
     GlossaAssets,
     GlossaRenderer,
     GlossaRenderState,
 )
-from glossa_frontend import ConversationChrome, GlossaFocusPanel, model_size_label
-from glossa_motion import DampedSpring
+from glossa_frontend import (
+    AnswerReader, ConversationChrome, CopyableAnswerEdit, GlossaFocusPanel, PaperPlaneButton, ReasoningControl, ReplyBladeButton,
+    at_latest, model_size_label, restore_scroll, scroll_snapshot,
+)
+from glossa_motion import DampedSpring, animations_enabled
+from glossa_maple import CYCLE_END
 from glossa_paint import LedgerSheetPainter
 from glossa_theme import (
     get_palette,
-    parse_qcolor,
     qss,
     resolve_material,
     rich_text_style,
 )
-from glossa_ui_state import OverlayAnchor, UiState
+from glossa_ui_state import DesktopTurn, OverlayAnchor, UiState
 from global_hotkey import GlobalHotkey, HotkeyState
 from identity import DISPLAY_NAME, WINDOW_TITLE
-from rich_text import PROSE_FAMILIES, RichTextStyle, render_into, clear_render_caches
+from rich_text import PROSE_FAMILIES, RichTextStyle, clear_render_caches, copy_icon
 from temporary_session import private_logs, privacy_active
 from designated_workspace import (
     clear_designated_workspace,
@@ -81,6 +91,7 @@ from designated_workspace import (
     set_designated_workspace,
 )
 from turn_store import TurnStore
+from reply_history import ReplyHistory
 
 configure_logging("desktop")
 LOGGER = get_logger(__name__)
@@ -98,9 +109,8 @@ SESSION_URL = "http://127.0.0.1:8765/session"
 SHUTDOWN_EVENT_NAME = "Local\\GlossaShutdownRequested"
 # (connect timeout, read timeout). Connecting to the local API still fails fast,
 # but an established generation stream has no read deadline.  The user owns the
-# lifetime of a long-thinking request through the delayed manual pause control.
+# lifetime of a long-thinking request through the stop control.
 REQUEST_TIMEOUT = (8, None)
-REQUEST_STATUS_INTERVAL_MS = 30_000
 ELAPSED_STATUS_INTERVAL_MS = 250
 HEALTH_POLL_INTERVAL_MS = 60_000
 MODE_REQUEST_TIMEOUT = 8
@@ -153,7 +163,7 @@ class ReplyBridge(QObject):
     core_memory_saved = Signal(object)
 
 
-class BubbleTextEdit(QTextEdit):
+class BubbleTextEdit(CopyableAnswerEdit):
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.scroll_enabled = False
@@ -180,7 +190,7 @@ class GlossaBubble(QWidget):
     PADDING_LEFT = 44
     PADDING_RIGHT = 32
     PADDING_TOP = 30
-    PADDING_BOTTOM = 26
+    PADDING_BOTTOM = 34
     ANCHOR_BOTTOM = 292
     TEXT_COLOR = "#2c1e16"
     RICH_STYLE = RichTextStyle(
@@ -207,10 +217,10 @@ class GlossaBubble(QWidget):
         self.unread_butterfly = False
         self.spark_phase = 0.0
         self.butterfly_phase = 0.0
+        self.gear_phase = 0.0
         self.tassel_spring = DampedSpring(stiffness=180.0, damping=12.0)
         self._last_ornament_tick = time.monotonic()
         self._raw_text = ""
-        self._ink_span: tuple[int, int, float] | None = None
         self.real_text_height = 0.0
         self.visible_text_height = 0.0
         self.overflow = False
@@ -224,7 +234,6 @@ class GlossaBubble(QWidget):
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
-        self.text_edit.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.text_edit.document().setDocumentMargin(0)
         text_option = self.text_edit.document().defaultTextOption()
         text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
@@ -236,11 +245,18 @@ class GlossaBubble(QWidget):
         font.setWeight(QFont.Normal)
         self.text_edit.setFont(font)
         self.text_edit.setStyleSheet(qss("bubble_text", self.material))
-        self.text_edit.verticalScrollBar().valueChanged.connect(lambda _v: self.update())
 
-        self.ink_timer = QTimer(self)
-        self.ink_timer.setInterval(32)
-        self.ink_timer.timeout.connect(self._tick_ink)
+        self.latest_button = PaperPlaneButton(self)
+        bar = self.text_edit.verticalScrollBar()
+        self.latest_button.clicked.connect(lambda: bar.setValue(bar.maximum()))
+        bar.valueChanged.connect(self._update_latest)
+        bar.rangeChanged.connect(self._update_latest)
+        self.latest_button.hide()
+        self.previous_reply_button = ReplyBladeButton(self, -1)
+        self.next_reply_button = ReplyBladeButton(self, 1)
+
+    def _update_latest(self, *_):
+        self.latest_button.setVisible(self.overflow and not at_latest(self.text_edit))
 
     @staticmethod
     def _should_center(text: str) -> bool:
@@ -252,6 +268,10 @@ class GlossaBubble(QWidget):
         if normalized == self.material:
             return
         self.material = normalized
+        self.latest_button.set_material(normalized)
+        for blade in (self.previous_reply_button, self.next_reply_button):
+            blade.material = normalized
+            blade.update()
         self.text_edit.setStyleSheet(qss("bubble_text", self.material))
         if self._raw_text:
             self.set_text(self._raw_text, follow_tail=False)
@@ -285,52 +305,17 @@ class GlossaBubble(QWidget):
             dirty = True
         if busy:
             self.spark_phase = (self.spark_phase + dt * 0.28) % 1.0
+            self.gear_phase = (self.gear_phase + dt * 0.075) % 1.0
             dirty = True
         if unread:
             self.butterfly_phase = (self.butterfly_phase + dt * 1.8) % 1.0
+            self.gear_phase = (self.gear_phase + dt * 0.025) % 1.0
             dirty = True
         if not self.tassel_spring.settled:
             self.tassel_spring.step(dt)
             dirty = True
         if dirty and self.isVisible():
             self.update()
-
-    def _tick_ink(self) -> None:
-        if self._ink_span is None:
-            self.ink_timer.stop()
-            return
-        start_pos, end_pos, started = self._ink_span
-        elapsed = time.monotonic() - started
-        doc_len = max(0, self.text_edit.document().characterCount() - 1)
-        s = max(0, min(start_pos, doc_len))
-        e = max(s, min(end_pos, doc_len))
-        palette = get_palette(self.material)
-        ink_col = parse_qcolor(palette.ink)
-        if elapsed >= 0.14 or s >= e:
-            cursor = QTextCursor(self.text_edit.document())
-            cursor.setPosition(s)
-            cursor.setPosition(e, QTextCursor.KeepAnchor)
-            fmt = QTextCharFormat()
-            fmt.setForeground(ink_col)
-            cursor.mergeCharFormat(fmt)
-            self._ink_span = None
-            self.ink_timer.stop()
-            self.update()
-            return
-        ratio = max(0.0, min(1.0, elapsed / 0.14))
-        ember_col = QColor(242, 100, 48)
-        mixed = QColor(
-            int(ember_col.red() + (ink_col.red() - ember_col.red()) * ratio),
-            int(ember_col.green() + (ink_col.green() - ember_col.green()) * ratio),
-            int(ember_col.blue() + (ink_col.blue() - ember_col.blue()) * ratio),
-        )
-        cursor = QTextCursor(self.text_edit.document())
-        cursor.setPosition(s)
-        cursor.setPosition(e, QTextCursor.KeepAnchor)
-        fmt = QTextCharFormat()
-        fmt.setForeground(mixed)
-        cursor.mergeCharFormat(fmt)
-        self.update()
 
     def _load_frame_image(self) -> QImage:
         """Load the frame artwork and strip its baked-in mockup backdrop."""
@@ -426,14 +411,16 @@ class GlossaBubble(QWidget):
         return image.copy(left, top, right - left + 1, bottom - top + 1)
 
     def set_maximum_panel_height(self, height: int):
-        self.maximum_panel_height = max(150, int(height))
-        self.adjust_height()
+        height = max(150, int(height))
+        if height != self.maximum_panel_height:
+            position = scroll_snapshot(self.text_edit)
+            self.maximum_panel_height = height
+            self.adjust_height()
+            restore_scroll(self.text_edit, position)
 
     def set_text(self, text: str, *, follow_tail: bool = False):
-        prev_text = self._raw_text
         self._raw_text = str(text or "")
-        scroll_bar = self.text_edit.verticalScrollBar()
-        was_at_bottom = scroll_bar.value() >= max(0, scroll_bar.maximum() - 3)
+        position = scroll_snapshot(self.text_edit)
         center = self._should_center(self._raw_text)
         style = rich_text_style(
             self.material,
@@ -442,30 +429,26 @@ class GlossaBubble(QWidget):
             max_image_width=360.0,
         )
         self.RICH_STYLE = style
-        self.rich = render_into(
-            self.text_edit.document(),
-            self._raw_text,
-            style,
-            scale=self.devicePixelRatioF(),
-        )
-        if follow_tail and self._raw_text and len(self._raw_text) > len(prev_text) and not self.rich:
-            doc_len = max(0, self.text_edit.document().characterCount() - 1)
-            delta_len = min(16, max(1, len(self._raw_text) - len(prev_text)))
-            self._ink_span = (max(0, doc_len - delta_len), doc_len, time.monotonic())
-            self._tick_ink()
-            if not self.ink_timer.isActive():
-                self.ink_timer.start()
-        else:
-            self._ink_span = None
-            if self.ink_timer.isActive():
-                self.ink_timer.stop()
+        self.rich = self.text_edit.render_answer(self._raw_text, style, streaming=follow_tail)
 
         self.adjust_height()
-        if self.overflow and (follow_tail or was_at_bottom):
-            scroll_bar.setValue(scroll_bar.maximum())
-        elif not self.overflow:
-            scroll_bar.setValue(0)
+        restore_scroll(self.text_edit, position)
+        self._update_latest()
         self.update()
+
+    def _classic_rim_y(self, x: int) -> int:
+        # The two ends of the illustrated frame have different contours.
+        # Locate the painted rim, ignoring the translucent mockup backdrop.
+        frame = self.frame_image
+        source_x = round(x * frame.width() / self.width())
+        rim_y = next((y for y in range(frame.height() - 1, -1, -1)
+                      if frame.pixelColor(source_x, y).alpha() >= 128), frame.height() - 1)
+        native_height = self.width() * frame.height() / frame.width()
+        # Tall replies stretch only the middle strip, leaving the bottom
+        # artwork at its native aspect ratio (see paintEvent).
+        scale_height = native_height if self.height() > native_height * 1.12 else self.height()
+        return min(self.height() - 6, round(self.height() - (frame.height() - rim_y) *
+                                            scale_height / frame.height()) - 1)
 
     def adjust_height(self):
         font_metrics = QFontMetrics(self.text_edit.font())
@@ -544,12 +527,12 @@ class GlossaBubble(QWidget):
                 doc_size = document.documentLayout().documentSize()
 
             self.real_text_height = max(line_height, float(doc_size.height()))
-            available_text_height = max_lines_height
+            available_text_height = min(max_lines_height, self.maximum_panel_height - pad_top - pad_bottom)
             bubble_height = min(
                 self.maximum_panel_height,
                 max(
                     96,
-                    int(math.ceil(min(self.real_text_height, max_lines_height) + pad_top + pad_bottom)),
+                    int(math.ceil(min(self.real_text_height, available_text_height) + pad_top + pad_bottom)),
                 ),
             )
 
@@ -567,6 +550,28 @@ class GlossaBubble(QWidget):
         self.text_edit.setVerticalScrollBarPolicy(
             Qt.ScrollBarAsNeeded if self.overflow else Qt.ScrollBarAlwaysOff
         )
+        if has_frame:
+            sheet = QRectF(self.rect()).adjusted(6, 0, -6, 0)
+        else:
+            sheet = self.ledger_painter.sheet_rect(self.rect(), self.side)
+        left, right = self.previous_reply_button, self.next_reply_button
+        # Root each blade just past the rounded corner. Keep the whole click
+        # target in the gutter even on the narrowest classic frame.
+        left_x = round(sheet.left()) + 14 - left.TIP_X
+        right_x = round(sheet.right()) - 14 - (right.width() - right.TIP_X)
+        left_x = max(0, min(left_x, pad_left - left.width()))
+        right_x = min(bubble_width - right.width(), max(right_x, pad_left + text_width))
+        plane = self.latest_button
+        plane_center = round(sheet.left() + .75 * sheet.width())
+        left_ground = right_ground = plane_ground = round(sheet.bottom())
+        if has_frame:
+            left_ground = self._classic_rim_y(left_x + left.TIP_X)
+            right_ground = self._classic_rim_y(right_x + right.width() - right.TIP_X)
+            plane_ground = self._classic_rim_y(plane_center)
+        left.move(left_x, left_ground - left.GROUND_Y)
+        right.move(right_x, right_ground - right.GROUND_Y)
+        plane_top = max(self.text_edit.geometry().bottom() + 1, plane_ground - plane.height() // 2 - 4)
+        plane.move(plane_center - plane.width() // 2, min(plane_top, bubble_height - plane.height()))
         self.text_edit.scroll_enabled = self.overflow
         if not self.overflow:
             self.text_edit.verticalScrollBar().setValue(0)
@@ -619,25 +624,18 @@ class GlossaBubble(QWidget):
             self.draw_glass_panel(painter)
 
     def draw_glass_panel(self, painter: QPainter):
-        """Procedural Ember Ledger sheet painter."""
-        bar = self.text_edit.verticalScrollBar()
-        scroll_offset = bar.value() if self.overflow else 0
-        has_overflow_below = self.overflow and (bar.value() < max(0, bar.maximum() - 4))
-        line_spacing = max(20, QFontMetrics(self.text_edit.font()).lineSpacing() + 1)
+        """Procedural Quiet Frosted Crystal sheet painter."""
         self.ledger_painter.paint(
             painter,
             self.rect(),
             material=self.material,
             side=self.side,
-            scroll_offset=scroll_offset,
-            line_spacing=line_spacing,
-            text_top_offset=self.PADDING_TOP - self.ledger_painter.MARGIN_TOP,
             generating=self.generating,
             spark_phase=self.spark_phase,
             tassel_angle=self.tassel_spring.value,
             unread_butterfly=self.unread_butterfly,
             butterfly_phase=self.butterfly_phase,
-            has_overflow_below=has_overflow_below,
+            gear_phase=self.gear_phase,
         )
 
     def wheelEvent(self, event):
@@ -667,25 +665,25 @@ class CodeSyntaxHighlighter(QSyntaxHighlighter):
         self._rules: list[tuple[re.Pattern[str], QTextCharFormat]] = []
 
         kw_fmt = QTextCharFormat()
-        kw_fmt.setForeground(QColor("#ff8b5c"))
-        kw_fmt.setFontWeight(QFont.Weight.Bold)
+        kw_fmt.setForeground(QColor("#3A4F66"))
+        kw_fmt.setFontWeight(QFont.Weight.DemiBold)
         self._rules.append((re.compile(self._KEYWORDS), kw_fmt))
 
         num_fmt = QTextCharFormat()
-        num_fmt.setForeground(QColor("#f5a962"))
+        num_fmt.setForeground(QColor("#8F6434"))
         self._rules.append((re.compile(r"\b\d+(?:\.\d+)?\b"), num_fmt))
 
         func_fmt = QTextCharFormat()
-        func_fmt.setForeground(QColor("#f6c87a"))
+        func_fmt.setForeground(QColor("#2B4660"))
         func_fmt.setFontWeight(QFont.Weight.DemiBold)
         self._rules.append((re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?=\s*\()"), func_fmt))
 
         str_fmt = QTextCharFormat()
-        str_fmt.setForeground(QColor("#8ad49c"))
+        str_fmt.setForeground(QColor("#48705D"))
         self._rules.append((re.compile(r"('([^'\\]|\\.)*'|\"([^\"\\]|\\.)*\")"), str_fmt))
 
         comment_fmt = QTextCharFormat()
-        comment_fmt.setForeground(QColor("#9e8878"))
+        comment_fmt.setForeground(QColor("#8C847A"))
         comment_fmt.setFontItalic(True)
         self._rules.append((re.compile(r"(#.*$|//.*$)"), comment_fmt))
 
@@ -774,6 +772,16 @@ class GlossaWorkspace(QWidget):
         self.language_label.setObjectName("languageBadge")
         self.language_label.setTextFormat(Qt.TextFormat.PlainText)
         header.addWidget(self.language_label, 0, Qt.AlignVCenter)
+        self.copy_button = QPushButton(self)
+        self.copy_button.setObjectName("copyButton")
+        self.copy_button.setFixedSize(30, 30)
+        self.copy_button.setIconSize(QSize(24, 24))
+        self.copy_button.setIcon(QIcon(QPixmap.fromImage(copy_icon(get_palette(self._material).leather))))
+        self.copy_button.setToolTip("复制整段代码")
+        self.copy_button.setAccessibleName("复制整段代码")
+        self.copy_button.clicked.connect(self.copy_content)
+        self.copy_button.setEnabled(False)
+        header.addWidget(self.copy_button, 0, Qt.AlignVCenter)
         outer.addLayout(header)
 
         self.editor = QPlainTextEdit(self)
@@ -810,15 +818,12 @@ class GlossaWorkspace(QWidget):
         hide_button.clicked.connect(self.collapse_workspace)
         footer.addWidget(hide_button)
 
-        copy_button = QPushButton("复制代码", self)
-        copy_button.setObjectName("copyButton")
-        copy_button.clicked.connect(self.copy_content)
-        footer.addWidget(copy_button)
         outer.addLayout(footer)
 
     def apply_material(self, material: str) -> None:
         self._material = material or "daylight"
         self.setStyleSheet(qss("workspace", self._material))
+        self.copy_button.setIcon(QIcon(QPixmap.fromImage(copy_icon(get_palette(self._material).leather))))
 
     def has_content(self) -> bool:
         return bool(self.editor.toPlainText())
@@ -838,6 +843,7 @@ class GlossaWorkspace(QWidget):
         self.title_label.setText(self.current_title)
         self.language_label.setText(self.language_display_name(self.current_language))
         self.editor.setPlainText(content)
+        self.copy_button.setEnabled(True)
         self.editor.verticalScrollBar().setValue(0)
         self.editor.horizontalScrollBar().setValue(0)
         self.restore_status()
@@ -848,6 +854,7 @@ class GlossaWorkspace(QWidget):
         self.current_title = ""
         self.current_language = ""
         self.editor.clear()
+        self.copy_button.setEnabled(False)
         self.title_label.setText("代码工作区")
         self.language_label.setText("等待内容")
         self.status_label.setText("工作区已清空")
@@ -1007,7 +1014,7 @@ class DesignatedWorkspaceDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
         hint = QLabel(
-            "输入一个文件夹。Glossa 可以读取和修改里面的文件；文件夹以外仍然只读。"
+            "选择所有项目和生成代码的保存文件夹。Glossa 可以修改其中的文件，其他位置只读。"
             "凭据、私钥和系统目录不会放开。删除会先移到该文件夹里的 Glossa回收站。",
             self,
         )
@@ -1016,7 +1023,7 @@ class DesignatedWorkspaceDialog(QDialog):
         layout.addWidget(hint)
 
         self.path_edit = QLineEdit(self)
-        self.path_edit.setPlaceholderText(r"例如 D:\Learn\DL\train")
+        self.path_edit.setPlaceholderText(r"例如 D:\Projects\Demo")
         status = designated_workspace_status()
         if status.get("path"):
             self.path_edit.setText(str(status["path"]))
@@ -1105,6 +1112,10 @@ class GlossaContextPanel(QWidget):
         self.dialog_btn = QPushButton(self.card)
         self.dialog_btn.clicked.connect(self._trigger(owner.toggle_conversation_dialog))
         layout.addWidget(self.dialog_btn)
+
+        demo_btn = QPushButton("演示生成", self.card)
+        demo_btn.clicked.connect(self._trigger(owner.play_maple_demo))
+        layout.addWidget(demo_btn)
 
         focus_btn = QPushButton("历史与来源", self.card)
         focus_btn.clicked.connect(self._trigger(lambda: owner.show_focus("history")))
@@ -1218,7 +1229,21 @@ def format_attachment_notice(data: dict) -> str:
     return f"附件：{head} · " + " · ".join(parts)
 
 
+def turn_property(field):
+    """Keep the legacy window attributes backed by the current turn."""
+    return property(lambda window: getattr(window.turn, field),
+                    lambda window, value: setattr(window.turn, field, value))
+
+
 class GlossaWindow(QWidget):
+    busy = turn_property("busy")
+    active_request_id = turn_property("request_id")
+    active_request_started_at = turn_property("started_at")
+    inflight_draft = turn_property("draft")
+    stream_partial_text = turn_property("body")
+    stream_status_text = turn_property("stage")
+    bubble_text = display_text = turn_property("body")
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
@@ -1236,6 +1261,10 @@ class GlossaWindow(QWidget):
         if ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.renderer = GlossaRenderer(GlossaAssets.load(BASE_DIR))
+        self.reasoning_control = ReasoningControl(self)
+        ring = self.renderer.mode_button_rect()
+        self.reasoning_control.move(round(ring.center().x() - self.reasoning_control.width() / 2),
+                                    round(ring.bottom() + 14))
         self.emotion = "idle"
         self.mode = "normal"
         self.previous_mode = "normal"
@@ -1248,17 +1277,16 @@ class GlossaWindow(QWidget):
         self.visual_state = "normal"
         self.previous_visual_state = "normal"
         self.start_time = time.monotonic()
+        self.maple_started = -math.inf
+        self.maple_quivered = -math.inf
         self.transition_started = self.start_time
         self.transition_duration = 0.32
-        self.busy = False
-        self.active_request_started_at: float | None = None
-        self.active_request_id: str | None = None
-        self.stream_partial_text = ""
-        self.stream_status_text = ""
-        self.bubble_text = ""
-        self.display_text = ""
+        self.turn = DesktopTurn()
+        self.reply_history = ReplyHistory()
         self.answer_collapsed = False
         self.bubble = GlossaBubble(self)
+        self.bubble.previous_reply_button.clicked.connect(lambda: self.browse_reply(-1))
+        self.bubble.next_reply_button.clicked.connect(lambda: self.browse_reply(1))
         self.bubble.hide_bubble()
         self.dragging = False
         self.drag_offset = QPoint()
@@ -1288,7 +1316,7 @@ class GlossaWindow(QWidget):
         self._workers_lock = threading.Lock()
         self._workers: set[threading.Thread] = set()
         self._active_response_lock = threading.Lock()
-        self._active_response = None
+        self._active_responses = set()
 
         self.bridge = ReplyBridge()
         self.bridge.finished.connect(self.apply_reply)
@@ -1307,9 +1335,11 @@ class GlossaWindow(QWidget):
         self.conversation = ConversationChrome(self, self.bubble)
         self.conversation.attach_requested.connect(self.choose_attachments)
         self.conversation.send_requested.connect(self.send_message)
+        self.conversation.status_strip.draft_button.clicked.connect(self.swap_composer_draft)
         self.conversation.stop_requested.connect(self.stop_active_request)
         self.conversation.body_toggle_requested.connect(self.toggle_answer_body)
-        self.conversation.expand_requested.connect(lambda: self.show_focus("history"))
+        self.reader = AnswerReader(self)
+        self.conversation.expand_requested.connect(self.open_answer_reader)
         self.conversation.sources_requested.connect(lambda: self.show_focus("sources"))
         self.conversation.escape_requested.connect(self.step_back_ui)
         self.conversation.geometry_changed.connect(self.reposition_overlays)
@@ -1318,6 +1348,7 @@ class GlossaWindow(QWidget):
 
         # Compatibility aliases used by older local integrations and tests.
         self.entry = self.conversation.entry
+        self.entry.image_pasted.connect(self.add_pasted_image)
         self.attachment_btn = self.conversation.attachment_button
         self.send_btn = self.conversation.send_button
         self.attachment_bar = self.conversation.attachment_bar
@@ -1338,14 +1369,16 @@ class GlossaWindow(QWidget):
         self.focus_panel.replay_workspace_requested.connect(self.replay_workspace)
         self.focus_panel.history_more_requested.connect(self.load_older_history)
         self.focus_panel.sources_more_requested.connect(self.load_older_sources)
+        self.focus_panel.attachment_remove_requested.connect(self.remove_attachment)
 
         self.code_workspace = GlossaWorkspace(self)
         self.focus_panel.attach_workspace(self.code_workspace)
         self.turn_store = TurnStore()
         self.history_page_cursor: str | None = None
         self.source_page_cursor: str | None = None
-        self.attachment_paths: list[Path] = []
-        self.inflight_draft: dict[str, object] | None = None
+        self.attachment_paths: list[Path | ClipboardImage] = []
+        self._screenshot_number = 0
+        self.alternate_draft: dict | None = None
         self.sync_material()
         self.refresh_send_button()
 
@@ -1380,6 +1413,7 @@ class GlossaWindow(QWidget):
 
     def sync_material(self) -> None:
         mat = self.current_material()
+        self.reasoning_control.apply_material(mat)
         if hasattr(self, "conversation"):
             self.conversation.apply_material(mat)
         if hasattr(self, "focus_panel"):
@@ -1513,6 +1547,21 @@ class GlossaWindow(QWidget):
             )
         self.update()
 
+    def open_answer_reader(self):
+        self.reader.open_turn(self.reply_history.view or self.turn, self.current_material(), self._screen_area())
+
+    def browse_reply(self, direction):
+        if not self.reply_history.step(direction, self.turn.body):
+            return
+        viewed = self.reply_history.view or self.turn
+        self.bubble.set_text(viewed.body)
+        self.bubble.text_edit.verticalScrollBar().setValue(0)
+        if self.reader.isVisible():
+            self.reader.turn = viewed
+            self.reader.refresh(viewed)
+            self.reader.editor.verticalScrollBar().setValue(0)
+        self._sync_answer_body_visibility()
+
     def show_focus(self, tab: str = "history"):
         self.focus_panel.set_active_tab(tab)
         self.set_ui_state(UiState.FOCUS)
@@ -1528,7 +1577,7 @@ class GlossaWindow(QWidget):
     def toggle_answer_body(self):
         """Collapse only the answer body; status, draft and generation stay active."""
 
-        if self.ui_state != UiState.CONVERSATION or not self.bubble_text:
+        if self.ui_state != UiState.CONVERSATION or not (self.reply_history.view or self.turn.body):
             return
         self.answer_collapsed = not self.answer_collapsed
         self._sync_answer_body_visibility()
@@ -1545,7 +1594,12 @@ class GlossaWindow(QWidget):
             # collapse animation is running. Incoming stream deltas may update
             # the hidden text, but must not snap the bubble away mid-animation.
             return
-        available = bool(self.bubble_text) and self.ui_state == UiState.CONVERSATION
+        browsing = self.reply_history.view is not None
+        available = (browsing or bool(self.turn.body)) and self.ui_state == UiState.CONVERSATION
+        for blade in (self.bubble.previous_reply_button, self.bubble.next_reply_button):
+            blade.setEnabled(self.reply_history.can_step(blade.direction, self.turn.body))
+            blade.setVisible(available and not self.answer_collapsed)
+        self.conversation.status_strip.set_browsing_reply(browsing)
         self.conversation.status_strip.set_body_state(available, self.answer_collapsed)
         self.conversation.status_strip.set_overflow(self.bubble.overflow)
         # Update every status-row control before the single layout pass caused
@@ -1567,8 +1621,13 @@ class GlossaWindow(QWidget):
         if area is None:
             return None
         self.bubble.set_maximum_panel_height(max(160, int(area.height() * 0.40)))
-        self.conversation.layout().activate()
-        conversation_height = max(86, self.conversation.sizeHint().height())
+        column = self.conversation.layout()
+        column.activate()
+        conversation_height = max(
+            86,
+            column.totalHeightForWidth(ConversationChrome.DEFAULT_WIDTH),
+            column.totalMinimumSize().height(),
+        )
         focus_width = 390 if self.ui_state == UiState.FOCUS else 0
         selected = self.overlay_anchor.place(
             self.role_anchor_geometry(),
@@ -1757,7 +1816,7 @@ class GlossaWindow(QWidget):
             if self.shutting_down:
                 should_close = True
             else:
-                self._active_response = response
+                self._active_responses.add(response)
                 should_close = False
         if should_close:
             try:
@@ -1769,14 +1828,12 @@ class GlossaWindow(QWidget):
 
     def _release_active_response(self, response) -> None:
         with self._active_response_lock:
-            if self._active_response is response:
-                self._active_response = None
+            self._active_responses.discard(response)
 
     def _close_active_response(self) -> None:
         with self._active_response_lock:
-            response = self._active_response
-            self._active_response = None
-        if response is not None:
+            responses, self._active_responses = self._active_responses, set()
+        for response in responses:
             try:
                 response.close()
             except Exception:
@@ -2124,6 +2181,10 @@ class GlossaWindow(QWidget):
 
     def clear_turn_history(self):
         self.turn_store.clear()
+        if self.reply_history.view is not None:
+            self.reader.clear_turn()
+        self.reply_history = ReplyHistory()
+        self.set_bubble(self.turn.body)
         self.refresh_focus_turns()
         self.conversation.status_strip.set_stage("本地历史已清空")
 
@@ -2187,6 +2248,7 @@ class GlossaWindow(QWidget):
         now = time.monotonic()
         self._tick_overlay_animations(now)
         self.bubble.tick_ornaments(now, busy=self.busy, unread=bool(self.unread_message))
+        self.conversation.tick_time_light(now, busy=self.busy)
 
         if not self.dragging:
             speed = math.hypot(self.velocity.x(), self.velocity.y())
@@ -2214,6 +2276,9 @@ class GlossaWindow(QWidget):
             mode_switching=self.mode_switching,
             companion_hover=self.companion_hover,
             companion_signal=self._companion_signal(),
+            maple_age=now - self.maple_started,
+            maple_quiver=now - self.maple_quivered,
+            reduced_motion=not animations_enabled(),
             visual_state=self.visual_state,
             previous_visual_state=self.previous_visual_state,
             transition_progress=transition_progress,
@@ -2221,7 +2286,19 @@ class GlossaWindow(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        # Windows passes clicks through zero-alpha pixels in a layered window.
+        # Give the whole target a single alpha unit, including its empty centre.
+        painter.fillPath(self.renderer.mode_hit_area, QColor(0, 0, 0, 1))
         self.renderer.render(painter, self._render_state(time.monotonic()))
+
+    def play_maple_demo(self):
+        now = time.monotonic()
+        if now - self.maple_started >= CYCLE_END:
+            self.maple_started = now
+            self.update()
+
+    def _on_maple(self, position: QPointF) -> bool:
+        return self.renderer.mode_hit_area.contains(position)
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -2229,7 +2306,7 @@ class GlossaWindow(QWidget):
             QTimer.singleShot(0, self.reposition_overlays)
 
     def dragEnterEvent(self, event):
-        if self.busy or not event.mimeData().hasUrls():
+        if self.session_switching or not event.mimeData().hasUrls():
             event.ignore()
             return
         local_files = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
@@ -2239,7 +2316,7 @@ class GlossaWindow(QWidget):
             event.ignore()
 
     def dropEvent(self, event):
-        if self.busy:
+        if self.session_switching:
             event.ignore()
             return
         local_files = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
@@ -2251,7 +2328,7 @@ class GlossaWindow(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            if self.renderer.mode_button_rect().contains(event.position()):
+            if self._on_maple(event.position()):
                 # The mode button used to return before clearing drag inertia.
                 # After a previous fling, Glossa therefore kept moving while
                 # the user tried to reach her, which felt like cursor repulsion.
@@ -2268,7 +2345,7 @@ class GlossaWindow(QWidget):
             event.accept()
 
     def mouseMoveEvent(self, event):
-        hover = self.renderer.mode_button_rect().contains(event.position())
+        hover = self._on_maple(event.position())
         if hover != self.companion_hover:
             self.companion_hover = hover
             self.update_mode_tooltip()
@@ -2306,16 +2383,14 @@ class GlossaWindow(QWidget):
             self.velocity = QPointF(0, 0)
             self.keep_role_on_available_screen()
             self.reposition_overlays(recompute_side=True)
-            if self.renderer.mode_button_rect().contains(event.position()):
+            if self._on_maple(event.position()):
                 self.setCursor(QCursor(Qt.PointingHandCursor))
             else:
                 self.setCursor(QCursor(Qt.ArrowCursor))
             event.accept()
 
     def leaveEvent(self, event):
-        # A window leave may arrive without a final move outside the fire
-        # spirit. Clear the enlarged hover visual so its moving edge cannot
-        # appear to dodge the cursor in serious mode.
+        # A window leave may arrive without a final move outside the foliage.
         if self.companion_hover:
             self.companion_hover = False
             self.update_mode_tooltip()
@@ -2326,7 +2401,7 @@ class GlossaWindow(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            if self.renderer.mode_button_rect().contains(event.position()):
+            if self._on_maple(event.position()):
                 event.accept()
                 return
             self.show_input()
@@ -2373,6 +2448,7 @@ class GlossaWindow(QWidget):
             LOGGER.exception("global_hotkey_close_failed")
         self._join_workers()
         self.overlay_animations.clear()
+        self.reader.clear_turn()
         self.conversation.hide()
         self.focus_panel.hide()
         self.code_workspace.hide()
@@ -2520,7 +2596,7 @@ class GlossaWindow(QWidget):
         if self.mode_switching:
             return
 
-        target_mode = "normal" if self.mode == "serious" else "serious"
+        target_mode = next_mode(self.mode)
         generation = self._next_async_generation("mode")
         fallback = (
             self.mode,
@@ -2542,9 +2618,6 @@ class GlossaWindow(QWidget):
                 response.raise_for_status()
                 data = response.json()
                 mode, current_model, normal_model, serious_model = self.parse_mode_payload(data)
-                size = self.model_size(current_model)
-                mode_name = "认真模式" if mode == "serious" else "普通模式"
-                message = f"{mode_name}：{size}" if size else mode_name
                 result = {
                     "generation": generation,
                     "mode": mode,
@@ -2552,7 +2625,7 @@ class GlossaWindow(QWidget):
                     "normal_model": normal_model,
                     "serious_model": serious_model,
                     "ok": True,
-                    "message": message,
+                    "message": "",
                 }
             except Exception as exc:
                 LOGGER.warning("serious_mode_toggle_failed error=%s", exc.__class__.__name__)
@@ -2570,7 +2643,7 @@ class GlossaWindow(QWidget):
         self._start_worker(worker, name="glossa-mode-toggle")
 
     def parse_mode_payload(self, data: dict) -> tuple[str, str, str, str]:
-        mode = "serious" if data.get("mode") == "serious" else "normal"
+        mode = normalize_mode(data.get("mode"))
         current_model = data.get("used_model") or data.get("current_model") or ""
         available = data.get("available_modes") or {}
         normal_info = available.get("normal") or {}
@@ -2590,6 +2663,7 @@ class GlossaWindow(QWidget):
     ):
         if self.shutting_down:
             return
+        switched_by_user = self.mode_switching and mode != self.mode
         self.mode_switching = False
         if not ok:
             if message:
@@ -2605,14 +2679,8 @@ class GlossaWindow(QWidget):
         self.conversation.status_strip.set_mode_model(self.mode, self.current_model_name)
         self.update_mode_tooltip()
 
-        if message:
-            self.set_ui_state(UiState.CONVERSATION)
-            self.conversation.status_strip.set_stage(message)
-            if self.mode == "serious":
-                self.emotion = "thinking"
-            else:
-                self.emotion = "idle"
-                self.set_visual_state("normal")
+        if switched_by_user:
+            self.maple_quivered = time.monotonic()
         self.update()
 
     @staticmethod
@@ -2620,11 +2688,10 @@ class GlossaWindow(QWidget):
         return model_size_label(model_name) or fallback
 
     def mode_label_text(self) -> str:
-        if self.mode == "serious":
-            size = self.model_size(self.serious_model_name or self.current_model_name)
-            return f"认真模式 · {size}" if size else "认真模式"
-        size = self.model_size(self.normal_model_name or self.current_model_name)
-        return f"普通模式 · {size}" if size else "普通模式"
+        label = MODE_LABELS[self.mode]
+        model = {"normal": self.normal_model_name, "serious": self.serious_model_name}.get(self.mode)
+        size = self.model_size(model or self.current_model_name)
+        return f"{label} · {size}" if size else label
 
     def mode_status_label(self) -> str:
         return f"当前模式：{self.mode_label_text()}"
@@ -2634,8 +2701,8 @@ class GlossaWindow(QWidget):
 
     def show_input(self):
         self.set_ui_state(UiState.CONVERSATION)
-        self.entry.setEnabled(not self.busy)
-        self.attachment_btn.setEnabled(not self.busy)
+        self.entry.setEnabled(not self.session_switching)
+        self.attachment_btn.setEnabled(not self.session_switching)
         self.refresh_attachment_bar()
         self.refresh_send_button()
         self.conversation.focus_entry()
@@ -2649,8 +2716,7 @@ class GlossaWindow(QWidget):
             self.set_ui_state(UiState.SILENT)
 
     def choose_attachments(self):
-        if self.busy:
-            self.conversation.status_strip.set_stage("这一轮结束后才能再加附件")
+        if self.session_switching:
             return
         selected, _ = QFileDialog.getOpenFileNames(
             self,
@@ -2661,7 +2727,32 @@ class GlossaWindow(QWidget):
         if selected:
             self.add_attachment_paths(selected)
 
-    def add_attachment_paths(self, raw_paths: list[str] | tuple[str, ...]):
+    def add_pasted_image(self, image: QImage):
+        if self.session_switching:
+            return
+        if len(self.attachment_paths) >= MAX_ATTACHMENTS:
+            self.show_attachment_error(AttachmentPolicyError("too_many_attachments", name="截图"))
+            return
+        if image.width() * image.height() > MAX_IMAGE_PIXELS:
+            self.show_attachment_error(AttachmentPolicyError("image_too_large", name="截图"))
+            return
+        buffer = QBuffer()
+        if image.isNull() or not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, "PNG"):
+            self.show_attachment_error(AttachmentPolicyError("read_failed", name="截图"))
+            return
+        self._screenshot_number += 1
+        self.add_attachment_paths([ClipboardImage(self._screenshot_number, bytes(buffer.data()))])
+
+    def show_attachment_error(self, error: AttachmentPolicyError):
+        if self.busy:
+            QToolTip.showText(self.attachment_btn.mapToGlobal(self.attachment_btn.rect().bottomLeft()), error.user_message, self.attachment_btn)
+        else:
+            self.conversation.status_strip.set_stage(error.user_message)
+        self.emotion = "annoyed"
+
+    def add_attachment_paths(self, raw_paths: list[str | ClipboardImage] | tuple[str, ...]):
+        if self.session_switching:
+            return
         current = list(self.attachment_paths)
         errors = []
         added = 0
@@ -2680,15 +2771,13 @@ class GlossaWindow(QWidget):
         self.show_input()
         self.refresh_attachment_bar()
         if errors:
-            self.conversation.status_strip.set_stage(errors[0].user_message)
-            self.emotion = "annoyed"
-        elif added:
+            self.show_attachment_error(errors[0])
+        elif added and not self.busy:
             self.conversation.status_strip.set_stage(f"已添加 {added} 个附件")
             self.emotion = "happy"
 
-    def remove_attachment(self, target: Path):
-        key = str(target).casefold()
-        self.attachment_paths = [path for path in self.attachment_paths if str(path).casefold() != key]
+    def remove_attachment(self, target: Path | ClipboardImage):
+        self.attachment_paths = [path for path in self.attachment_paths if path != target]
         self.refresh_attachment_bar()
         self.refresh_send_button()
 
@@ -2697,22 +2786,47 @@ class GlossaWindow(QWidget):
             item = self.attachment_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
         count = len(self.attachment_paths)
+        if hasattr(self, "focus_panel"):
+            self.focus_panel.set_attached_files(self.attachment_paths)
         if count:
-            available = max(74, (416 - max(0, count - 1) * 4) // count)
-            chip_width = max(74, min(150, available))
+            # Strict single-line file bar: show filenames that fit comfortably on one row,
+            # appending a plain "…" button on the right to expand the full file table in "代码与来源".
+            max_row_width = 412
+            ellipsis_reserve = 30
             metrics = QFontMetrics(QFont("Microsoft YaHei", 9))
-            for path in self.attachment_paths:
-                label = metrics.elidedText(path.name, Qt.ElideMiddle, max(34, chip_width - 23))
-                chip = QPushButton(f"{label}  ×", self.attachment_bar)
-                chip.setFixedHeight(26)
-                chip.setMaximumWidth(chip_width)
+            used = 0
+            shown = 0
+            for index, path in enumerate(self.attachment_paths):
+                remaining_after = count - index - 1
+                label = metrics.elidedText(path.name, Qt.ElideMiddle, 128)
+                text = f"{label} ×"
+                needed = metrics.horizontalAdvance(text) + 14
+                budget = max_row_width - (ellipsis_reserve if remaining_after > 0 else 0)
+                if shown > 0 and used + needed > budget:
+                    break
+                chip = QPushButton(text, self.attachment_bar)
+                chip.setFixedHeight(22)
+                chip.setCursor(Qt.PointingHandCursor)
                 chip.setToolTip(f"{path.name}\n{path}")
                 chip.clicked.connect(lambda _checked=False, selected=path: self.remove_attachment(selected))
                 self.attachment_layout.addWidget(chip)
+                used += needed + 5
+                shown += 1
+
             self.attachment_layout.addStretch(1)
+            if shown < count:
+                more = QPushButton("…", self.attachment_bar)
+                more.setObjectName("attachmentOverflowButton")
+                more.setFixedHeight(22)
+                more.setCursor(Qt.PointingHandCursor)
+                more.setToolTip(f"共 {count} 个文件，点击在「代码与来源」展开文件表")
+                more.clicked.connect(lambda: self.show_focus("sources"))
+                self.attachment_layout.addWidget(more)
         self.attachment_bar.setVisible(bool(count) and self.ui_state != UiState.SILENT)
         self.conversation._content_geometry_changed()
 
@@ -2730,7 +2844,7 @@ class GlossaWindow(QWidget):
         dialog = DesignatedWorkspaceDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.notice:
             return
-        if self.ui_state == UiState.SILENT:
+        if self.ui_state == UiState.SILENT and not self.turn.busy and not self.turn.body:
             self.set_bubble(dialog.notice)
         else:
             self.conversation.status_strip.set_stage(dialog.notice)
@@ -2749,6 +2863,7 @@ class GlossaWindow(QWidget):
         self.show_input()
         self.conversation.set_temporary_mode(self.temporary_mode, switching=True)
         self.entry.setEnabled(False)
+        self.attachment_btn.setEnabled(False)
         self.send_btn.setEnabled(False)
         if self.temporary_mode:
             self._chat_generation += 1
@@ -2778,6 +2893,11 @@ class GlossaWindow(QWidget):
         self._start_worker(worker, name="glossa-session-change")
 
     def _clear_temporary_ui(self):
+        self.reader.clear_turn()
+        self.turn = DesktopTurn()
+        self.reply_history = ReplyHistory()
+        self._set_alternate_draft(None)
+        self.answer_collapsed = False
         if self.turn_store.memory_only:
             self.turn_store.clear()
         self.entry.clear()
@@ -2786,13 +2906,7 @@ class GlossaWindow(QWidget):
         self.set_bubble("")
         self.last_reply_data = {}
         self.last_turn_evidence = []
-        self.stream_partial_text = ""
-        self.stream_status_text = ""
         self.unread_message = ""
-        self.inflight_draft = None
-        self.active_request_id = None
-        self.active_request_started_at = None
-        self.busy = False
         self.conversation.set_busy(False)
         self.conversation.status_strip.clear_turn()
         self.focus_panel.set_turns([])
@@ -2807,7 +2921,9 @@ class GlossaWindow(QWidget):
         if not self.temporary_mode:
             self._normal_ui_snapshot = {
                 "turn_store": self.turn_store, "bubble": self.bubble_text,
+                "reply_history": self.reply_history,
                 "draft": self.entry.text(), "attachments": list(self.attachment_paths),
+                "alternate_draft": self.alternate_draft,
                 "last_reply": self.last_reply_data, "evidence": self.last_turn_evidence,
                 "unread": self.unread_message, "mode": self.mode, "model": self.current_model_name,
                 "vision": self.vision_mode,
@@ -2822,6 +2938,7 @@ class GlossaWindow(QWidget):
         self.turn_store = TurnStore(memory_only=True)
         self.temporary_mode = True
         self.temporary_session_id = session_id
+        self.conversation.setWindowTitle("临时会话")
         self.sync_material()
         self._clear_temporary_ui()
         for name in ("memory", "core_memory"):
@@ -2837,14 +2954,17 @@ class GlossaWindow(QWidget):
         self._clear_temporary_ui()
         normal = self._normal_ui_snapshot or {}
         self.turn_store = normal.get("turn_store") or TurnStore()
+        self.reply_history = normal.get("reply_history") or ReplyHistory()
         self.temporary_mode = False
         self.temporary_session_id = None
+        self.conversation.setWindowTitle(self.active_conversation_title or "Glossa")
         self._normal_ui_snapshot = None
         self.sync_material()
         for name in ("memory", "core_memory"):
             self.focus_panel.pages[name].setEnabled(True)
         self.entry.setText(str(normal.get("draft") or ""))
         self.attachment_paths = list(normal.get("attachments") or [])
+        self._set_alternate_draft(normal.get("alternate_draft"))
         self.refresh_attachment_bar()
         self.set_bubble(str(normal.get("bubble") or ""))
         self.last_reply_data = dict(normal.get("last_reply") or {})
@@ -2898,32 +3018,42 @@ class GlossaWindow(QWidget):
 
     def reset_chat(self):
         if self.busy:
-            self.conversation.status_strip.set_stage("先暂停或等这一轮结束，再另开对话")
+            self.conversation.status_strip.set_stage("先停止生成或等这一轮结束，再另开对话")
             return
-        self.send_payload({"message": "重置对话", "reset": True}, draft={"message": self.entry.text(), "attachments": tuple(self.attachment_paths)})
+        if not self.session_switching:
+            self.send_payload({"message": "重置对话", "reset": True}, draft=self._take_composer_draft())
 
-    def update_conversation_identity(self, data: dict):
+    def update_conversation_identity(self, data: dict, *, receiving_reply=False):
         cid = data.get("conversation_id")
         if cid:
+            entering = str(cid) != self.active_conversation_id
             switched = self.active_conversation_id is not None and cid != self.active_conversation_id
             self.active_conversation_id = str(cid)
             self.active_conversation_title = str(data.get("conversation_title") or self.active_conversation_title or "未命名对话")
             if switched:
+                self._set_alternate_draft(None)
+                self.reader.clear_turn()
+                self.reply_history = ReplyHistory()
                 self.set_bubble("")
                 self.last_reply_data = {}
                 self.last_turn_evidence = []
                 self.unread_message = ""
                 self.conversation.status_strip.clear_turn()
                 self.code_workspace.clear_content()
+            if entering and not self.temporary_mode:
+                self.reply_history.bind_archive(self.turn_store.data_dir, str(cid), str(data.get("request_id") or ""))
+                if not receiving_reply and not self.turn.body and not self.busy:
+                    archived = self.reply_history.restore_latest()
+                    if archived:
+                        self.set_bubble(archived)
         if not self.temporary_mode and self.active_conversation_id:
-            self.conversation.session_label.setText("普通会话 · " + self.active_conversation_title[:28])
-            self.conversation.session_label.setToolTip(self.active_conversation_title + "\n对话标识：" + self.active_conversation_id)
+            self.conversation.setWindowTitle(self.active_conversation_title)
 
     def send_message(self):
-        if self.busy:
+        if self.busy or self.session_switching:
             return
-
-        text = self.entry.text().strip()
+        original = self.entry.text()
+        text = original.strip()
         selected_paths = list(self.attachment_paths)
         if not text and not selected_paths:
             return
@@ -2933,27 +3063,51 @@ class GlossaWindow(QWidget):
             payload = {"message": "重置对话", "reset": True}
             selected_paths = []
         elif selected_paths:
-            payload["attachments"] = [{"path": str(path)} for path in selected_paths]
+            payload["attachments"] = [
+                {"screenshot_number": item.number, "png_base64": base64.b64encode(item.png).decode("ascii")}
+                if isinstance(item, ClipboardImage) else {"path": str(item)}
+                for item in selected_paths
+            ]
 
-        draft = {
-            "message": text,
-            "attachments": tuple(selected_paths),
-        }
-        self.entry.clear()
-        if selected_paths:
-            self.attachment_paths.clear()
-            self.refresh_attachment_bar()
-        self.send_payload(payload, draft=draft)
+        self.send_payload(payload, draft=self._take_composer_draft())
 
-    def restore_inflight_draft(self):
-        draft = self.inflight_draft
-        if not isinstance(draft, dict):
+    def _composer_draft(self) -> dict:
+        return {"message": self.entry.text(), "attachments": tuple(self.attachment_paths)}
+
+    def _load_composer_draft(self, draft: dict) -> None:
+        self.entry.setText(str(draft.get("message") or ""))
+        self.attachment_paths = [item if isinstance(item, ClipboardImage) else Path(item)
+                                 for item in draft.get("attachments") or ()]
+        self.refresh_attachment_bar()
+        self.refresh_send_button()
+
+    def _set_alternate_draft(self, draft: dict | None) -> None:
+        self.alternate_draft = draft
+        self.conversation.status_strip.show_alternate_draft(draft is not None)
+
+    def _take_composer_draft(self) -> dict:
+        draft = self._composer_draft()
+        # Sending one of two drafts leaves the other one in the editor.
+        self._load_composer_draft(self.alternate_draft or {})
+        self._set_alternate_draft(None)
+        return draft
+
+    def swap_composer_draft(self) -> None:
+        if not self.alternate_draft or self.busy or self.session_switching:
             return
-        message = str(draft.get("message") or "")
-        raw_paths = draft.get("attachments")
-        paths = [Path(path) for path in raw_paths] if isinstance(raw_paths, (list, tuple)) else []
-        self.entry.setText(message)
-        self.attachment_paths = paths
+        current = self._composer_draft()
+        saved = self.alternate_draft
+        self._set_alternate_draft(current if current["message"] or current["attachments"] else None)
+        self._load_composer_draft(saved)
+        self.conversation.focus_entry()
+
+    def restore_inflight_draft(self, draft):
+        if not isinstance(draft, dict) or not (draft.get("message") or draft.get("attachments")):
+            return
+        if self.entry.text() or self.attachment_paths:
+            self._set_alternate_draft(draft)
+        else:
+            self._load_composer_draft(draft)
         if self.ui_state == UiState.SILENT:
             self.show_input()
         else:
@@ -2966,19 +3120,17 @@ class GlossaWindow(QWidget):
             return
         request_id = uuid.uuid4().hex
         payload = dict(payload)
+        payload.update(mode=self.mode, reasoning_effort=self.reasoning_control.effort)
         self._chat_generation += 1
         chat_generation = self._chat_generation
         private_delivery = self.temporary_mode
         if private_delivery:
             payload["session_id"] = self.temporary_session_id
         payload["request_id"] = request_id
-        self.inflight_draft = dict(draft or {})
-        self.inflight_draft["request_id"] = request_id
-        self.inflight_draft["reset"] = bool(payload.get("reset"))
-        self.busy = True
-        self.active_request_id = request_id
-        self.stream_partial_text = ""
-        self.stream_status_text = ""
+        self.reply_history.begin_turn()
+        self.turn = DesktopTurn(request_id=request_id, started_at=time.monotonic(), busy=True,
+                                draft={**(draft or {}), "request_id": request_id, "reset": bool(payload.get("reset"))})
+        self.play_maple_demo()
         self.last_turn_evidence = []
         self.emotion = "thinking"
         self.set_visual_state("thinking")
@@ -2986,21 +3138,14 @@ class GlossaWindow(QWidget):
         self.set_bubble("")
         self.conversation.status_strip.clear_turn()
         self.conversation.status_strip.set_mode_model(self.mode, self.current_model_name)
-        self.conversation.status_strip.set_stage("正在生成…")
         self.conversation.set_busy(True)
         self.refresh_send_button()
-        request_started_at = time.monotonic()
-        self.active_request_started_at = request_started_at
-        QTimer.singleShot(
-            REQUEST_STATUS_INTERVAL_MS,
-            lambda: self.update_request_wait_status(request_started_at),
-        )
-
         def worker():
             response = None
             try:
                 response = requests.post(
                     API_STREAM_URL,
+                    params={"token_progress": "true"},
                     json=payload,
                     headers=api_headers(),
                     stream=True,
@@ -3025,7 +3170,8 @@ class GlossaWindow(QWidget):
                         candidate = event.get("result")
                         if isinstance(candidate, dict):
                             final_result = candidate
-                    elif event_type in {"status", "text_delta", "reset"}:
+                    elif event_type in {"status", "text_delta", "reset", "token_usage"}:
+                        event.setdefault("request_id", request_id)
                         self.bridge.progress.emit(event)
                 if final_result is None:
                     raise ValueError("stream ended without a result event")
@@ -3093,38 +3239,38 @@ class GlossaWindow(QWidget):
         self._start_worker(worker, name="glossa-chat-request")
 
     def stop_active_request(self):
-        request_id = self.active_request_id
-        if (
-            not self.busy
-            or not request_id
-            or not self.conversation.status_strip.pause_available
-        ):
+        if not self.turn.request_stop():
             return
-        self.conversation.status_strip.set_stage("正在暂停思考…")
+        request_id = self.turn.request_id
+        self.turn.stage = "正在停止生成…"
+        self.conversation.status_strip.set_stage(self.turn.stage)
         self.conversation.status_strip.set_pause_pending(True)
 
         def worker():
             try:
                 response = requests.post(
                     CANCEL_URL,
-                    json={"request_id": request_id},
+                    json={"request_id": request_id, "allow_early": True},
                     headers=api_headers(),
                     timeout=MODE_REQUEST_TIMEOUT,
                 )
                 response.raise_for_status()
                 payload = response.json()
-                if not payload.get("cancelled"):
+                if payload.get("cancelled"):
+                    self.bridge.progress.emit({"type": "status", "phase": "cancel_confirmed",
+                                               "request_id": request_id})
+                else:
                     too_late = bool(payload.get("too_late"))
                     status = str(payload.get("status") or "")
                     if too_late:
                         phase = "cancel_too_late"
-                        message = "本轮已完成关键写入，无法暂停"
+                        message = "本轮写入已提交" if status == "committed" else "正在保存回复…"
                     elif status == "not_active":
                         phase = "cancel_too_late"
-                        message = "本轮已经结束，无法再暂停"
+                        message = "本轮已结束，正在接收结果…"
                     else:
-                        phase = "cancel_pending"
-                        message = "暂停信号已送达，正在等待本轮结束…"
+                        phase = "cancel_failed"
+                        message = "未能停止生成，可以重试"
                     self.bridge.progress.emit(
                         {
                             "type": "status",
@@ -3139,22 +3285,12 @@ class GlossaWindow(QWidget):
                     {
                         "type": "status",
                         "phase": "cancel_failed",
-                        "message": "暂停信号没有送达，本轮仍会继续",
+                        "message": "未能停止生成，可以重试",
                         "request_id": request_id,
                     }
                 )
 
         self._start_worker(worker, name="glossa-chat-cancel")
-
-    def update_request_wait_status(self, request_started_at: float):
-        if self.shutting_down or not self.busy or self.active_request_started_at != request_started_at:
-            return
-        if not self.stream_status_text:
-            self.conversation.status_strip.set_stage("还在认真想 · 可暂停思考")
-        QTimer.singleShot(
-            REQUEST_STATUS_INTERVAL_MS,
-            lambda: self.update_request_wait_status(request_started_at),
-        )
 
     def apply_stream_event(self, event: object):
         if self.shutting_down or not self.busy or not isinstance(event, dict):
@@ -3163,26 +3299,39 @@ class GlossaWindow(QWidget):
         if event_request_id and event_request_id != str(self.active_request_id or ""):
             return
         event_type = str(event.get("type") or "")
+        if event_type == "token_usage":
+            count = event.get("output_tokens")
+            if type(count) is int and count >= 0:
+                self.conversation.status_strip.set_output_tokens(count, event.get("estimated") is True)
+            return
+        if self.turn.stop_pending and event_type == "status" and not str(event.get("phase")).startswith("cancel"):
+            return
         if event_type == "reset":
             self.stream_partial_text = ""
-            self.stream_status_text = ""
             self.set_bubble("")
-            self.conversation.status_strip.set_stage("正在重新生成…")
+            if not self.turn.stop_pending:
+                self.turn.stage = ""
+                self.conversation.status_strip.set_stage(self.turn.stage)
             return
         if event_type == "text_delta":
             delta = str(event.get("delta") or "")
             if not delta:
                 return
-            self.stream_partial_text += delta
-            self.stream_status_text = ""
-            self.conversation.status_strip.set_stage("")
-            self.set_bubble(self.stream_partial_text, follow_tail=True)
+            if not self.turn.stop_pending:
+                self.turn.stage = ""
+                self.conversation.status_strip.set_stage("")
+            self.set_bubble(self.turn.body + delta, follow_tail=True)
             return
         if event_type != "status":
             return
 
         phase = str(event.get("phase") or "")
         message = str(event.get("message") or "").strip()
+        if phase == "cancel_confirmed":
+            self.apply_reply({"request_id": event_request_id, "error": "request_cancelled",
+                              "latency_ms": int(1000 * (time.monotonic() - self.turn.started_at))
+                              if self.turn.started_at is not None else 0})
+            return
         if phase == "quality_retry":
             attempt = int(event.get("attempt") or 2)
             total = int(event.get("max_attempts") or 2)
@@ -3196,16 +3345,15 @@ class GlossaWindow(QWidget):
         elif phase == "attachment_ready" and not message:
             message = "正在结合附件内容回答…"
         elif phase == "attempt_started":
-            # Keep the more informative retry/fallback/tool-stage message on
-            # screen until the next real text arrives.
-            if self.stream_status_text:
-                return
-            if not message:
-                message = "正在生成…"
+            # Loading, tool use or retry has ended; resume the generation phrases.
+            self.turn.stage = ""
+            self.conversation.status_strip.set_stage("")
+            return
         if message:
             self.stream_status_text = message
             self.conversation.status_strip.set_stage(message)
         if phase == "cancel_failed":
+            self.turn.stop_pending = False
             self.conversation.status_strip.set_pause_pending(False)
 
     def build_turn_evidence(self, data: dict) -> list[dict[str, object]]:
@@ -3328,16 +3476,16 @@ class GlossaWindow(QWidget):
         reply: str,
         workspace: dict | None,
         evidence: list[dict[str, object]],
+        draft: dict,
     ):
         if (data.get("temporary") or data.get("_private_delivery")) and not self.turn_store.memory_only:
             return
-        draft = self.inflight_draft if isinstance(self.inflight_draft, dict) else {}
         user_text = str(draft.get("message") or "").strip()
         if not user_text and draft.get("attachments"):
             user_text = "（仅发送附件）"
         try:
             self.turn_store.append_turn(
-                request_id=str(data.get("request_id") or self.active_request_id or ""),
+                request_id=str(data.get("request_id") or draft.get("request_id") or ""),
                 user_text=user_text,
                 assistant_text=reply,
                 mode=str(data.get("mode") or self.mode),
@@ -3359,25 +3507,25 @@ class GlossaWindow(QWidget):
             return
         if data.get("session_id") and data["session_id"] != self.temporary_session_id:
             return
+        request_id = data.get("request_id")
+        if request_id and (self.turn.request_id and self.turn.request_id != request_id
+                           or self.turn.finished and not self.turn.busy):
+            return
+        if "_chat_generation" in data and not self.turn.busy:
+            return
+        draft = self.turn.draft or {}
         delivery = str(data.pop("_delivery", "completed"))
-        reset_requested = bool((self.inflight_draft or {}).get("reset"))
+        reset_requested = bool(draft.get("reset"))
         error = str(data.get("error") or "")
         cancelled = error == "request_cancelled"
-        should_restore_draft = (
-            delivery != "completed"
-            or error in {"attachment_validation_failed", "request_cancelled"}
-        )
-        streamed_partial = self.stream_partial_text
+        restored_draft = self.turn.finish(data, delivery)
+        reply = self.turn.body
         new_conversation = bool(data.get("ok") and data.get("new_conversation"))
         if new_conversation:
-            self.update_conversation_identity(data)
-            self.entry.clear()
-            self.attachment_paths.clear()
-            self.refresh_attachment_bar()
+            self.update_conversation_identity(data, receiving_reply=True)
             self.code_workspace.clear_content()
         elif not self.temporary_mode and data.get("conversation_id"):
-            self.update_conversation_identity(data)
-        reply = str(data.get("reply") or "刚才的响应没有完整回来，请再说一次。")
+            self.update_conversation_identity(data, receiving_reply=True)
         emotion = str(data.get("emotion") or "idle")
         mode = str(data.get("mode") or self.mode)
         used_model = str(data.get("used_model") or self.current_model_name)
@@ -3386,25 +3534,23 @@ class GlossaWindow(QWidget):
         evidence = self.build_turn_evidence(data)
         self.last_turn_evidence = evidence
         self.last_reply_data = dict(data)
+        if reply and not (reset_requested or new_conversation) and (data.get("ok") or cancelled):
+            self.reply_history.remember(str(request_id or draft.get("request_id") or uuid.uuid4().hex), reply)
 
-        self.busy = False
-        self.active_request_started_at = None
-        self.stream_partial_text = ""
-        self.stream_status_text = ""
         self.conversation.set_busy(False)
         self.conversation.status_strip.set_pause_pending(False)
         self.conversation.status_strip.set_evidence(evidence)
         self.conversation.status_strip.set_mode_model(mode, used_model)
         latency_seconds = max(0, int(data.get("latency_ms") or 0)) / 1000
-        self.conversation.status_strip.set_elapsed(int(round(latency_seconds)))
+        self.conversation.status_strip.finish_timing(
+            round(latency_seconds),
+            completed=bool(data.get("ok")) and delivery == "completed" and not error
+                      and not reset_requested and not new_conversation,
+        )
+        self.set_bubble(reply, follow_tail=bool(request_id and data.get("ok") and not reset_requested and not new_conversation))
         if cancelled:
-            if streamed_partial:
-                self.set_bubble(streamed_partial)
-            else:
-                self.set_bubble("")
-            self.conversation.status_strip.set_stage("已暂停 · 本轮未写入记忆")
+            self.conversation.status_strip.set_stage("已停止生成 · 本轮未写入记忆")
         else:
-            self.set_bubble(reply)
             if delivery == "completed" and not error:
                 self.conversation.status_strip.set_stage("已另开对话 · 原对话已保留" if new_conversation else "")
             elif error == "attachment_validation_failed":
@@ -3414,7 +3560,7 @@ class GlossaWindow(QWidget):
         self.conversation.status_strip.set_overflow(self.bubble.overflow)
         if isinstance(workspace, dict) and (not reset_requested or data.get("ok")):
             self.code_workspace.set_workspace(workspace)
-        if mode in {"normal", "serious"}:
+        if mode in MODE_LABELS:
             self.set_mode_visual(mode)
         if used_model:
             self.current_model_name = used_model
@@ -3427,25 +3573,25 @@ class GlossaWindow(QWidget):
                 reply=reply,
                 workspace=workspace_payload,
                 evidence=evidence,
+                draft=draft,
             )
             if self.ui_state == UiState.FOCUS:
                 self.refresh_focus_turns()
         if self.ui_state == UiState.SILENT and not cancelled:
             self.unread_message = reply
-        if should_restore_draft:
-            self.restore_inflight_draft()
-        self.inflight_draft = None
-        self.active_request_id = None
+        if restored_draft is not None:
+            self.restore_inflight_draft(restored_draft)
         self.refresh_send_button()
 
     def set_mode_visual(self, mode: str):
-        normalized = "serious" if mode == "serious" else "normal"
+        normalized = normalize_mode(mode)
         if normalized == self.mode:
             self.sync_material()
             return
         self.previous_mode = self.mode
         self.previous_visual_state = self.visual_state
         self.mode = normalized
+        self.reasoning_control.set_mode(normalized)
         self.transition_started = time.monotonic()
         self.sync_material()
         self.update()
@@ -3461,9 +3607,15 @@ class GlossaWindow(QWidget):
 
     def set_bubble(self, text: str, *, follow_tail: bool = False):
         normalized = str(text or "")
-        self.bubble_text = normalized
-        self.display_text = normalized
-        self.bubble.set_text(normalized, follow_tail=follow_tail)
+        self.turn.body = normalized
+        self.reader.refresh(self.turn, streaming=follow_tail)
+        if normalized and self.reply_history.follow_when_ready:
+            self.reply_history.follow_live()
+        if self.reply_history.view is None:
+            self.bubble.set_text(normalized, follow_tail=follow_tail)
+        elif self.bubble._raw_text != self.reply_history.view.body:
+            self.bubble.set_text(self.reply_history.view.body)
+            self.bubble.text_edit.verticalScrollBar().setValue(0)
         self._sync_answer_body_visibility()
         self.update()
 

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from model_router import ModelConfig, ModelRouter
+from llama_runtime import runtime_files
 
 
 DEFAULT_CACHE_TTL_SECONDS = 5.0
@@ -109,6 +110,8 @@ class OllamaHealthProbe:
                 requirements.append(OllamaHealthProbe._requirement(role, cfg, optional=False))
 
         vision = router.configs.get("vision")
+        if "casual" in router.configs:
+            requirements.append(OllamaHealthProbe._requirement("casual", router.configs["casual"], optional=False))
         if vision is not None:
             requirements.append(OllamaHealthProbe._requirement("vision", vision, optional=True))
         return requirements
@@ -188,6 +191,12 @@ class OllamaHealthProbe:
             if endpoint_key in endpoint_results:
                 continue
             provider, base_url = endpoint_key
+            if provider == "llamacpp":
+                names = {req.model_name for req in requirements if req.provider == provider and
+                         all(path.is_file() for path in runtime_files(req.model_name))}
+                endpoint_results[endpoint_key] = {"provider": provider, "base_url": "local", "reachable": bool(names),
+                    "latency_ms": None, "error": None if names else "runtime_or_model_missing", "installed_names": names}
+                continue
             if provider != "ollama":
                 endpoint_results[endpoint_key] = {
                     "provider": provider or "unknown",

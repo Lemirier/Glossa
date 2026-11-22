@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote_plus
 
+from data_paths import protected_data_roots
+
 
 REDACTED_VALUE = "[敏感值已省略]"
 REDACTED_LINE = "[检测到敏感内容，已省略]"
@@ -357,16 +359,14 @@ def _sensitive_path_reason_unresolved(path: Path) -> str | None:
 def sensitive_path_reason(path: Path) -> str | None:
     """Classify sensitive original and resolved paths, including junction aliases."""
 
-    original = Path(path)
-    reason = _sensitive_path_reason_unresolved(original)
+    original = Path(path).absolute()
+    resolved = resolved_read_path(original)
+    reason = _sensitive_path_reason_unresolved(original) or _sensitive_path_reason_unresolved(resolved)
     if reason:
         return reason
-    try:
-        resolved = original.resolve(strict=False)
-    except OSError:
-        resolved = original.absolute()
-    if resolved != original:
-        return _sensitive_path_reason_unresolved(resolved)
+    roots = protected_data_roots()
+    if any(candidate.is_relative_to(root) for candidate in (original, resolved) for root in roots):
+        return "protected_app_data"
     return None
 
 

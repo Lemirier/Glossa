@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from collections import deque
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -268,7 +269,8 @@ class ReasoningHintTests(unittest.TestCase):
 
     def test_generation_passes_the_hint_and_announces_it(self):
         events: list[dict] = []
-        with patch.object(main.model_router, "generate", return_value=answer("9.9 更大。")) as generate:
+        adaptive = replace(main.model_router.config_for_mode("normal"), thinking=False, auto_thinking="low")
+        with patch.object(main.model_router, "config_for_mode", return_value=adaptive), patch.object(main.model_router, "generate", return_value=answer("9.9 更大。")) as generate:
             with main.generation_profile("plain"):
                 main.generate_model_response(
                     [{"role": "user", "content": "9.11 和 9.9 哪个大？"}], "normal", events.append
@@ -279,9 +281,8 @@ class ReasoningHintTests(unittest.TestCase):
     def test_router_sends_the_auto_level_to_ollama(self):
         router = main.model_router
         cfg = router.config_for_mode("normal")
-        self.assertFalse(cfg.thinking)
-        self.assertEqual(cfg.auto_thinking, "low")
-        with patch.object(
+        adaptive = replace(cfg, thinking=False, auto_thinking="low")
+        with patch.dict(router.configs, {cfg.tier: adaptive}), patch.object(
             router,
             "call_provider",
             side_effect=lambda config, *_args: (

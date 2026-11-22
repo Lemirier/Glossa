@@ -1,193 +1,162 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
+from fastapi.testclient import TestClient
 
-from workspace_tools import (
-    GlossaWorkspaceManager,
-    execute_workspace_tool,
-    workspace_status,
-)
+import desktop_tools
+import main
+from api_auth import TOKEN_HEADER
+from designated_workspace import clear_designated_workspace, designated_workspace_scope, set_designated_workspace
+from model_router import ModelOutput
+from workspace_tools import execute_workspace_tool, persist_model_workspace, workspace_status
 
 
 class WorkspaceToolsTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        base = Path(self.temporary.name)
-        self.root = base / "Glossa工作区"
-        config_path = base / "workspace.json"
-        config_path.write_text(
-            json.dumps(
-                {
-                    "enabled": True,
-                    "root": str(self.root),
-                    "code_directory": "Glossa的代码",
-                    "project_directory": "Glossa的项目",
-                    "max_file_chars": 10000,
-                    "max_files_per_operation": 8,
-                    "max_list_entries": 20,
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        self.manager = GlossaWorkspaceManager(config_path)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        store = patch("designated_workspace.store_path", return_value=base / "selection.json")
+        store.start()
+        self.addCleanup(store.stop)
+        self.root = base / "project"
+        self.root.mkdir()
+        self.outside = base / "other"
+        self.outside.mkdir()
 
-    def tearDown(self):
-        self.temporary.cleanup()
+    def select(self, folder=None):
+        self.assertTrue(set_designated_workspace(str(folder or self.root))["ok"])
 
-    def test_constructor_and_status_do_not_create_directories(self):
+    def code(self, content="print(1)", path="main.py", **extra):
+        return dict(kind="code", language="python", title="main", content=content, relative_path=path, **extra)
+
+    def test_no_selection_keeps_generated_code_as_preview(self):
+        self.assertFalse(workspace_status()["available"])
+        result = desktop_tools.handle_desktop_tool("/workspace")
+        self.assertEqual(result["error"], "designated_workspace_not_set")
+        output = ModelOutput(text="生成完成。", workspace=self.code())
+        main.persist_generated_workspace(output, "把代码保存到代码工作区")
+        self.assertFalse(output.workspace["saved"])
+        self.assertIsNone(output.workspace["saved_path"])
+        self.assertIn("指定工作区", output.text)
+        self.assertEqual(output.workspace["content"], "print(1)")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_code_preview_and_slash_command_use_selected_directory(self):
+        self.select()
+        output = ModelOutput(text="", workspace=self.code(path="src/main.py"))
+        main.persist_generated_workspace(output, "把代码保存到代码工作区")
+        target = self.root / "src" / "main.py"
+        self.assertEqual(Path(output.workspace["saved_path"]), target)
+        self.assertEqual(target.read_text(encoding="utf-8"), "print(1)")
+        self.assertEqual(Path(desktop_tools.handle_desktop_tool("/workspace")["path"]), self.root)
+
+    def test_chat_api_saves_to_selected_project_then_returns_preview_when_cleared(self):
+        self.select()
+        with TestClient(main.app) as client, patch("main.remember_turn"):
+            for selected in (True, False):
+                if not selected:
+                    clear_designated_workspace()
+                name = "project.py" if selected else "preview.py"
+                output = ModelOutput(text="代码已生成。", workspace=self.code(path=name))
+                with patch("main.generate_model_response_with_progress", return_value=output):
+                    response = client.post("/chat", headers={TOKEN_HEADER: main.API_TOKEN},
+                                           json={"message": f"把 {name} 保存到代码工作区"})
+                self.assertEqual(response.status_code, 200)
+                workspace = response.json()["workspace"]
+                self.assertEqual(workspace["saved"], selected)
+                self.assertEqual(workspace["content"], "print(1)")
+                self.assertEqual((self.root / name).exists(), selected)
+                if selected:
+                    self.assertEqual(Path(workspace["saved_path"]), self.root / name)
+                else:
+                    self.assertEqual(workspace["save_error"], "designated_workspace_not_set")
+
+    def test_legacy_areas_and_omitted_area_share_the_selected_directory(self):
+        self.select()
+        for area in ("code", "project", "root", "designated", ""):
+            args = {"path": f"src/{area or 'omitted'}.txt", "content": "ok"}
+            if area:
+                args["area"] = area
+            result = execute_workspace_tool("workspace_write", args)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(result["path"]), self.root / args["path"])
+        self.assertEqual([p.name for p in self.root.iterdir()], ["src"])
+
+    def test_missing_folder_is_not_recreated(self):
+        self.select()
+        self.root.rmdir()
+        self.assertFalse(workspace_status()["available"])
+        result = persist_model_workspace(self.code())
+        self.assertEqual(result["error"], "designated_workspace_missing")
         self.assertFalse(self.root.exists())
-        status = workspace_status(config_path=self.manager.config_path)
-        self.assertTrue(status["available"])
-        self.assertFalse(self.root.exists())
 
-    def test_first_operation_creates_configured_directories(self):
-        result = self.manager.execute("workspace_list", {"area": "root", "path": ""})
-        self.assertTrue(result["ok"])
-        self.assertTrue(self.manager.code_root.is_dir())
-        self.assertTrue(self.manager.project_root.is_dir())
+    def test_clearing_revokes_native_tools_and_auto_save(self):
+        self.select()
+        clear_designated_workspace()
+        result = execute_workspace_tool("workspace_write", {"path": "note.txt", "content": "x"})
+        self.assertEqual(result["error"], "designated_workspace_not_set")
+        self.assertEqual(persist_model_workspace(self.code())["error"], result["error"])
+        tools = main.select_native_tools("修改项目文件")
+        self.assertFalse(any(t["function"]["name"].startswith("workspace_") for t in tools))
+        self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_bad_config_is_reported_without_raising(self):
-        bad_config = Path(self.temporary.name) / "bad-workspace.json"
-        bad_config.write_text("{not-json", encoding="utf-8")
+    def test_changing_folder_during_generation_does_not_redirect_writes(self):
+        self.select()
+        with designated_workspace_scope():
+            self.select(self.outside)
+            result = execute_workspace_tool("workspace_write", {"path": "main.py", "content": "x"})
+            self.assertEqual(result["error"], "designated_workspace_changed")
+            self.assertEqual(persist_model_workspace(self.code())["error"], result["error"])
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertEqual(Path(persist_model_workspace(self.code())["path"]), self.outside / "main.py")
 
-        status = workspace_status(config_path=bad_config)
-        result = execute_workspace_tool(
-            "workspace_list",
-            {"area": "root", "path": ""},
-            config_path=bad_config,
-        )
-
-        self.assertFalse(status["available"])
-        self.assertEqual(status["error"], "workspace_config_invalid")
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"], "workspace_config_invalid")
-
-    def test_directory_creation_failure_is_structured(self):
-        with patch.object(
-            GlossaWorkspaceManager,
-            "ensure_directories",
-            side_effect=PermissionError("denied"),
-        ):
-            result = execute_workspace_tool(
-                "workspace_list",
-                {"area": "root", "path": ""},
-                config_path=self.manager.config_path,
-            )
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"], "PermissionError")
-
-    def test_path_escape_is_rejected(self):
-        result = self.manager.execute(
-            "workspace_write",
-            {"area": "code", "path": "..\\..\\escape.txt", "content": "no"},
-        )
-        self.assertFalse(result["ok"])
+    def test_mixed_batch_and_auto_save_reject_paths_outside_project(self):
+        self.select()
+        target = self.outside / "outside.py"
+        result = execute_workspace_tool("workspace_write", {"area": "project", "files": [
+            {"path": "valid.py", "content": "1"}, {"path": str(target), "content": "2"}]})
         self.assertEqual(result["error"], "path_outside_workspace")
-        self.assertFalse((Path(self.temporary.name) / "escape.txt").exists())
+        self.assertFalse((self.root / "valid.py").exists())
+        self.assertEqual(persist_model_workspace(self.code(path=str(target)))["error"], "path_outside_workspace")
+        self.assertFalse(target.exists())
 
-    def test_code_and_project_writes_use_separate_roots(self):
-        code = self.manager.execute(
-            "workspace_write",
-            {"area": "code", "path": "hello.py", "content": "print('hello')"},
-        )
-        project = self.manager.execute(
-            "workspace_write",
-            {
-                "area": "project",
-                "files": [
-                    {"path": "demo/main.py", "content": "print('demo')"},
-                    {"path": "demo/README.md", "content": "# Demo"},
-                ],
-            },
-        )
+    def test_multifile_project_uses_paths_relative_to_selected_folder(self):
+        self.select()
+        result = execute_workspace_tool("workspace_write", {"area": "project", "files": [
+            {"path": "demo/src/main.py", "content": "print(1)"},
+            {"path": "demo/README.md", "content": "demo"},
+        ]})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((self.root / "demo/src/main.py").read_text(), "print(1)")
+        self.assertEqual((self.root / "demo/README.md").read_text(), "demo")
 
-        self.assertTrue(code["ok"])
-        self.assertTrue(project["ok"])
-        self.assertEqual((self.manager.code_root / "hello.py").read_text(encoding="utf-8"), "print('hello')")
-        self.assertEqual((self.manager.project_root / "demo" / "README.md").read_text(encoding="utf-8"), "# Demo")
-        self.assertEqual(code["workspace"]["kind"], "code")
-        self.assertEqual(code["workspace"]["relative_path"], "hello.py")
-        self.assertNotIn("workspace", project)
+    def test_generated_code_is_versioned_and_retries_are_idempotent(self):
+        self.select()
+        first = persist_model_workspace(self.code())
+        second = persist_model_workspace(self.code(content="print(2)"))
+        again = persist_model_workspace(self.code(content="print(2)"))
+        self.assertEqual(Path(first["path"]), self.root / "main.py")
+        self.assertEqual(Path(second["path"]), self.root / "main_2.py")
+        self.assertEqual(second["path"], again["path"])
+        self.assertEqual((self.root / "main.py").read_text(), "print(1)")
 
-    def test_move_and_delete_are_confined_to_workspace(self):
-        self.manager.execute(
-            "workspace_write",
-            {"area": "project", "path": "old/file.txt", "content": "data"},
-        )
-        moved = self.manager.execute(
-            "workspace_move",
-            {"area": "project", "path": "old", "destination": "renamed"},
-        )
-        deleted = self.manager.execute(
-            "workspace_delete",
-            {"area": "project", "path": "renamed", "recursive": True},
-        )
+    def test_parallel_auto_saves_do_not_overwrite_each_other(self):
+        self.select()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda n: persist_model_workspace(self.code(str(n))), range(4)))
+        self.assertEqual({Path(r["path"]).read_text() for r in results}, {"0", "1", "2", "3"})
 
-        self.assertTrue(moved["ok"])
-        self.assertTrue(deleted["ok"])
-        self.assertFalse((self.manager.project_root / "renamed").exists())
-
-    def test_generated_code_is_saved_and_versioned(self):
-        first = self.manager.persist_model_workspace(
-            {
-                "kind": "code",
-                "title": "问候脚本",
-                "language": "python",
-                "content": "print('first')",
-            }
-        )
-        second = self.manager.persist_model_workspace(
-            {
-                "kind": "code",
-                "title": "问候脚本",
-                "language": "python",
-                "content": "print('second')",
-            }
-        )
-
-        self.assertTrue(Path(first["path"]).is_file())
-        self.assertTrue(Path(second["path"]).is_file())
-        self.assertNotEqual(first["path"], second["path"])
-        self.assertTrue(str(first["path"]).startswith(str(self.manager.code_root)))
-
-    def test_generated_path_that_repeats_the_code_directory_is_not_nested(self):
-        cases = {
-            "Glossa的代码/人类为什么需要独处.md": "人类为什么需要独处.md",
-            "Glossa的代码\\笔记.md": "笔记.md",
-            "./Glossa的代码/a/b.py": "a/b.py",
-            "notes/Glossa的代码.md": "notes/Glossa的代码.md",
-        }
-        for supplied, expected in cases.items():
-            with self.subTest(supplied=supplied):
-                result = self.manager.persist_model_workspace(
-                    {
-                        "kind": "code",
-                        "title": "短文",
-                        "language": "markdown",
-                        "content": f"正文 {supplied}",
-                        "relative_path": supplied,
-                    }
-                )
-                saved = Path(result["path"]).resolve()
-                self.assertEqual(
-                    saved.relative_to(self.manager.code_root.resolve()).as_posix(),
-                    expected,
-                )
-
-    def test_protected_workspace_roots_cannot_be_deleted(self):
-        result = self.manager.execute(
-            "workspace_delete",
-            {"area": "root", "path": "Glossa的代码", "recursive": True},
-        )
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"], "protected_workspace_directory")
-        self.assertTrue(self.manager.code_root.exists())
+    def test_named_project_and_generated_filename_stay_in_selection(self):
+        self.select()
+        result = persist_model_workspace(self.code(path="", target="project", project_name="demo"))
+        self.assertEqual(Path(result["path"]), self.root / "demo" / "main.py")
+        self.assertEqual(persist_model_workspace(self.code(path=".env"))["error"], "sensitive_path")
 
 
 if __name__ == "__main__":

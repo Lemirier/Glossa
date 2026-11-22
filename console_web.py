@@ -12,6 +12,7 @@ COOKIE_NAME = "glossa_console"
 SESSION_SECRET = secrets.token_urlsafe(32)
 BROWSER_ROUTES = {"/chat/stream", "/chat/cancel", "/memory", "/core-memory", "/health"}
 PUBLIC_ASSETS = {
+    "/console/assets/katex.min.js": ("vendor/katex.min.js", "application/javascript"),
     "/console/assets/app.js": ("app.js", "application/javascript"),
     "/console/assets/style.css": ("style.css", "text/css"),
     "/console/assets/tokens.css": ("tokens.css", "text/css"),
@@ -161,11 +162,8 @@ def attach(app, backend):
         t0 = time.perf_counter()
         report = backend.health()
         probe_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
-        mode = getattr(backend.model_router, "default_mode", "normal")
-        configs = getattr(backend.model_router, "configs", {})
-        active_cfg = configs.get(mode) or next(iter(configs.values()), None)
-        normal_cfg = configs.get("normal")
-        serious_cfg = configs.get("serious")
+        mode = backend.current_mode
+        modes = backend.model_router.mode_summary()
         return {
             "backend": True,
             "temporary": False,
@@ -174,7 +172,8 @@ def attach(app, backend):
             "active_requests": backend.REQUEST_CANCELLATIONS.active_count,
             "active_conversation_id": backend.console_runtime.store().active_id(),
             "mode": mode,
-            "model": active_cfg.model_name if active_cfg else "",
-            "normal_model": normal_cfg.model_name if normal_cfg else "",
-            "serious_model": serious_cfg.model_name if serious_cfg else "",
+            "model": modes[mode]["model_name"],
+            "normal_model": modes["normal"]["model_name"],
+            "serious_model": modes["serious"]["model_name"],
+            "available_modes": modes,
         }

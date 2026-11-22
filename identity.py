@@ -9,7 +9,6 @@ INSTANCE_MUTEX_NAME = "Local\\GlossaDesktopPartner"
 CHARACTER_ROLE = "本地智能桌面伙伴"
 CHARACTER_DESCRIPTION = (
     "一位灰棕色长发、琥珀色眼睛、戴黑色帽子、手持记录板与笔的 Q 版少女，"
-    "身边伴随一团戴同款帽饰的暖橙色小火灵"
+    "身旁有一枝弯成开口环的红枫，枝尖挂着金色翅果"
 )
-FIRE_SPIRIT_NAME = "小火灵"
 AWAKE_STATE = {"name": DISPLAY_NAME, "state": "awake"}

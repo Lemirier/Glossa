@@ -47,6 +47,12 @@ class MathExtractionTests(unittest.TestCase):
         self.assertIn("第一行  \n第二行", prepared.markdown)
         self.assertIn("```\na\nb\n```", prepared.markdown)
 
+    def test_nested_and_indented_code_keep_literal_source(self):
+        text = "> - ~~~~py\n>   \tprint('$x$')  \n>   ~~~~\n\n    \t$x$\n    end"
+        prepared = prepare(text)
+        self.assertEqual(prepared.code, ["\tprint('$x$')  ", "\t$x$\nend"])
+        self.assertEqual(prepared.math, [])
+
     def test_unclosed_display_formula_stays_text_while_streaming(self):
         prepared = prepare("于是 $$a_n = \\sum_{k")
         self.assertEqual(prepared.math, [])

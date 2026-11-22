@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from collections import deque
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -37,6 +38,57 @@ class HttpEndpointTests(unittest.TestCase):
         main.current_mode = self.original_mode
         main.vision_mode_forced = self.original_vision_mode
         self.temporary.cleanup()
+
+    def test_desktop_stream_reports_numeric_thinking_progress_before_the_answer(self):
+        def provider(url, *, json, **kwargs):
+            self.assertTrue(json["logprobs"])
+            response = Mock(status_code=200)
+            response.iter_lines.return_value = [
+                b'{"message":{"thinking":"hidden trace"},"logprobs":[{},{}]}',
+                b'{"message":{"content":"The result is five."},"logprobs":[{}]}',
+                b'{"done":true,"eval_count":7,"prompt_eval_count":20}',
+            ]
+            return response
+
+        with patch("model_router.requests.post", side_effect=provider):
+            response = self.client.post("/chat/stream?token_progress=true", headers=self.headers,
+                                        json={"message": "What is two plus three?", "mode": "serious", "request_id": "live-count"})
+        self.assertEqual(response.status_code, 200)
+        events = [json.loads(line) for line in response.text.splitlines()]
+        usage = [event for event in events if event["type"] == "token_usage"]
+        self.assertEqual(usage[0], {"type": "token_usage", "output_tokens": 2, "estimated": False})
+        self.assertEqual(usage[-1]["output_tokens"], 7)
+        self.assertLess(events.index(usage[0]), next(i for i, event in enumerate(events) if event["type"] == "text_delta"))
+        self.assertTrue(events[-1]["result"]["ok"])
+        self.assertNotIn("hidden trace", response.text)
+
+    def test_effort_reaches_inkling_through_both_routes_and_resets_next_request(self):
+        provider_response = Mock()
+        provider_response.iter_lines.return_value = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"hidden trace"}}]}',
+            b'data: {"choices":[{"delta":{"content":"The result is five."},"finish_reason":"stop"}]}',
+            b'data: {"usage":{"completion_tokens":9,"prompt_tokens":22},"choices":[]}',
+            b'data: [DONE]',
+        ]
+        with patch("model_router.local_inference.start", return_value=("http://localhost/test", "key")), patch("model_router.requests.post", return_value=provider_response) as post:
+            for route, kwargs, effort in (("/chat/stream", {"reasoning_effort": "minimal"}, "minimal"),
+                                         ("/chat", {}, "medium")):
+                response = self.client.post(route, headers=self.headers,
+                                            json={"mode": "normal", "message": "What is two plus three?", **kwargs})
+                self.assertEqual(response.status_code, 200)
+                result = response.json() if route == "/chat" else json.loads(response.text.splitlines()[-1])["result"]
+                self.assertEqual(result["used_model"], "Inkling-2-Mini-UD-IQ3_XXS")
+                self.assertEqual(post.call_args.kwargs["json"]["chat_template_kwargs"]["reasoning_effort"], effort)
+                instructions = main.model_router.config_for_mode("normal").chat_instructions
+                system = post.call_args.kwargs["json"]["messages"][0]["content"]
+                self.assertTrue(instructions)
+                self.assertEqual(system.count(instructions), 1)
+                self.assertNotIn("hidden trace", response.text)
+            post.reset_mock()
+            rejected = self.client.post("/chat", headers=self.headers, json={
+                "mode": "casual", "message": "hello", "reasoning_effort": "minimal"})
+            self.assertEqual(rejected.status_code, 422)
+            post.assert_not_called()
 
     def test_chat_runs_through_real_http_route_and_persists_the_turn(self):
         output = ModelOutput(
@@ -118,6 +170,7 @@ class HttpEndpointTests(unittest.TestCase):
             json={"mode": "serious"},
         )
         toggled = self.client.post("/mode", headers=self.headers)
+        wrapped = self.client.post("/mode", headers=self.headers)
         invalid = self.client.post(
             "/mode",
             headers=self.headers,
@@ -127,7 +180,12 @@ class HttpEndpointTests(unittest.TestCase):
         self.assertEqual(initial.status_code, 200)
         self.assertEqual(initial.json()["mode"], "normal")
         self.assertEqual(serious.json()["mode"], "serious")
-        self.assertEqual(toggled.json()["mode"], "normal")
+        self.assertEqual(toggled.json()["mode"], "casual")
+        self.assertEqual(toggled.json()["reasoning_effort"], "medium")
+        self.assertEqual(serious.json()["reasoning_effort"], "xhigh")
+        self.assertEqual(wrapped.json()["mode"], "normal")
+        self.assertEqual(wrapped.json()["reasoning_effort"], "medium")
+        self.assertEqual(main.ChatRequest(message="test", mode="casual").mode, "casual")
         self.assertEqual(invalid.json()["mode"], "normal")
         self.assertEqual(main.current_mode, "normal")
 

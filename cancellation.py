@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from time import monotonic
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -244,6 +246,22 @@ class CancellationRegistry:
     def __init__(self):
         self._lock = RLock()
         self._tokens: dict[str, CancellationToken] = {}
+        # A stop can beat the stream POST. Remember intent briefly without
+        # counting it as an active chat. Retired IDs distinguish late clicks.
+        self._recent: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+    def _remember(self, request_id: str, state: str) -> None:
+        now = monotonic()
+        while self._recent and next(iter(self._recent.values()))[0] <= now:
+            self._recent.popitem(last=False)
+        self._recent[request_id] = (now + 120, state)
+        self._recent.move_to_end(request_id)
+        while len(self._recent) > 4096:
+            self._recent.popitem(last=False)
+
+    def _recent_state(self, request_id: str) -> str:
+        expiry, state = self._recent.get(request_id, (0, ""))
+        return state if expiry > monotonic() else ""
 
     @staticmethod
     def normalize_request_id(request_id: str) -> str:
@@ -255,6 +273,9 @@ class CancellationRegistry:
             if normalized in self._tokens:
                 raise DuplicateRequestIdError(normalized)
             token = CancellationToken(normalized)
+            if self._recent_state(normalized) == "early_stop":
+                token.cancel()
+            self._recent.pop(normalized, None)
             self._tokens[normalized] = token
             return token
 
@@ -286,11 +307,12 @@ class CancellationRegistry:
                 return False
             previous_state = token._retire()
             del self._tokens[token.request_id]
+            self._remember(token.request_id, previous_state)
         if completed_normally and previous_state == "cancelled":
             raise RequestCancelled(token.request_id, "request_complete")
         return True
 
-    def cancel_status(self, request_id: str) -> CancellationRequestResult:
+    def cancel_status(self, request_id: str, *, allow_early: bool = False) -> CancellationRequestResult:
         """Return a structured, race-safe cancellation result."""
 
         try:
@@ -305,6 +327,15 @@ class CancellationRegistry:
         with self._lock:
             token = self._tokens.get(normalized)
             if token is None:
+                if allow_early:
+                    state = self._recent_state(normalized)
+                    if state in {"", "early_stop"}:
+                        self._remember(normalized, "early_stop")
+                        return CancellationRequestResult(normalized, "cancellation_requested", True)
+                    if state == "cancelled":
+                        return CancellationRequestResult(normalized, "already_cancelled", True)
+                    if state in {"committed", "committing"}:
+                        return CancellationRequestResult(normalized, "committed", False, True)
                 return CancellationRequestResult(
                     request_id=normalized,
                     status="not_active",
@@ -471,10 +502,10 @@ def request_commit_gate() -> Iterator[CancellationToken | None]:
             token.finish_commit()
 
 
-def cancel_request_status(request_id: str) -> CancellationRequestResult:
+def cancel_request_status(request_id: str, *, allow_early: bool = False) -> CancellationRequestResult:
     """Request cancellation and report accepted, repeated or too-late state."""
 
-    return REQUEST_CANCELLATIONS.cancel_status(request_id)
+    return REQUEST_CANCELLATIONS.cancel_status(request_id, allow_early=allow_early)
 
 
 def cancel_request(request_id: str) -> bool:

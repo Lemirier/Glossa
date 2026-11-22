@@ -37,15 +37,17 @@ class TaskContextTests(unittest.TestCase):
         outputs = iter([ModelOutput(text="", tool_name="web_fetch", tool_args={"url": "https://example.com/manual"}), ModelOutput(text="原文显示需要外部工具。")])
 
         def generate(messages, mode, callback, request):
-            captured.append((messages[-1]["content"], main._TOOL_OVERRIDE.get(), request))
+            captured.append((messages, main._TOOL_OVERRIDE.get(), request))
             return next(outputs)
 
         page = {"ok": True, "tool": "web_fetch", "url": "https://example.com/manual", "context": "原文证据：工具由外部运行时执行。"}
         with patch("main.generate_model_response_with_progress", side_effect=generate), patch("main.execute_model_tool", return_value=page) as execute:
             response = main.run_read_only_tool_analysis("查一下项目工具能力，核实原文", self.search_result(), 0, "test")
         execute.assert_called_once_with("web_fetch", {"url": "https://example.com/manual"})
-        self.assertIn("搜索摘要", captured[1][0])
-        self.assertIn("原文证据", captured[1][0])
+        transcript = "\n".join(str(item.get("content") or "") for item in captured[1][0])
+        self.assertIn("搜索摘要", transcript)
+        self.assertIn("原文证据", transcript)
+        self.assertEqual(captured[1][0][-1]["role"], "tool")
         self.assertTrue(all(item[2] == "查一下项目工具能力，核实原文" for item in captured))
         self.assertEqual(len(json.loads(response.body)["tool_steps"]), 2)
         followup = main.build_messages("那工具由谁执行？", "normal")[-1]["content"]
@@ -98,6 +100,46 @@ class TaskContextTests(unittest.TestCase):
         with patch("main.generate_model_response_with_progress", side_effect=[call, ModelOutput(text="只能看到摘要，读取超时。")]) as generate, patch("main.execute_model_tool", return_value=failed):
             main.run_read_only_tool_analysis("查一下项目", self.search_result(), 0, "test")
         self.assertIn("读取超时", generate.call_args.args[0][-1]["content"])
+        self.assertEqual(generate.call_args.args[0][-1]["role"], "tool")
+
+    def test_parallel_reads_run_together_and_a_mixed_batch_runs_nothing(self):
+        fetch_a = {"ok": True, "tool": "web_fetch", "url": "https://example.com/a", "context": "甲页"}
+        fetch_b = {"ok": True, "tool": "web_fetch", "url": "https://example.com/b", "context": "乙页"}
+        batch = ModelOutput(
+            text="",
+            tool_name="web_fetch",
+            tool_args={"url": "https://example.com/a"},
+            tool_calls=[
+                {"name": "web_fetch", "arguments": {"url": "https://example.com/a"}},
+                {"name": "web_fetch", "arguments": {"url": "https://example.com/b"}},
+            ],
+        )
+        done = ModelOutput(text="两页都看过了。")
+
+        def execute(name, args):
+            self.assertEqual(name, "web_fetch")
+            return fetch_a if args["url"].endswith("/a") else fetch_b
+
+        with patch("main.generate_model_response_with_progress", side_effect=[batch, done]), patch("main.execute_model_tool", side_effect=execute) as execute_tool:
+            response = main.run_read_only_tool_analysis("查一下项目", self.search_result(), 0, "test")
+        self.assertEqual(execute_tool.call_count, 2)
+        body = json.loads(response.body)
+        self.assertEqual([step["url"] for step in body["tool_steps"][1:]], ["https://example.com/a", "https://example.com/b"])
+        self.assertEqual(body["reply"], "两页都看过了。")
+
+        mixed = ModelOutput(
+            text="",
+            tool_name="file_read",
+            tool_args={"path": "a.txt"},
+            tool_calls=[
+                {"name": "file_read", "arguments": {"path": "a.txt"}},
+                {"name": "workspace_write", "arguments": {"path": "a.txt", "content": "nope"}},
+            ],
+        )
+        with patch("main.generate_model_response_with_progress", side_effect=[mixed, ModelOutput(text="没有执行。")]), patch("main.execute_model_tool") as blocked:
+            response = main.run_read_only_tool_analysis("查一下项目", self.search_result(), 0, "test")
+        blocked.assert_not_called()
+        self.assertFalse(json.loads(response.body)["tool_steps"][-1]["ok"])
 
     def test_constraints_survive_large_assistant_turn_and_reset_clears_sources(self):
         main.remember_turn("只讨论本地部署，不要推荐云服务", "了解")
@@ -169,26 +211,60 @@ class TaskContextTests(unittest.TestCase):
         self.assertIsInstance(status["active_requests"], int)
         self.assertFalse(status["persist_source_bodies"])
 
+    def test_only_reads_before_a_committed_write_are_superseded(self):
+        a, b = r"D:\project\a.py", r"D:\project\b.py"
+        def read(path, value):
+            return {"tool": "file_read", "ok": True, "path": path, "context": value}
+
+        before = [read(a, "old"), read(b, "untouched")]
+        partial = {"tool": "workspace_write", "ok": False, "error": "partial_write", "paths": [a], "pending_paths": [b]}
+        after = read(a, "fresh verification")
+        effective = main._effective_results_for_prompt([*before, partial, after])
+        self.assertNotIn("old", effective[0]["context"])
+        self.assertEqual(effective[1:], [before[1], partial, after])
+        self.assertEqual(before[0]["context"], "old")
+
+    def test_followup_keeps_only_committed_batch_contents_and_newer_reads(self):
+        paths = [r"D:\project\a.py", r"D:\project\b.py", r"D:\project\c.py"]
+        reads = [{"tool": "file_read", "path": path, "context": f"old-{i}"} for i, path in enumerate(paths)]
+        partial = {"tool": "workspace_write", "ok": False, "paths": paths[:2],
+                   "written_contents": {paths[0]: "written-a", paths[1]: "written-b"}}
+        verified = {**reads[1], "context": "verified-b"}
+        with main.source_commit_scope([*reads, partial, verified]):
+            main.remember_turn("查看文件", "已核查")
+        cached = {s.metadata["path"]: s.content for s in main.conversation_context.sources}
+        self.assertEqual(cached, dict(zip(paths, ["written-a", "verified-b", "old-2"])))
+
+    def test_conditional_and_code_examples_do_not_create_write_claims(self):
+        for text in ("如果文件已经保存，请继续下一步。", "上轮已经写入文件。",
+                     '示例：\n```python\nprint("文件已经保存")\n```'):
+            self.assertFalse(main.claims_unverified_file_write(text), text)
+
+    def test_truncated_evidence_reaches_model_and_followup_source(self):
+        result = {"ok": True, "tool": "file_read", "context": "prefix", "truncated": True}
+        self.assertIn("不完整", main._tool_message_content(result))
+        self.assertIn("不完整", main.source_from_result(result).content)
+
     def test_workspace_write_replaces_stale_file_read_snapshot_in_session_context(self):
-        path = r"D:\Learn\DL\train\8_张量的形状操作.py"
+        path = r"D:\Projects\Demo\样例甲.py"
         old_read = {
             "ok": True,
             "tool": "file_read",
             "path": path,
-            "context": "#4.演示view(),contiguous(),is_contiguous()\n# 旧快照为空\n",
+            "context": "# 示例函数\n# 旧快照为空\n",
         }
         new_write = {
             "ok": True,
             "tool": "workspace_write",
             "path": path,
             "paths": [path],
-            "context": "#4.演示view(),contiguous(),is_contiguous()\ndef dm04():\n    print('已补上')\n",
+            "context": "# 示例函数\ndef sample_case():\n    print('已补上')\n",
         }
         with main.source_commit_scope([old_read, new_write]):
             main.remember_turn("没有实际写入", "已经补上")
 
         followup_msg = main.build_messages("这次你不是已经补上了吗", "normal")[-1]["content"]
-        self.assertIn("def dm04():", followup_msg)
+        self.assertIn("def sample_case():", followup_msg)
         self.assertNotIn("旧快照为空", followup_msg)
         self.assertTrue(bool(main.conversation_context.followup_sources("这次你不是已经补上了吗")))
 

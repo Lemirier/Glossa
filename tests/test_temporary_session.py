@@ -179,7 +179,7 @@ class TemporarySessionTests(unittest.TestCase):
     def test_recording_and_generated_code_cannot_write(self):
         sid = self.enter()
         with main.temporary_sessions.request_scope('private-code', sid), \
-             patch('workspace_tools.get_workspace_manager') as manager:
+             patch('workspace_tools.execute_designated_tool') as manager:
             self.assertFalse(desktop_tools.capture_screenshot()['ok'])
             self.assertFalse(desktop_tools.record_screen(5)['ok'])
             result = workspace_tools.execute_workspace_tool('workspace_write', {'path': 'PRIVATE-SENTINEL.py', 'content': 'PRIVATE-SENTINEL'})

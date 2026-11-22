@@ -353,7 +353,7 @@ class ProviderStreamCancellationTests(unittest.TestCase):
             patch("model_router.requests.post", return_value=response) as post,
             cancellation_scope("slow-stream-after-headers"),
         ):
-            cfg = router.config_for_mode("normal")
+            cfg = router.config_for_mode("serious")
             result = router.call_provider(cfg, [{"role": "user", "content": "answer"}], "30m")
 
         self.assertEqual(result.content, payload)
@@ -376,7 +376,7 @@ class ProviderStreamCancellationTests(unittest.TestCase):
         def generate() -> None:
             try:
                 with cancellation_scope("blocked-before-headers"):
-                    cfg = router.config_for_mode("normal")
+                    cfg = router.config_for_mode("serious")
                     router.call_provider(cfg, [{"role": "user", "content": "answer"}], "30m")
             except BaseException as exc:
                 errors.append(exc)

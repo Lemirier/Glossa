@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -9,9 +10,10 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPointF, QRect, Qt
-from PySide6.QtGui import QKeyEvent, QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QMouseEvent, QTextCursor, QWheelEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel, QLayout, QPushButton
 
 import glossa_desktop
 from glossa_frontend import AutoGrowTextEdit, TurnStatusStrip
@@ -33,6 +35,7 @@ class FrontendV2Tests(unittest.TestCase):
             patch.object(glossa_desktop.GlossaWindow, "refresh_health_async"),
             patch.object(glossa_desktop.GlobalHotkey, "enable", return_value=False),
             patch.object(glossa_desktop, "TurnStore", return_value=store),
+            patch("glossa_frontend.resolve_data_dir", return_value=Path(self.temp_dir.name)),
         ):
             self.window = glossa_desktop.GlossaWindow()
         self.window.frame_timer.stop()
@@ -57,6 +60,57 @@ class FrontendV2Tests(unittest.TestCase):
         while time.monotonic() < deadline:
             self.window.tick()
             self.app.processEvents()
+
+    def test_ring_slider_remembers_each_mode_and_snapshots_effort_before_sending(self):
+        w = self.window
+        control = w.reasoning_control
+        self.assertGreater(control.y(), w.renderer.mode_button_rect().bottom())
+        self.assertTrue(w.rect().contains(control.geometry()))
+        self.assertEqual(control.effort, "medium")
+        control.slider.setValue(2)
+        w.set_mode_visual("serious")
+        self.assertEqual(control.effort, "xhigh")
+        control.slider.setValue(0)
+        w.set_mode_visual("casual")
+        self.assertEqual(control.effort, "medium")
+        w.set_mode_visual("normal")
+        self.assertEqual(control.effort, "low")
+        with patch.object(w, "_start_worker") as worker:
+            w.send_payload({"message": "hello"})
+        control.slider.setValue(5)
+        with patch("glossa_desktop.requests.post", side_effect=ConnectionError) as post:
+            worker.call_args.args[0]()
+        self.assertEqual(post.call_args.kwargs["json"]["reasoning_effort"], "low")
+        self.assertEqual(post.call_args.kwargs["json"]["mode"], "normal")
+        w.set_mode_visual("serious")
+        self.assertEqual(control.effort, "low")
+        with patch("glossa_frontend.resolve_data_dir", return_value=Path(self.temp_dir.name)):
+            reopened = glossa_desktop.ReasoningControl(w)
+        self.assertEqual(reopened.effort, "xhigh")
+
+    def test_reasoning_bar_selects_each_drawn_stop_by_mouse_and_keyboard(self):
+        from chat_modes import EFFORT_LABELS, MODE_EFFORTS
+
+        control = self.window.reasoning_control
+        slider = control.slider
+        self.assertEqual(slider.size(), control.size())
+        for mode, levels in MODE_EFFORTS.items():
+            self.window.set_mode_visual(mode)
+            for i, effort in enumerate(levels):
+                x = round(slider.INSET + i * (slider.width() - 2 * slider.INSET) / (len(levels) - 1))
+                QTest.mouseClick(slider, Qt.LeftButton, pos=QPoint(x, slider.height()//2))
+                self.assertEqual(control.effort, effort)
+                self.assertIn(EFFORT_LABELS[effort], slider.toolTip())
+            QTest.keyClick(slider, Qt.Key_Home)
+            QTest.keyClick(slider, Qt.Key_Right)
+            self.assertEqual(control.effort, levels[1])
+            QTest.mousePress(slider, Qt.LeftButton, pos=QPoint(2, 20))
+            QTest.mouseMove(slider, QPoint(slider.width()-2, 20))
+            QTest.mouseRelease(slider, Qt.LeftButton, pos=QPoint(slider.width()-2, 20))
+            self.assertEqual(control.effort, levels[-1])
+            control.apply_material("carbon")
+            self.assertTrue(slider.carbon)
+            self.assertEqual(control.effort, levels[-1])
 
     def mouse_event(
         self,
@@ -257,7 +311,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.mode = "serious"
         self.window.serious_model_name = "qwen-test:32b"
         before = self.window.pos()
-        fire_local = self.window.renderer.mode_button_rect().center()
+        fire_local = self.window.renderer.mode_button_rect().topLeft() + QPointF(24, 69)
         fire_global = QPointF(self.window.mapToGlobal(fire_local.toPoint()))
 
         self.window.mouseMoveEvent(
@@ -265,7 +319,7 @@ class FrontendV2Tests(unittest.TestCase):
         )
         self.assertEqual(self.window.pos(), before)
         self.assertTrue(self.window.companion_hover)
-        self.assertEqual(self.window.toolTip(), "认真模式 · 32B")
+        self.assertEqual(self.window.toolTip(), "认真思考 · 32B")
         self.assertEqual(self.window.cursor().shape(), Qt.CursorShape.PointingHandCursor)
 
         self.window.leaveEvent(QEvent(QEvent.Type.Leave))
@@ -347,7 +401,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.pos(), released_at)
 
         self.window.velocity = QPointF(24, 0)
-        fire_local = self.window.renderer.mode_button_rect().center()
+        fire_local = self.window.renderer.mode_button_rect().topLeft() + QPointF(24, 69)
         fire_global = QPointF(self.window.mapToGlobal(fire_local.toPoint()))
         with patch.object(self.window, "toggle_serious_mode") as toggle:
             self.window.mousePressEvent(
@@ -365,6 +419,69 @@ class FrontendV2Tests(unittest.TestCase):
         mode_click_position = self.window.pos()
         self.window.tick()
         self.assertEqual(self.window.pos(), mode_click_position)
+
+    def test_maple_demo_closes_the_gap_without_sending_a_turn(self):
+        from glossa_maple import CYCLE_END, ROOT, TIP, flight_point
+
+        w = self.window
+        panel = glossa_desktop.GlossaContextPanel(w)
+        demo = next(b for b in panel.findChildren(QPushButton) if b.text() == "演示生成")
+        original_mode = w.mode
+        with patch.object(w, "_start_worker") as worker:
+            demo.click()
+            started = w.maple_started
+            self.assertLess(w._render_state(time.monotonic()).maple_age, .3)
+            w.play_maple_demo()
+            self.assertEqual(started, w.maple_started)
+            worker.assert_not_called()
+        self.assertEqual(w.mode, original_mode)
+        self.assertFalse(w.busy)
+        self.assertEqual(w.ui_state, UiState.SILENT)
+        self.assertEqual(flight_point(0), TIP)
+        self.assertEqual(flight_point(1), ROOT)
+        self.assertTrue(w._on_maple(w.renderer.mode_button_rect().center()))
+        w.maple_started -= CYCLE_END + 1
+        with patch.object(w, "_start_worker"):
+            w.send_payload({"message": "test"})
+        self.assertTrue(w.busy)
+        self.assertLess(w._render_state(time.monotonic()).maple_age, .3)
+        self.assertEqual(w._companion_signal(), "generating")
+
+    def test_maple_circle_keeps_empty_pixels_clickable_during_regrowth(self):
+        w = self.window
+        center = w.renderer.mode_button_rect().center()
+        inside = (center, center + QPointF(77, 0), center + QPointF(-55, -55))
+        corner = center + QPointF(70, -70)
+        w.maple_started = time.monotonic() - 2
+        image = w.grab().toImage()
+        def alpha(point):
+            pixel = (point * image.devicePixelRatio()).toPoint()
+            return image.pixelColor(pixel).alpha()
+
+        with patch.object(w, "toggle_serious_mode") as toggle:
+            for point in inside:
+                self.assertTrue(w._on_maple(point))
+                self.assertGreater(alpha(point), 0)
+                w.mousePressEvent(self.mouse_event(
+                    QEvent.Type.MouseButtonPress, point, QPointF(w.mapToGlobal(point.toPoint())),
+                    button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.LeftButton,
+                ))
+            self.assertEqual(toggle.call_count, len(inside))
+        self.assertEqual(alpha(center), 1)
+        self.assertFalse(w._on_maple(corner))
+        self.assertEqual(alpha(corner), 0)
+
+    def test_maple_quivers_only_for_a_confirmed_user_switch(self):
+        w = self.window
+        w.apply_mode_change("serious", "model", "", "", True, "")
+        self.assertEqual(w.maple_quivered, float("-inf"))
+        w.mode_switching = True
+        w.apply_mode_change("normal", "model", "", "", True, "")
+        acknowledged = w.maple_quivered
+        self.assertLess(w._render_state(time.monotonic()).maple_quiver, .3)
+        self.assertEqual(w.ui_state, UiState.SILENT)
+        w.apply_mode_change("normal", "model", "", "", True, "")
+        self.assertEqual(w.maple_quivered, acknowledged)
 
     def test_role_and_detached_workspace_are_recovered_from_offscreen(self):
         screen = self.app.primaryScreen()
@@ -444,22 +561,29 @@ class FrontendV2Tests(unittest.TestCase):
         strip = TurnStatusStrip()
         strip.set_mode_model("serious", shared)
         # "27b" must not be read as "7b", and the "3.8" version is not a size.
-        self.assertEqual(strip.mode_label.text(), "认真 · 27B")
+        self.assertEqual(strip.mode_label.toolTip(), "认真思考 · 27B")
+        self.assertTrue(strip.mode_label.isHidden())
         strip.set_mode_model("normal", "qwen2.5:1.5b")
-        self.assertEqual(strip.mode_label.text(), "普通 · 1.5B")
+        self.assertEqual(strip.mode_label.toolTip(), "默认 · 1.5B")
         strip.set_mode_model("normal", "someone/custom-model")
-        self.assertEqual(strip.mode_label.text(), "普通 · custom-model")
+        self.assertEqual(strip.mode_label.toolTip(), "默认 · custom-model")
         strip.deleteLater()
 
         self.window.mode = "normal"
         self.window.normal_model_name = shared
-        self.assertEqual(self.window.mode_label_text(), "普通模式 · 27B")
+        self.assertEqual(self.window.mode_label_text(), "默认 · 27B")
+        mode, current, normal, serious = self.window.parse_mode_payload(
+            {"mode": "casual", "used_model": shared}
+        )
+        self.window.apply_mode_change(mode, current, normal, serious, True, "")
+        self.assertEqual(self.window.mode, "casual")
+        self.assertEqual(self.window.mode_label_text(), "闲的没事 · 27B")
         self.window.mode = "serious"
         self.window.serious_model_name = shared
-        self.assertEqual(self.window.mode_label_text(), "认真模式 · 27B")
+        self.assertEqual(self.window.mode_label_text(), "认真思考 · 27B")
         self.window.serious_model_name = "custom-model"
         self.window.current_model_name = ""
-        self.assertEqual(self.window.mode_label_text(), "认真模式")
+        self.assertEqual(self.window.mode_label_text(), "认真思考")
 
     def test_status_strip_caps_chips_and_keeps_stage_out_of_body(self):
         strip = TurnStatusStrip()
@@ -468,7 +592,7 @@ class FrontendV2Tests(unittest.TestCase):
         )
         buttons = strip.evidence_host.findChildren(QPushButton)
         self.assertEqual(len(buttons), strip.MAX_EVIDENCE_CHIPS)
-        self.assertEqual(buttons[-1].text(), "+5")
+        self.assertEqual(buttons[-1].text(), "…")
 
         self.window.busy = True
         self.window.apply_stream_event(
@@ -481,52 +605,59 @@ class FrontendV2Tests(unittest.TestCase):
         )
         strip.deleteLater()
 
-    def test_pause_unlocks_at_30_seconds_and_cannot_be_called_early(self):
-        strip = self.window.conversation.status_strip
-        self.window.busy = True
-        self.window.active_request_id = "pause-boundary"
-        self.window.active_request_started_at = 100.0
-        strip.clear_turn()
-        self.window.conversation.set_busy(True)
-
-        with patch.object(glossa_desktop.time, "monotonic", return_value=129.999):
-            self.window.update_elapsed_status()
-        self.assertFalse(strip.pause_available)
-        self.assertFalse(strip.stop_button.isEnabled())
-        self.assertEqual(strip.stop_button.text(), "1 秒后可暂停")
-        with patch.object(self.window, "_start_worker") as start_worker:
+    def test_stop_is_immediate_and_duplicate_clicks_share_one_request(self):
+        with patch.object(self.window, "_start_worker") as start:
+            self.window.entry.setText("  保留原问题  ")
+            self.window.send_message()
+            strip = self.window.conversation.status_strip
+            self.assertTrue(strip.stop_button.isEnabled())
+            self.assertEqual(strip.stop_button.text(), "停止生成")
+            strip.stop_button.click()
             self.window.stop_active_request()
-        start_worker.assert_not_called()
+            self.assertEqual(start.call_count, 2)  # chat + one cancel
+            self.assertFalse(strip.stop_button.isEnabled())
+            rid = self.window.turn.request_id
+            self.window.apply_stream_event({"type": "status", "phase": "cancel_failed",
+                                            "message": "可以重试", "request_id": rid})
+            self.assertTrue(strip.stop_button.isEnabled())
+            strip.stop_button.click()
+            self.assertEqual(start.call_count, 3)
+            self.window.apply_reply({"request_id": rid, "error": "request_cancelled"})
+            self.assertEqual(self.window.entry.text(), "  保留原问题  ")
+            self.assertFalse(self.window.busy)
 
-        with patch.object(glossa_desktop.time, "monotonic", return_value=130.0):
-            self.window.update_elapsed_status()
-        self.assertTrue(strip.pause_available)
-        self.assertTrue(strip.stop_button.isEnabled())
-        self.assertEqual(strip.stop_button.text(), "暂停思考")
-        with patch.object(self.window, "_start_worker") as start_worker:
+    def test_stop_ack_restores_attachments_before_stream_finishes(self):
+        workers = []
+        path = Path(self.temp_dir.name) / "example.txt"
+        with patch.object(self.window, "_start_worker", side_effect=lambda fn, name: workers.append(fn)):
+            self.window.send_payload({"message": "原问题"}, draft={"message": "原问题", "attachments": (path,)})
+            rid = self.window.turn.request_id
+            self.window.apply_stream_event({"type": "text_delta", "request_id": rid, "delta": "部分回答"})
             self.window.stop_active_request()
-        start_worker.assert_called_once()
-        self.assertFalse(strip.pause_available)
-        self.assertEqual(strip.stop_button.text(), "正在暂停…")
+        ack = Mock()
+        ack.json.return_value = {"cancelled": True, "status": "cancellation_requested"}
+        with patch.object(glossa_desktop.requests, "post", return_value=ack) as post:
+            workers[-1]()
+        self.app.processEvents()
+        self.assertEqual(post.call_args.kwargs["json"], {"request_id": rid, "allow_early": True})
+        self.assertFalse(self.window.busy)
+        self.assertEqual(self.window.attachment_paths, [path])
+        self.assertEqual(self.window.entry.text(), "原问题")
+        self.window.entry.setText("重新编辑")
+        self.window.apply_reply({"request_id": rid, "error": "request_cancelled"})
+        self.assertEqual(self.window.entry.text(), "重新编辑")
+        self.assertEqual(self.window.turn.body, "部分回答")
 
-    def test_new_turn_resets_pause_countdown_and_failed_pause_respects_delay(self):
-        strip = self.window.conversation.status_strip
-        strip.set_busy(True)
-        strip.set_elapsed(30)
-        self.assertTrue(strip.pause_available)
-
-        strip.clear_turn()
-        strip.set_busy(True)
-        self.assertFalse(strip.pause_available)
-        self.assertEqual(strip.stop_button.text(), "30 秒后可暂停")
-
-        strip.set_pause_pending(True)
-        strip.set_pause_pending(False)
-        self.assertFalse(strip.pause_available)
-        strip.set_elapsed(30)
-        strip.set_pause_pending(True)
-        strip.set_pause_pending(False)
-        self.assertTrue(strip.pause_available)
+    def test_previous_result_cannot_finish_a_new_turn(self):
+        with patch.object(self.window, "_start_worker"):
+            self.window.send_payload({"message": "第一轮"})
+            first = self.window.turn.request_id
+            self.window.apply_reply({"ok": True, "request_id": first, "reply": "完成"})
+            self.window.send_payload({"message": "第二轮"})
+            self.window.apply_reply({"request_id": first, "error": "request_cancelled"})
+            self.assertTrue(self.window.busy)
+            self.assertNotEqual(self.window.turn.request_id, first)
+            self.assertEqual(self.window.turn.body, "")
 
     def test_desktop_stream_request_has_no_read_deadline(self):
         class FakeResponse:
@@ -573,6 +704,10 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertTrue(self.window.bubble.isVisible())
         self.assertTrue(button.isVisible())
         self.assertEqual(button.text(), "收起回答")
+        self.assertEqual(button.accessibleName(), "收起回答")
+        self.assertIs(button.parentWidget(), self.window.bubble)
+        self.assertGreater(button.x(), self.window.bubble.width() // 2)
+        self.assertLessEqual(button.geometry().bottom(), self.window.bubble.text_edit.y())
         before_height = self.window.conversation.height()
         before_bottom = self.window.conversation.geometry().bottom()
         before_side = self.window.overlay_side
@@ -588,6 +723,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertTrue(self.window.entry.isVisible())
         self.assertEqual(self.window.bubble_text, "这段回答可以单独收起，输入框仍然留在原位。")
         self.assertEqual(button.text(), "展开回答")
+        self.assertEqual(button.accessibleName(), "展开回答")
         self.assertLess(self.window.conversation.height(), before_height)
         self.assertEqual(self.window.conversation.geometry().bottom(), before_bottom)
         self.assertEqual(self.window.overlay_side, before_side)
@@ -668,7 +804,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertTrue(button.isVisible())
         self.assertEqual(button.text(), "收起回答")
 
-    def test_long_body_is_bounded_and_expand_opens_history(self):
+    def test_long_body_is_bounded_and_expand_opens_current_turn(self):
         self.window.show_input()
         self.settle()
         self.window.set_bubble("很长的回答。" * 1000, follow_tail=True)
@@ -688,10 +824,306 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertTrue(self.window.bubble.isVisible())
         self.assertTrue(self.window.conversation.status_strip.expand_button.isVisible())
 
-        self.window.conversation.status_strip.expand_requested.emit()
+        self.window.conversation.status_strip.expand_button.click()
         self.settle()
-        self.assertEqual(self.window.ui_state, UiState.FOCUS)
-        self.assertEqual(self.window.focus_panel.active_tab(), "history")
+        self.assertEqual(self.window.ui_state, UiState.CONVERSATION)
+        self.assertTrue(self.window.reader.isVisible())
+        self.assertEqual(self.window.reader.editor.toPlainText(), self.window.turn.body)
+        self.assertFalse(self.window.focus_panel.isVisible())
+
+    def test_stream_reader_and_bubble_preserve_scroll_through_math_and_stop(self):
+        self.window.show_input()
+        self.settle()
+        draft = {"message": "推导", "attachments": (Path(self.temp_dir.name) / "附件.txt",)}
+        with patch.object(self.window, "_start_worker"):
+            self.window.send_payload({"message": "推导"}, draft=draft)
+        rid = self.window.turn.request_id
+        def delta(text):
+            self.window.apply_stream_event({"type": "text_delta", "delta": text, "request_id": rid})
+            self.app.processEvents()
+        delta("开始推导。\n\n")
+        self.assertFalse(self.window.bubble.overflow)
+        self.assertTrue(self.window.conversation.status_strip.expand_button.isVisible())
+        self.window.conversation.status_strip.expand_button.click()
+        self.assertIn("开始推导", self.window.reader.editor.toPlainText())
+        delta("".join(f"第 {i} 步：计算前后两项的差。\n\n" for i in range(70)))
+        self.window.conversation.status_strip.expand_button.click()
+        self.settle()
+        reader = self.window.reader
+        bubble = self.window.bubble
+        bars = [bubble.text_edit.verticalScrollBar(), reader.editor.verticalScrollBar()]
+        initial = reader.editor.toPlainText()
+        self.assertIn("第 69 步", initial)
+        for bar in bars:
+            self.assertGreater(bar.maximum(), 200)
+            bar.setValue(120)
+        delta(r"\[\frac{1}{2}")
+        delta(r" + \frac{1}{3}\]")
+        self.assertIs(reader.turn, self.window.turn)
+        for bar in bars:
+            self.assertEqual(bar.value(), 120)
+        self.assertTrue(bubble.latest_button.isVisible())
+        self.assertTrue(reader.latest.isVisible())
+        for side in ("left", "right"):
+            bubble.set_side(side)
+            sheet = bubble.ledger_painter.sheet_rect(bubble.rect(), side)
+            center = bubble.latest_button.geometry().center()
+            self.assertAlmostEqual(center.x(), sheet.left() + .75 * sheet.width(), delta=1.5)
+            self.assertLess(abs(center.y() - sheet.bottom()), bubble.latest_button.height() / 2)
+            self.assertFalse(bubble.latest_button.geometry().intersects(bubble.text_edit.geometry()))
+        self.assertEqual(reader.latest.text(), "")
+        self.assertEqual(bubble.latest_button.text(), "")
+        self.assertAlmostEqual(reader.latest.geometry().center().x(), reader.width() * .75, delta=1.5)
+        self.assertEqual(reader.latest.geometry().bottom(), reader.rect().bottom())
+        reader.latest.click()
+        bubble.latest_button.click()
+        self.assertFalse(reader.latest.isVisible())
+        self.assertFalse(bubble.latest_button.isVisible())
+        delta("\n\n最后一步" * 12)
+        for bar in bars:
+            self.assertEqual(bar.value(), bar.maximum())
+            bar.setValue(80)
+        with patch.object(self.window, "_start_worker"):
+            self.window.stop_active_request()
+        self.window.apply_reply({"request_id": rid, "error": "request_cancelled"})
+        self.app.processEvents()
+        self.assertIn("最后一步", reader.editor.toPlainText())
+        self.assertEqual(self.window.attachment_paths, list(draft["attachments"]))
+        self.assertEqual(self.window.entry.text(), draft["message"])
+        self.assertEqual([bar.value() for bar in bars], [80, 80])
+        self.window.apply_session_result({"ok": True, "temporary": True, "session_id": "test-session", "_session_action": "enter"})
+        self.assertFalse(reader.isVisible())
+        self.assertIsNone(reader.turn)
+        self.assertEqual(reader.editor.toPlainText(), "")
+        self.window.set_bubble("临时正文")
+        self.window.open_answer_reader()
+        self.window.apply_session_result({"ok": True, "temporary": False, "_session_action": "exit"})
+        self.assertFalse(reader.isVisible())
+        self.assertEqual(reader.editor.toPlainText(), "")
+        self.assertNotIn("临时正文", self.window.turn.body)
+
+    def test_wrapped_generation_status_keeps_one_native_window_geometry(self):
+        w = self.window
+        w.set_ui_state(UiState.CONVERSATION, animate=False)
+        with patch.object(w, "_start_worker"):
+            w.send_payload({"message": "test"})
+        strip = w.conversation.status_strip
+        for phase in ("思考中……", "掉进陷阱了，正在往外爬……") * 3:
+            strip.set_stage(phase + "（已经思考 141 秒，消耗约 6541 token）")
+            w.apply_stream_event({"type": "text_delta", "delta": "当前段落。\n\n" * 4})
+            strip.set_stage(phase + "（已经思考 142 秒，消耗约 6550 token）")
+            self.app.processEvents()
+            target = w._current_overlay_layout().conversation
+            self.assertEqual(w.conversation.geometry(), target)
+            # Qt's Windows plugin negotiates another rectangle for top-level
+            # widgets with height-for-width. It must accept the anchor as-is,
+            # including intermediate sizes while the overlay animates.
+            if w.conversation.hasHeightForWidth():
+                smaller = target.size()
+                smaller.setHeight(smaller.height() // 2)
+                self.assertEqual(QLayout.closestAcceptableSize(w.conversation, smaller), smaller)
+            self.assertTrue(w.conversation.rect().contains(w.conversation.composer.geometry()))
+            self.assertGreaterEqual(strip.stage_label.height(),
+                                    strip.stage_label.heightForWidth(strip.stage_label.width()))
+
+    def test_live_answer_accepts_draft_ime_and_wheel_through_completion(self):
+        w = self.window
+        w.set_ui_state(UiState.CONVERSATION, animate=False)
+        with patch.object(w, "_start_worker"):
+            w.send_payload({"message": "解释推导"})
+        rid = w.turn.request_id
+        text = "".join(f"第 {i} 行推导结果。\n\n" for i in range(45))
+        w.apply_stream_event({"type": "text_delta", "delta": text, "request_id": rid})
+        self.app.processEvents()
+
+        QTest.mouseClick(w.entry.viewport(), Qt.LeftButton)
+        QTest.keyClicks(w.entry, "draft ")
+        commit = QInputMethodEvent()
+        commit.setCommitString("下一问")
+        self.app.sendEvent(w.entry, commit)
+        QTest.keyClick(w.entry, Qt.Key_Return)
+        self.assertEqual(w.turn.request_id, rid)
+        self.assertFalse(w.send_btn.isEnabled())
+        viewport = w.bubble.text_edit.viewport()
+        pos = viewport.rect().center()
+        bar = w.bubble.text_edit.verticalScrollBar()
+        self.assertEqual(bar.value(), bar.maximum())
+        wheel = QWheelEvent(QPointF(pos), QPointF(viewport.mapToGlobal(pos)), QPoint(),
+                            QPoint(0, 120), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+        self.app.sendEvent(viewport, wheel)
+        reading = bar.value()
+        self.assertLess(reading, bar.maximum())
+        w.apply_stream_event({"type": "text_delta", "delta": "最后一段", "request_id": rid})
+        self.app.processEvents()
+        self.assertEqual(bar.value(), reading)
+        self.assertTrue(w.bubble.latest_button.isVisible())
+
+        w.apply_reply({"request_id": rid, "ok": True, "reply": text + "最后一段"})
+        self.app.processEvents()
+        self.assertEqual(bar.value(), reading)
+        self.assertEqual(w.entry.text(), "draft 下一问")
+        self.assertTrue(w.send_btn.isEnabled())
+        self.assertFalse(w.conversation.status_strip.stop_button.isVisible())
+        QTest.mouseClick(w.bubble.latest_button, Qt.LeftButton)
+        self.assertGreater(bar.value(), reading)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertTrue(w.bubble.text_edit.toPlainText().endswith("最后一段"))
+
+    def test_copy_code_from_individual_blocks_and_unfinished_turn(self):
+        self.window.show_input()
+        first = "\tprint('枫')  \n\n    pass"
+        second = "\tvalue = 1\n"
+        partial = f"说明\n```py\n{first}\n```\n```py\n{second}"
+        self.window.set_bubble(partial)
+        self.window.open_answer_reader()
+        editors = [self.window.bubble.text_edit, self.window.reader.editor]
+
+        def click_block(editor, index, expected):
+            block = editor.document().begin()
+            href = editor.copy_links.prefix + str(index)
+            while block.isValid():
+                fragment = block.begin().fragment()
+                if fragment.isValid() and fragment.charFormat().anchorHref() == href:
+                    break
+                block = block.next()
+            self.assertTrue(block.isValid(), href)
+            cursor = QTextCursor(block)
+            editor.setTextCursor(cursor)
+            editor.ensureCursorVisible()
+            left = editor.cursorRect(cursor)
+            point = QPoint(left.x() + 10, left.center().y())
+            self.assertGreater(point.x(), editor.viewport().width() // 2)
+            self.assertEqual(editor.anchorAt(point), href)
+            QTest.mouseClick(editor.viewport(), Qt.LeftButton, pos=point)
+            self.assertEqual(self.app.clipboard().text(), expected)
+
+        for editor in editors:
+            click_block(editor, 1, second)
+            click_block(editor, 0, first)
+        self.window.set_bubble(partial + "  done\n```\n结束")
+        for editor in editors:
+            click_block(editor, 1, second + "  done")
+        self.window.reader.clear_turn()
+        self.assertFalse(editors[1].copy_links.blocks)
+
+    def test_collapsed_history_copies_entire_stored_code(self):
+        from PySide6.QtWidgets import QWidget, QVBoxLayout
+
+        card = QWidget()
+        layout = QVBoxLayout(card)
+        code = "\n".join("\tline_" + str(i) for i in range(450))
+        body, preview, full = self.window.focus_panel._add_turn_text(
+            layout, card, f"说明\n\n~~~py\n{code}\n~~~", rich=True)
+        self.assertNotEqual(preview, full)
+        self.assertIn(body.copy_links.prefix + "0", body.text())
+        body.linkActivated.emit(body.copy_links.prefix + "0")
+        self.assertEqual(self.app.clipboard().text(), code)
+
+    def test_reply_blades_browse_while_streaming_without_changing_live_turn_or_draft(self):
+        w = self.window
+        w.show_input()
+        left, right = w.bubble.previous_reply_button, w.bubble.next_reply_button
+        with patch.object(w, "_start_worker"):
+            for text in ("第一条", "第二条"):
+                w.send_payload({"message": "测试"})
+                w.apply_reply({"ok": True, "request_id": w.active_request_id, "reply": text})
+            w.send_payload({"message": "第三条"})
+        rid = w.active_request_id
+        w.entry.setText("留在输入框里的草稿")
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "第二条")
+        self.assertTrue(left.isVisible())
+        self.assertTrue(right.isVisible())
+        self.assertFalse(right.isEnabled())
+        QTest.mouseClick(left, Qt.LeftButton)
+        self.assertTrue(left.isVisible())
+        self.assertFalse(left.isEnabled())
+        QTest.mouseClick(left, Qt.LeftButton)
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "第一条")
+        w.open_answer_reader()
+        w.apply_stream_event({"type": "text_delta", "request_id": rid, "delta": "第三条正在生成"})
+        self.assertTrue(w.busy)
+        self.assertEqual(w.turn.body, "第三条正在生成")
+        self.assertEqual(w.reader.editor.toPlainText(), "第一条")
+        QTest.mouseClick(right, Qt.LeftButton)
+        self.assertEqual(w.reader.editor.toPlainText(), "第二条")
+        self.assertTrue(left.isEnabled() and right.isEnabled())
+        for side in ("left", "right"):
+            w.bubble.set_side(side)
+            sheet = w.bubble.ledger_painter.sheet_rect(w.bubble.rect(), side)
+            for blade in (left, right):
+                self.assertEqual(blade.y() + blade.GROUND_Y, round(sheet.bottom()))
+                self.assertFalse(blade.geometry().intersects(w.bubble.text_edit.geometry()))
+                self.assertFalse(blade.geometry().intersects(w.bubble.latest_button.geometry()))
+            self.assertLess(left.x(), right.x())
+        w.apply_reply({"ok": True, "request_id": rid, "reply": "第三条已完成"})
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "第二条")
+        QTest.mouseClick(right, Qt.LeftButton)
+        self.assertTrue(right.isVisible())
+        self.assertFalse(right.isEnabled())
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "第三条已完成")
+        self.assertEqual(w.reader.editor.toPlainText(), "第三条已完成")
+        self.assertEqual(w.entry.text(), "留在输入框里的草稿")
+
+    def test_reply_blades_restore_scoped_archive_and_isolate_temporary_pages(self):
+        from console_store import ConsoleStore
+
+        w = self.window
+        store = ConsoleStore(w.turn_store.data_dir)
+        cid = store.active_id()
+        other = store.create("其他对话")["id"]
+        for key, text in (("1", "普通第一条"), ("2", "普通第二条")):
+            store.append_turn(cid, key, "提问", text)
+        store.append_turn(other, "3", "另一问", "另外的回答")
+        w.update_conversation_identity({"conversation_id": cid})
+        w.show_input()
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "普通第二条")
+        w.browse_reply(-1)
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "普通第一条")
+        w._activate_temporary_ui("private")
+        self.assertTrue(w.bubble.previous_reply_button.isHidden())
+        with patch.object(w, "_start_worker"):
+            for text in ("临时第一条", "临时第二条"):
+                w.send_payload({"message": "临时"})
+                w.apply_reply({"ok": True, "temporary": True, "request_id": w.active_request_id, "reply": text})
+        w.browse_reply(-1)
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "临时第一条")
+        w._restore_normal_ui()
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "普通第一条")
+        w.browse_reply(1)
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "普通第二条")
+        w.update_conversation_identity({"conversation_id": other})
+        self.assertEqual(w.bubble.text_edit.toPlainText(), "另外的回答")
+        for blade in (w.bubble.previous_reply_button, w.bubble.next_reply_button):
+            self.assertTrue(blade.isVisible())
+            self.assertFalse(blade.isEnabled())
+
+    def test_reading_samples_in_bubble_and_resizable_reader(self):
+        samples = json.loads(Path(__file__).with_name("reading_samples.json").read_text(encoding="utf-8"))
+        self.window.show_input()
+        for name, lines in samples.items():
+            with self.subTest(name=name):
+                text = "\n".join(lines)
+                self.window.set_bubble(text)
+                self.settle(0.05)
+                if name == "short":
+                    self.assertFalse(self.window.bubble.overflow)
+                    continue
+                self.assertTrue(self.window.bubble.overflow)
+                self.window.open_answer_reader()
+                reader = self.window.reader
+                width = reader.width()
+                reader.resize(width - 100, reader.height())
+                self.app.processEvents()
+                self.assertEqual(reader.width(), width - 100)
+                for editor in (self.window.bubble.text_edit, reader.editor):
+                    body = editor.toPlainText()
+                    if name == "math":
+                        self.assertIn("解二元方程", body)
+                        self.assertGreaterEqual(body.count("\ufffc"), 10)
+                        self.assertNotIn(r"\begin{bmatrix}", body)
+                    else:
+                        self.assertIn("def daily_means(rows):", body)
+                reader.close()
 
     def test_workspace_is_one_view_that_detaches_and_redocks(self):
         payload = {
@@ -705,6 +1137,29 @@ class FrontendV2Tests(unittest.TestCase):
         editor = self.window.code_workspace.editor
         self.assertEqual(editor.toPlainText(), payload["content"])
         self.assertEqual(self.window.focus_panel.active_tab(), "code")
+        self.assertEqual(self.window.focus_panel.tab_buttons["code"].text(), "代码与来源")
+
+        # Verify single-line attachment overflow adds a plain "…" button that opens the file table
+        files = []
+        for idx in range(5):
+            fp = Path(self.temp_dir.name) / f"long_attachment_sample_{idx}.py"
+            fp.write_text(f"# file {idx}\n", encoding="utf-8")
+            files.append(str(fp))
+        self.window.add_attachment_paths(files)
+        self.settle()
+        overflow_btn = self.window.attachment_bar.findChild(QPushButton, "attachmentOverflowButton")
+        self.assertIsNotNone(overflow_btn)
+        self.assertEqual(overflow_btn.text(), "…")
+        overflow_btn.click()
+        self.settle()
+        self.assertEqual(self.window.ui_state, UiState.FOCUS)
+        self.assertEqual(self.window.focus_panel.active_tab(), "sources")
+        self.assertTrue(self.window.focus_panel.attached_files_section.isVisible())
+        self.assertEqual(len(self.window.focus_panel._attached_files), 5)
+        self.window.attachment_paths.clear()
+        self.window.refresh_attachment_bar()
+        self.window.show_focus("code")
+        self.settle()
 
         self.window.detach_code_workspace()
         self.app.processEvents()
@@ -982,7 +1437,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(
             self.window.conversation.status_strip._stage,
-            "本轮已完成关键写入，无法暂停",
+            "正在保存回复…",
         )
 
         self.window.active_request_id = "new-request"
@@ -1130,15 +1585,45 @@ class FrontendV2Tests(unittest.TestCase):
 
     def test_idle_bubble_stops_ink_timer_to_preserve_zero_idle_gpu(self):
         self.window.set_bubble("静态文本不应保持定时器常驻。")
-        self.assertFalse(self.window.bubble.ink_timer.isActive())
+        timer = self.window.bubble.text_edit.fade_timer
+        self.assertFalse(timer.isActive())
 
         self.window.busy = True
         self.window.apply_stream_event({"type": "text_delta", "delta": "流式墨迹渐显"})
         deadline = time.monotonic() + 0.5
-        while self.window.bubble.ink_timer.isActive() and time.monotonic() < deadline:
+        while timer.isActive() and time.monotonic() < deadline:
             self.app.processEvents()
             time.sleep(0.02)
-        self.assertFalse(self.window.bubble.ink_timer.isActive())
+        self.assertFalse(timer.isActive())
+
+    def test_stream_fades_only_new_glyphs_in_bubble_and_reader(self):
+        w = self.window
+        w.show_input()
+        w.busy = True
+        w.set_bubble("已经读过😀 ")
+        w.open_answer_reader()
+        editors = [w.bubble.text_edit, w.reader.editor]
+        with patch("glossa_frontend.animations_enabled", return_value=True), patch("glossa_frontend.time.monotonic") as clock:
+            clock.return_value = 100
+            w.apply_stream_event({"type": "text_delta", "delta": "**新字**"})
+            clock.return_value += 0.12
+            w.apply_stream_event({"type": "text_delta", "delta": "又来一段"})
+            for editor in editors:
+                spans = editor.extraSelections()
+                self.assertEqual([s.cursor.selectedText() for s in spans], ["新字", "又来一段"])
+                self.assertGreater(spans[0].format.foreground().color().alpha(), 0)
+                self.assertLess(spans[0].format.foreground().color().alpha(), 255)
+                self.assertEqual(spans[1].format.foreground().color().alpha(), 0)
+            clock.return_value += 0.32
+            for editor in editors:
+                editor._paint_fades()
+                self.assertEqual(editor.extraSelections(), [])
+                self.assertFalse(editor.fade_timer.isActive())
+        with patch("glossa_frontend.animations_enabled", return_value=False):
+            w.apply_stream_event({"type": "text_delta", "delta": "直接显示"})
+            for editor in editors:
+                self.assertTrue(editor.toPlainText().endswith("直接显示"))
+                self.assertFalse(editor.fade_timer.isActive())
 
     def test_history_search_filter_filters_turns_in_place(self):
         self.window.focus_panel.set_active_tab("history")
@@ -1202,6 +1687,92 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertGreaterEqual(last_card.height(), required_h)
         bar = hist.verticalScrollBar()
         self.assertEqual(bar.value(), bar.maximum())
+
+    def test_star_expand_button_no_latest_prefix_and_opaque_surfaces(self):
+        from PySide6.QtGui import QImage
+        from glossa_frontend import ExpandStarButton
+
+        self.window.show_input()
+        self.window.set_bubble("测试不透明瓷釉质感。")
+        strip = self.window.conversation.status_strip
+        self.assertIsInstance(strip.expand_button, ExpandStarButton)
+        self.assertEqual(strip.expand_button.text(), "展开全文")
+        self.assertLessEqual(strip.expand_button.sizeHint().width(), 28)
+
+        # Browsing an older reply while a new reply is streaming must not show '最新回复'
+        strip.set_busy(True)
+        strip.set_browsing_reply(True)
+        self.app.processEvents()
+        self.assertTrue(strip.stage_label.isVisible())
+        self.assertNotIn("最新回复", strip.stage_label.text())
+
+        # Both the reply bubble and conversation deck must render fully opaque (alpha == 255)
+        self.window.conversation.resize(500, 320)
+        self.window.conversation.layout().activate()
+        self.app.processEvents()
+        img = QImage(self.window.conversation.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        self.window.conversation.render(img, QPoint(0, 0))
+        bubble_center = self.window.bubble.geometry().center()
+        deck_center = self.window.conversation.composer.geometry().center()
+        self.assertEqual(img.pixelColor(bubble_center).alpha(), 255)
+        self.assertEqual(img.pixelColor(deck_center).alpha(), 255)
+
+    def test_generating_dialog_solar_time_light_and_idle_fade(self):
+        from PySide6.QtGui import QImage
+        from glossa_frontend import compute_solar_state
+
+        dawn = compute_solar_state(0.08)
+        noon = compute_solar_state(0.39)
+        golden = compute_solar_state(0.66)
+        twilight = compute_solar_state(0.89)
+
+        # Sun glides left -> right across daylight and slant pivots Dawn (+) -> Noon (~0) -> Sunset (-)
+        self.assertLess(dawn.sun_x, noon.sun_x)
+        self.assertLess(noon.sun_x, golden.sun_x)
+        self.assertGreater(dawn.slant, 0.2)
+        self.assertLess(abs(noon.slant), 0.15)
+        self.assertLess(golden.slant, -0.2)
+        self.assertGreater(noon.altitude, dawn.altitude)
+        self.assertGreater(twilight.dusk_strength, noon.dusk_strength)
+
+        # Live tick smoothly ramps light up while busy and settles cleanly to 0 when idle
+        conv = self.window.conversation
+        self.window.show_input()
+        t0 = 100.0
+        conv._last_light_tick = t0
+        conv._light_intensity = 0.0
+        for step in range(1, 20):
+            conv.tick_time_light(t0 + step * 0.04, busy=True)
+        self.assertGreater(conv._light_intensity, 0.95)
+        phase_before = conv._time_phase
+        conv.tick_time_light(t0 + 25 * 0.04, busy=True)
+        self.assertNotAlmostEqual(conv._time_phase, phase_before, places=4)
+
+        # Render two distinct solar moments on the dialog deck and confirm opaque + visibly distinct
+        conv.resize(500, 140)
+        conv.layout().activate()
+        self.app.processEvents()
+        samples = []
+        for ph in (0.08, 0.66, 0.89):
+            conv._time_phase = ph
+            conv._light_intensity = 1.0
+            conv.composer.set_time_light(ph, 1.0)
+            img = QImage(conv.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            conv.render(img, QPoint(0, 0))
+            pt = conv.composer.geometry().center()
+            col = img.pixelColor(pt)
+            self.assertEqual(col.alpha(), 255)
+            samples.append((col.red(), col.green(), col.blue()))
+        self.assertNotEqual(samples[0], samples[2])
+
+        # Fading out cleanly to zero idle intensity when generation ends
+        t_end = t0 + 2.0
+        conv._last_light_tick = t_end
+        for step in range(1, 30):
+            conv.tick_time_light(t_end + step * 0.04, busy=False)
+        self.assertEqual(conv._light_intensity, 0.0)
 
 
 if __name__ == "__main__":

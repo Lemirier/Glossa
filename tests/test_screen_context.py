@@ -56,12 +56,12 @@ class ScreenContextTests(unittest.TestCase):
 
     def test_sensitive_values_are_redacted(self):
         safe, found = redact_sensitive_text(
-            "账号：Celeste\n密码：hunter2\n身份证 11010519491231002X\n卡号 6222 0200 0000 0000"
+            "账号：DemoUser\n密码：hunter2\n身份证 99000020000101999X\n卡号 6222 0200 0000 0000"
         )
 
         self.assertTrue(found)
         self.assertNotIn("hunter2", safe)
-        self.assertNotIn("11010519491231002X", safe)
+        self.assertNotIn("99000020000101999X", safe)
         self.assertNotIn("6222 0200 0000 0000", safe)
 
     def test_ocr_failure_does_not_raise(self):

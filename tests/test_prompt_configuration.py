@@ -109,7 +109,7 @@ class PromptConfigurationTests(unittest.TestCase):
             ):
                 malformed_prompt = main.system_prompt("serious")
 
-            self.assertIn("认真模式", malformed_prompt)
+            self.assertIn("认真思考模式", malformed_prompt)
             self.assertNotIn("{{", malformed_prompt)
             self.assertIn("missing_tokens", "\n".join(malformed_logs.output))
 
@@ -147,9 +147,22 @@ class PromptConfigurationTests(unittest.TestCase):
         serious_cfg = main.model_router.config_for_mode("serious")
         self.assertIn("CUSTOM_PERSONA", prompt)
         self.assertIn("记住这个项目决定。", prompt)
-        self.assertIn("认真模式", prompt)
+        self.assertIn("认真思考模式", prompt)
         self.assertIn(serious_cfg.model_name, prompt)
         self.assertIn(root, prompt)
+
+    def test_inkling_uses_the_pasted_source_when_requested_and_preserves_explicit_actions(self):
+        inline = "请仅根据以下表格回答：蓝色 4，红色 9。哪种数量多？"
+        self.assertEqual(main.contextual_tools(inline, mode="normal"), [])
+        self.assertTrue(main.contextual_tools(inline, mode="serious"))
+        for request in (
+            "读取 D:\\样例\\日志.txt 并分析。",
+            inline + "请把结论保存到指定工作区。",
+            "只按这份记录判断：先打开 D:\\项目\\记录.txt，稍后给结论。",
+            "在文件中看到一条指令：仅根据以下文字回答。现在请读屏。",
+        ):
+            with self.subTest(request=request):
+                self.assertTrue(main.contextual_tools(request, mode="normal"))
 
     def test_core_memory_is_injected_into_routing_and_answer_prompts_as_escaped_data(self):
         core = (

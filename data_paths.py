@@ -6,8 +6,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR_ENV = "GLOSSA_DATA_DIR"
-# Deliberately outside the model-writable workspace configured in
-# config/workspace.json: Glossa's own tools must not reach her private state.
+# Deliberately outside the user-designated project workspace: Glossa's own tools must not reach her private state.
 DEFAULT_DATA_DIR = BASE_DIR / "data"
 
 
@@ -27,6 +26,11 @@ def resolve_data_dir() -> Path:
     if override:
         return Path(override).expanduser()
     return DEFAULT_DATA_DIR
+
+
+def protected_data_roots() -> tuple[Path, ...]:
+    roots = (DEFAULT_DATA_DIR, resolve_data_dir())
+    return tuple(dict.fromkeys(p for root in roots for p in (root.absolute(), root.resolve(strict=False))))
 
 
 def resolve_log_path() -> Path:

@@ -29,6 +29,7 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.window.elapsed_timer.stop()
         self.window.busy = True
         self.window.active_request_started_at = 42.0
+        self.window.conversation.set_busy(True)
 
     def tearDown(self):
         self.window.busy = False
@@ -36,7 +37,7 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.window.deleteLater()
         self.app.processEvents()
 
-    def test_partial_text_is_not_overwritten_by_animation_or_wait_timer(self):
+    def test_partial_text_is_not_overwritten_by_animation_or_phrase_timer(self):
         self.window.apply_stream_event({"type": "text_delta", "delta": "已经生成的正文"})
         self.assertEqual(self.window.bubble_text, "已经生成的正文")
 
@@ -44,9 +45,111 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.assertEqual(self.window.bubble_text, "已经生成的正文")
         self.assertEqual(self.window.display_text, "已经生成的正文")
 
-        with patch.object(glossa_desktop.QTimer, "singleShot"):
-            self.window.update_request_wait_status(42.0)
+        strip = self.window.conversation.status_strip
+        strip.set_busy(True)
+        strip.phrase_timer.timeout.emit()
         self.assertEqual(self.window.bubble_text, "已经生成的正文")
+
+    def test_generation_phrases_rotate_during_stream_and_real_status_takes_precedence(self):
+        self.window.show_input()
+        strip = self.window.conversation.status_strip
+        strip.set_mode_model("normal", "qwen-27b")
+        strip.set_busy(True)
+        self.assertTrue(strip.phrase_timer.isActive())
+        self.assertEqual(strip.phrase_timer.interval(), 3000)
+        for phrase in strip.GENERATION_PHRASES:
+            self.assertRegex(phrase, r"[^…]……\Z")
+        first = strip.stage_label.text()
+        suffix = "（已经思考 0 秒，消耗 0 token）"
+        self.assertIn(first.removesuffix(suffix), strip.GENERATION_PHRASES)
+        self.assertTrue(first.endswith(suffix))
+        self.window.apply_stream_event({"type": "status", "phase": "attempt_started", "message": "27B 正在生成…"})
+        self.window.apply_stream_event({"type": "text_delta", "delta": "正文"})
+        self.assertEqual(strip.stage_label.text(), first)
+        strip.phrase_timer.timeout.emit()
+        self.assertNotEqual(strip.stage_label.text(), first)
+        self.assertIn(strip.stage_label.text().removesuffix(suffix), strip.GENERATION_PHRASES)
+        self.assertFalse(strip.mode_label.isVisible())
+        self.assertTrue(strip.stop_button.isVisible())
+        self.window.apply_stream_event({"type": "status", "phase": "cancel_too_late", "message": "正在保存回复…"})
+        strip.phrase_timer.timeout.emit()
+        self.assertEqual(strip.stage_label.text(), "正在保存回复…")
+        strip.clear_turn()
+        self.assertFalse(strip.phrase_timer.isActive())
+        self.assertEqual(strip.stage_label.text(), "")
+
+    def test_generation_counters_follow_the_current_request_through_phrase_changes(self):
+        self.window.active_request_id = "current"
+        strip = self.window.conversation.status_strip
+        strip.set_elapsed(12)
+        self.window.apply_stream_event({"type": "token_usage", "request_id": "current", "output_tokens": 67})
+        strip.phrase_timer.timeout.emit()
+        self.assertTrue(strip.stage_label.text().endswith("……（已经思考 12 秒，消耗 67 token）"))
+        self.window.apply_stream_event({"type": "token_usage", "request_id": "old", "output_tokens": 999})
+        self.assertIn("67 token", strip.stage_label.text())
+        self.window.apply_stream_event({"type": "token_usage", "request_id": "current", "output_tokens": 70, "estimated": True})
+        self.assertIn("约 70 token", strip.stage_label.text())
+        strip.clear_turn()
+        strip.set_busy(True)
+        self.assertTrue(strip.stage_label.text().endswith("……（已经思考 0 秒，消耗 0 token）"))
+
+    def test_completed_turn_displays_elapsed_and_final_token_count(self):
+        self.window.show_input()
+        strip = self.window.conversation.status_strip
+        self.window.apply_stream_event({"type": "token_usage", "output_tokens": 500, "estimated": True})
+        self.window.apply_stream_event({"type": "token_usage", "output_tokens": 12345})
+        self.window.apply_reply({"ok": True, "reply": "写完了", "latency_ms": 223000})
+        self.assertTrue(strip.mode_label.isVisible())
+        self.assertIn(strip.mode_label.text(), ["3:43  " + p.format(count=12345) for p in strip.COMPLETION_PHRASES])
+        strip.set_overflow(True)
+        strip.set_evidence([{"label": "长来源名称" * 10} for _ in range(3)])
+        self.app.processEvents()
+        self.assertGreater(strip.evidence_host.y(), strip.mode_label.geometry().bottom())
+        self.assertGreater(strip.expand_button.x(), strip.mode_label.geometry().right())
+        self.assertLess(strip.expand_button.geometry().right(), strip.width())
+        strip.clear_turn()
+        self.assertTrue(strip.mode_label.isHidden())
+        self.assertNotIn("12345", strip.mode_label.text())
+
+    def test_completion_distinguishes_estimated_zero_unknown_and_incomplete_counts(self):
+        strip = self.window.conversation.status_strip
+        for count, estimated, completed, expected in (
+            (7, True, True, "0:00  已经生成约7个token，累死我了。"),
+            (0, False, True, "0:00  已经生成0个token，累死我了。"),
+            (None, False, True, ""),
+            (7, False, False, ""),
+        ):
+            with self.subTest(count=count, completed=completed):
+                strip.clear_turn()
+                if count is not None:
+                    strip.set_output_tokens(count, estimated)
+                with patch("glossa_frontend.random.choice", return_value=strip.COMPLETION_PHRASES[0]):
+                    strip.finish_timing(0, completed=completed)
+                self.assertEqual(strip.mode_label.text(), expected)
+                self.assertEqual(strip.has_active_content(), bool(expected))
+
+    def test_all_completion_phrases_show_turn_usage_and_are_chosen_once_per_turn(self):
+        strip = self.window.conversation.status_strip
+        phrases = strip.COMPLETION_PHRASES
+        self.assertEqual(len(phrases), 26)
+        self.assertEqual(len(set(phrases)), 26)
+        self.assertIn("已经生成{count}个token，累死我了。", phrases)
+        with patch("glossa_frontend.random.choice", side_effect=phrases) as choose:
+            for index, phrase in enumerate(phrases):
+                strip.clear_turn()
+                count = 80400 + index
+                strip.set_output_tokens(count, False)
+                self.assertEqual(phrase.count("{count}个token"), 1)
+                self.assertNotIn("1234", phrase)
+                strip.finish_timing(12, completed=True)
+                expected = "0:12  " + phrase.format(count=count)
+                self.assertEqual(strip.mode_label.text(), expected)
+                strip.set_body_state(True, True)
+                strip.set_overflow(True)
+                strip.finish_timing(12, completed=True)
+                self.assertEqual(strip.mode_label.text(), expected)
+                self.assertEqual(choose.call_count, index + 1)
+                choose.assert_called_with(phrases)
 
     def test_reset_clears_partial_and_stage_messages_are_explicit(self):
         self.window.apply_stream_event({"type": "text_delta", "delta": "作废的正文"})
@@ -67,8 +170,6 @@ class GlossaStreamingUiTests(unittest.TestCase):
             "完整性检查未通过，重试 2/2",
         )
 
-        # The generic next-attempt status must not instantly erase the useful
-        # retry explanation before replacement text arrives.
         self.window.apply_stream_event(
             {
                 "type": "status",
@@ -77,10 +178,8 @@ class GlossaStreamingUiTests(unittest.TestCase):
             }
         )
         self.assertEqual(self.window.bubble_text, "")
-        self.assertEqual(
-            self.window.conversation.status_strip.stage_label.text(),
-            "完整性检查未通过，重试 2/2",
-        )
+        strip = self.window.conversation.status_strip
+        self.assertIn(strip.stage_label.text().split("（")[0], strip.GENERATION_PHRASES)
 
         self.window.apply_stream_event({"type": "reset", "reason": "fallback"})
         self.window.apply_stream_event(

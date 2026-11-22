@@ -46,9 +46,10 @@ class WorkspaceConfigurationTests(unittest.TestCase):
         self.assertIn("workspace_config_invalid", prompt)
         self.assertIn("工作区当前不可用", capabilities["reply"])
 
-    def test_workspace_path_literal_only_lives_in_config(self):
+    def test_configuration_has_no_default_project_path(self):
         stale_literal = "D:" + "\\AI\\Glossa工作区"
         checked = [
+            BASE_DIR / "config" / "workspace.json",
             BASE_DIR / "main.py",
             BASE_DIR / "desktop_tools.py",
             BASE_DIR / "memory_store.py",

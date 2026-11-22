@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import threading
 import time
 import unittest
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 import main
 from api_auth import TOKEN_HEADER
 from cancellation import REQUEST_CANCELLATIONS, finish_request, raise_if_cancelled, register_request
+from designated_workspace import clear_designated_workspace, set_designated_workspace
 from model_router import ModelOutput, empty_workspace
 
 
@@ -61,6 +63,21 @@ class CancellationHttpTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"], "request_cancelled")
         self.assertEqual(payload["request_id"], "cancel-http-test")
+
+    def test_immediate_stop_before_stream_registration(self):
+        rid = "stop-before-stream"
+        cancel = {"request_id": rid, "allow_early": True}
+        for _ in range(2):
+            response = self.client.post("/chat/cancel", json=cancel, headers=self.headers)
+            self.assertTrue(response.json()["cancelled"])
+        with patch.object(main, "_process_chat_active") as generate:
+            response = self.client.post("/chat/stream", json={"message": "原问题", "request_id": rid},
+                                        headers=self.headers)
+        generate.assert_not_called()
+        result = json.loads(response.text.splitlines()[-1])["result"]
+        self.assertEqual(result["error"], "request_cancelled")
+        self.assertEqual(result["request_id"], rid)
+        self.assertFalse(REQUEST_CANCELLATIONS.is_active(rid))
 
     def test_unknown_cancel_is_safe_and_idempotent(self):
         response = self.client.post(
@@ -199,6 +216,9 @@ class CancellationHttpTests(unittest.TestCase):
         self.assertEqual(len(isolated_history), 2)
 
     def test_mutating_tool_commit_wins_and_is_not_reported_cancelled(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.assertTrue(set_designated_workspace(folder)["ok"])
+        self.addCleanup(clear_designated_workspace)
         tool_entered = threading.Event()
         release_tool = threading.Event()
         responses: list[object] = []
@@ -346,6 +366,23 @@ class StreamingDisconnectTests(unittest.IsolatedAsyncioTestCase):
 
         process.assert_not_called()
         self.assertEqual(REQUEST_CANCELLATIONS.active_count, 0)
+
+    async def test_late_stream_close_cannot_cancel_reused_id(self):
+        rid = "reused-after-final"
+        request = main.Request({"type": "http", "method": "POST", "path": "/chat/stream", "headers": []})
+        with patch.object(main, "_process_chat_active", return_value=main.JSONResponse({"ok": True})):
+            response = await main.chat_stream(main.ChatRequest(message="第一轮", request_id=rid), request)
+            for _ in range(100):
+                if not REQUEST_CANCELLATIONS.is_active(rid):
+                    break
+                await asyncio.sleep(.01)
+        replacement = register_request(rid)
+        try:
+            response._on_close()
+            self.assertFalse(replacement.is_cancelled)
+        finally:
+            finish_request(replacement, completed_normally=False)
+            await response.body_iterator.aclose()
 
     async def test_closed_event_loop_delivery_cancels_and_retires_worker(self):
         generation_stopped = threading.Event()

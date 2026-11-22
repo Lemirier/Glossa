@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -237,7 +238,7 @@ class HealthEndpointTests(unittest.TestCase):
             ollama_health.requests,
             "get",
             return_value=FakeResponse({"models": installed}),
-        ):
+        ), patch("ollama_health.runtime_files", return_value=(Path(__file__), Path(__file__))):
             response = self.client.get("/health?force=true", headers=self.headers)
 
         self.assertEqual(response.status_code, 200)

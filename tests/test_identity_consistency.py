@@ -40,7 +40,7 @@ class IdentityConsistencyTests(unittest.TestCase):
         persona = main.PERSONA_PATH.read_text(encoding="utf-8")
         prompt = main.PROMPT_PATH.read_text(encoding="utf-8")
 
-        for required in ("你叫 Glossa", "灰棕色长发", "黑色帽子", "记录板", "暖橙色小火灵"):
+        for required in ("你叫 Glossa", "灰棕色长发", "黑色帽子", "记录板", "红枫", "金色翅果"):
             self.assertIn(required, persona)
         self.assertIn("第三人称使用“她”", persona)
         for forbidden in FORBIDDEN_IDENTITY_TERMS:

@@ -14,14 +14,17 @@ import json
 import os
 import re
 import shutil
-import threading
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from app_logging import get_logger
-from data_paths import resolve_data_dir, resolve_private_dir
+from directory_files import directory_page, latest_note, read_latest_file
+from data_paths import protected_data_roots, resolve_data_dir
 from privacy import sensitive_path_reason
 
 
@@ -61,21 +64,55 @@ DESIGNATED_TOOL_NAMES = frozenset({
 _MESSAGES = {
     "empty_path": "请输入文件夹路径。",
     "invalid_path": "这个路径无效。",
-    "not_absolute": "请输入完整的文件夹路径，例如 D:\\Learn\\DL\\train。",
+    "not_absolute": "请输入完整的文件夹路径，例如 D:\\Projects\\Demo。",
     "not_found": "找不到这个文件夹。",
     "not_directory": "这不是文件夹。",
     "drive_root_not_allowed": "不能把整个磁盘指定为工作区。",
+    "protected_app_data": "Glossa 的内部数据目录受保护。",
+    "conflicting_paths": "操作中的路径重复，或存在文件与父目录冲突。",
+    "not_directory_parent": "目标路径中的父目录是一个文件。",
     "protected_location": "不能指定系统目录，也不能指定 Glossa 自己的程序或数据目录。",
     "sensitive_directory": "不能指定存放凭据或私钥的目录。",
     "environment_file": "不能指定凭据或环境配置。",
     "credential_file": "不能指定凭据文件。",
     "local_secret_config": "不能指定密钥配置。",
     "private_key_or_keystore": "不能指定私钥或密钥库。",
+    "designated_workspace_changed": "指定工作区已更改。请在新工作区重新发起这次操作。",
     "designated_workspace_not_set": "还没有指定工作区。请在右键面板里输入一个文件夹。",
     "designated_workspace_missing": "指定的文件夹已经不在了，请重新选择。",
     "path_outside_workspace": "这个路径不在指定工作区里。",
     "sensitive_path": "凭据、私钥和密钥配置不能读取或修改。",
     "protected_workspace_directory": "不能删除或移动工作区根目录和 Glossa回收站本身。",
+}
+
+
+LANGUAGE_EXTENSIONS = {
+    "bash": ".sh",
+    "c": ".c",
+    "cpp": ".cpp",
+    "csharp": ".cs",
+    "css": ".css",
+    "html": ".html",
+    "java": ".java",
+    "javascript": ".js",
+    "js": ".js",
+    "json": ".json",
+    "jsx": ".jsx",
+    "markdown": ".md",
+    "md": ".md",
+    "powershell": ".ps1",
+    "python": ".py",
+    "py": ".py",
+    "rust": ".rs",
+    "shell": ".sh",
+    "sql": ".sql",
+    "text": ".txt",
+    "tsx": ".tsx",
+    "typescript": ".ts",
+    "ts": ".ts",
+    "xml": ".xml",
+    "yaml": ".yaml",
+    "yml": ".yml",
 }
 
 
@@ -95,22 +132,17 @@ def store_path() -> Path:
     return resolve_data_dir() / STORE_NAME
 
 
-def _signature(path: Path) -> tuple[int | None, int | None]:
+# Freeze the project selected at the start of a chat across all its tool steps.
+_REQUEST_ROOT = ContextVar("glossa_request_workspace", default=None)
+
+
+@contextmanager
+def designated_workspace_scope():
+    token = _REQUEST_ROOT.set(designated_workspace_status()["path"])
     try:
-        stat = path.stat()
-    except OSError:
-        return None, None
-    return stat.st_mtime_ns, stat.st_size
-
-
-_LOCK = threading.RLock()
-_CACHE: tuple[tuple[int | None, int | None], dict[str, Any]] | None = None
-
-
-def _invalidate() -> None:
-    global _CACHE
-    with _LOCK:
-        _CACHE = None
+        yield
+    finally:
+        _REQUEST_ROOT.reset(token)
 
 
 def _normalize_text(path: Path) -> str:
@@ -166,9 +198,18 @@ def _system_directories() -> list[Path]:
     return found
 
 
-def _overlaps_app_state(folder: Path) -> bool:
-    protected = [_APP_ROOT, resolve_data_dir(), resolve_private_dir()]
-    return any(contains_path(folder, item) or contains_path(item, folder) for item in protected)
+@lru_cache(maxsize=8)
+def _check_project_location(folder: Path, data_roots: tuple[Path, ...]) -> None:
+    # Called with canonical paths. Existence and junction targets are checked on every lookup.
+    if _is_drive_root(folder):
+        raise DesignatedWorkspaceError("drive_root_not_allowed")
+    reason = sensitive_path_reason(folder)
+    if reason:
+        raise DesignatedWorkspaceError(reason)
+    if any(contains_path(system_root, folder) for system_root in _system_directories()):
+        raise DesignatedWorkspaceError("protected_location")
+    if any(contains_path(folder, p) or contains_path(p, folder) for p in (_APP_ROOT, *data_roots)):
+        raise DesignatedWorkspaceError("protected_location")
 
 
 def _validate_folder(path_text: str) -> Path:
@@ -184,6 +225,8 @@ def _validate_folder(path_text: str) -> Path:
         raise DesignatedWorkspaceError("invalid_path") from exc
     if not supplied.is_absolute():
         raise DesignatedWorkspaceError("not_absolute")
+    if reason := sensitive_path_reason(supplied):
+        raise DesignatedWorkspaceError(reason)
     try:
         if not supplied.exists():
             raise DesignatedWorkspaceError("not_found")
@@ -194,15 +237,7 @@ def _validate_folder(path_text: str) -> Path:
         raise
     except OSError as exc:
         raise DesignatedWorkspaceError(exc.__class__.__name__) from exc
-    if _is_drive_root(resolved):
-        raise DesignatedWorkspaceError("drive_root_not_allowed")
-    reason = sensitive_path_reason(resolved)
-    if reason:
-        raise DesignatedWorkspaceError(reason)
-    if any(contains_path(system_root, resolved) for system_root in _system_directories()):
-        raise DesignatedWorkspaceError("protected_location")
-    if _overlaps_app_state(resolved):
-        raise DesignatedWorkspaceError("protected_location")
+    _check_project_location(resolved, protected_data_roots())
     return resolved
 
 
@@ -221,9 +256,8 @@ def _read_store() -> str:
 
 
 def _write_store(folder: str) -> None:
-    directory = resolve_data_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / STORE_NAME
+    target = store_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps({"path": folder}, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -235,7 +269,7 @@ def _write_store(folder: str) -> None:
             pass
 
 
-def _status_from_store() -> dict[str, Any]:
+def designated_workspace_status() -> dict[str, Any]:
     stored = _read_store()
     if not stored:
         return {
@@ -248,6 +282,8 @@ def _status_from_store() -> dict[str, Any]:
         }
     try:
         folder = _validate_folder(stored)
+        if folder != Path(stored):
+            raise DesignatedWorkspaceError("designated_workspace_changed")
     except DesignatedWorkspaceError as exc:
         code = str(exc) or "designated_workspace_missing"
         if code == "not_found":
@@ -268,18 +304,6 @@ def _status_from_store() -> dict[str, Any]:
         "trash_directory": str(folder / TRASH_DIRECTORY_NAME),
         "permissions": ["read", "write", "create_directory", "move", "rename", "delete_to_trash"],
     }
-
-
-def designated_workspace_status() -> dict[str, Any]:
-    global _CACHE
-    path = store_path()
-    signature = _signature(path)
-    with _LOCK:
-        if _CACHE is not None and _CACHE[0] == signature:
-            return dict(_CACHE[1])
-        status = _status_from_store()
-        _CACHE = (signature, status)
-        return dict(status)
 
 
 def designated_root() -> Path | None:
@@ -307,7 +331,6 @@ def set_designated_workspace(path_text: str) -> dict[str, Any]:
             "path": "",
             "available": False,
         }
-    _invalidate()
     status = designated_workspace_status()
     LOGGER.info("designated_workspace_set path=%s", status.get("path"))
     return {"ok": True, **status, "message": f"已指定工作区：{status.get('path')}"}
@@ -319,19 +342,23 @@ def clear_designated_workspace() -> dict[str, Any]:
     except OSError as exc:
         LOGGER.warning("designated_workspace_clear_failed error=%s", exc.__class__.__name__)
         return {"ok": False, "error": exc.__class__.__name__, "message": "没有取消成功。", "path": "", "available": False}
-    _invalidate()
     status = designated_workspace_status()
     return {"ok": True, **status, "message": "已取消指定工作区。这个文件夹恢复为只读。"}
 
 
 def _limits() -> tuple[int, int, int]:
+    defaults = 500_000, 32, 120
     try:
-        from workspace_tools import load_workspace_config
-
-        config = load_workspace_config()
-        return config.max_file_chars, config.max_files_per_operation, config.max_list_entries
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
-        return 500_000, 32, 120
+        config = json.loads((_APP_ROOT / "config" / "workspace.json").read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            return defaults
+        return (
+            max(1, int(config.get("max_file_chars", defaults[0]))),
+            max(1, int(config.get("max_files_per_operation", defaults[1]))),
+            max(1, int(config.get("max_list_entries", defaults[2]))),
+        )
+    except (OSError, ValueError, TypeError):
+        return defaults
 
 
 def _argument_paths(args: dict[str, Any]) -> list[str]:
@@ -431,7 +458,7 @@ def workspace_file_delivery_requested(text: str) -> bool:
 
 
 def mentions_designated_workspace(text: str) -> bool:
-    """Whether this sentence is about the user-chosen folder, not Glossa's code workspace."""
+    """Determine whether to use file tools for this request or return a code preview."""
 
     if designated_root() is None:
         return False
@@ -467,6 +494,7 @@ class DesignatedWorkspace:
             raise DesignatedWorkspaceError("empty_path")
         supplied = _expand_path(path_text)
         candidate = supplied if supplied.is_absolute() else self.root / supplied
+        self._reject_sensitive(candidate)
         try:
             resolved = candidate.resolve(strict=False)
         except OSError as exc:
@@ -478,8 +506,8 @@ class DesignatedWorkspace:
 
     @staticmethod
     def _reject_sensitive(path: Path) -> None:
-        if sensitive_path_reason(path):
-            raise DesignatedWorkspaceError("sensitive_path")
+        if reason := sensitive_path_reason(path):
+            raise DesignatedWorkspaceError("protected_app_data" if reason == "protected_app_data" else "sensitive_path")
 
     def _same(self, left: Path, right: Path) -> bool:
         return _normalize_text(left) == _normalize_text(right)
@@ -492,9 +520,10 @@ class DesignatedWorkspace:
         return contains_path(self.trash_root, path)
 
     def move_to_trash(self, path: Path) -> Path:
-        self.trash_root.mkdir(parents=True, exist_ok=True)
+        trash = self.resolve(str(self.trash_root))
+        trash.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        candidate = self.trash_root / f"{stamp}_{path.name}"
+        candidate = trash / f"{stamp}_{path.name}"
         if candidate.exists():
             candidate = candidate.with_name(f"{candidate.stem}_{uuid.uuid4().hex[:6]}{candidate.suffix}")
         return Path(shutil.move(str(path), str(candidate)))
@@ -505,39 +534,51 @@ class DesignatedWorkspace:
             raise DesignatedWorkspaceError("not_found")
         if not path.is_dir():
             raise DesignatedWorkspaceError("not_directory")
+        page = directory_page(path, self.max_list_entries, file_pattern=str(args.get("file_pattern") or ""))
         entries = []
-        with os.scandir(path) as rows:
-            for row in rows:
-                child = Path(row.path)
-                protected = sensitive_path_reason(child) is not None
-                try:
-                    is_dir = row.is_dir(follow_symlinks=False)
-                    size = None if is_dir or protected else row.stat(follow_symlinks=False).st_size
-                except OSError:
-                    is_dir = False
-                    size = None
-                entries.append({"name": row.name, "directory": is_dir, "size": size, "protected": protected})
-        entries.sort(key=lambda item: (not item["directory"], item["name"].casefold()))
-        truncated = len(entries) > self.max_list_entries
-        entries = entries[: self.max_list_entries]
         preview_lines = []
-        for item in entries:
-            if item["protected"]:
-                kind = "DIR 受保护" if item["directory"] else "FILE 受保护"
-            else:
-                kind = "DIR" if item["directory"] else "FILE"
-            preview_lines.append(f"[{kind}] {item['name']}")
+        for item in page.entries:
+            protected = sensitive_path_reason(path / item.name) is not None
+            stamp = item.modified_time() if not protected else ""
+            entries.append({
+                "name": item.name, "directory": item.directory, "protected": protected,
+                "size": None if item.directory or protected else item.size,
+                "modified_time": stamp, "modified_ns": None if protected else item.modified_ns,
+            })
+            kind = "DIR" if item.directory else "FILE"
+            if protected:
+                kind += " 受保护"
+            elif not item.directory:
+                kind += f" {item.size}B" if item.size is not None else ""
+            preview_lines.append(f"[{kind}] {item.name}" + (f" · 修改于 {stamp}" if stamp else ""))
         preview = "\n".join(preview_lines) or "（空目录）"
+        newest = page.latest()
+        if newest:
+            preview = latest_note(path, newest) + "\n" + preview
+        elif not page.complete:
+            preview = "本层未扫描完整，无法确定最新文件。\n" + preview
+        truncated = not page.complete or page.matched > len(entries)
+        if truncated:
+            preview += '\n（目录列表不完整。）'
         return _ok("workspace_list", f"指定工作区目录：{path}\n{preview}", path, entries=entries, truncated=truncated, pass_to_model=False)
 
     def read_path(self, args: dict[str, Any]) -> dict[str, Any]:
         path = self.resolve(str(args.get("path") or ""))
         if not path.exists():
             raise DesignatedWorkspaceError("not_found")
+        if args.get("latest_file") is True:
+            if not path.is_dir():
+                raise DesignatedWorkspaceError("not_directory")
+            return read_latest_file(
+                path, "workspace_read",
+                lambda child: self.read_path({**args, "path": str(child), "latest_file": False}),
+                file_pattern=str(args.get("file_pattern") or ""),
+            )
         if path.is_dir():
-            return self.list_path({"path": str(path)})
-        raw = path.read_bytes()
+            return self.list_path({**args, "path": str(path)})
         byte_limit = self.max_file_chars * 4
+        with path.open("rb") as stream:
+            raw = stream.read(byte_limit + 1)
         byte_truncated = len(raw) > byte_limit
         if byte_truncated:
             raw = raw[:byte_limit]
@@ -580,12 +621,28 @@ class DesignatedWorkspace:
                 raise DesignatedWorkspaceError("target_is_directory")
             if target.exists() and not overwrite:
                 raise DesignatedWorkspaceError("target_exists")
+            if any(parent.exists() and not parent.is_dir() for parent in target.parents):
+                raise DesignatedWorkspaceError("not_directory_parent")
+            if any(target.is_relative_to(other) or other.is_relative_to(target) for other, _ in validated):
+                raise DesignatedWorkspaceError("conflicting_paths")
             validated.append((target, content))
-        written = []
+        written: dict[str, str] = {}
         for target, content in validated:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(target, content)
-            written.append(str(target))
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(target, content, overwrite=overwrite)
+            except (OSError, UnicodeError) as exc:
+                pending = [str(path) for path, _ in validated[len(written):]]
+                reason = type(exc).__name__
+                detail = "已写入：" + ("、".join(written) or "无")
+                return {
+                    "ok": False, "tool": "workspace_write", "workspace_area": "designated",
+                    "error": "partial_write" if written else reason, "paths": list(written),
+                    "written_contents": written,
+                    "failed_path": str(target), "pending_paths": pending,
+                    "reply": f"{detail}。未写入：{'、'.join(pending)}。失败原因：{reason}。",
+                }
+            written[str(target)] = content
         latest_content = (
             validated[0][1]
             if len(validated) == 1
@@ -594,11 +651,46 @@ class DesignatedWorkspace:
         return _ok(
             "workspace_write",
             f"已写入 {len(written)} 个指定工作区文件：\n" + "\n".join(written),
-            Path(written[0]),
-            paths=written,
+            validated[0][0],
+            paths=list(written), written_contents=written,
             context=latest_content,
             pass_to_model=False,
         )
+
+    def save_generated(self, value: dict[str, Any]) -> dict[str, Any]:
+        content = value["content"]
+        if len(content) > self.max_file_chars:
+            raise DesignatedWorkspaceError("file_too_large")
+        title = _safe_filename(value.get("title"), "代码草稿")
+        relative = value.get("relative_path")
+        if not relative:
+            extension = LANGUAGE_EXTENSIONS.get(str(value.get("language") or "").lower(), ".txt")
+            relative = title if Path(title).suffix else title + extension
+        relative = Path(relative)
+        if value.get("target") == "project" and value.get("project_name") and not relative.is_absolute():
+            project = _safe_filename(value["project_name"], "项目")
+            if relative.parts and relative.parts[0] != project:
+                relative = Path(project) / relative
+
+        original = self.resolve(str(relative))
+        self.ensure_not_protected(original)
+        original.parent.mkdir(parents=True, exist_ok=True)
+        encoded = content.encode("utf-8")
+        for index in range(1, 10000):
+            candidate = original if index == 1 else original.with_name(f"{original.stem}_{index}{original.suffix}")
+            path = self.resolve(str(candidate))
+            if not path.exists():
+                try:
+                    _atomic_write_text(path, content, overwrite=False)
+                    break
+                except FileExistsError:
+                    pass  # Another request published this version first.
+            if path.is_file() and path.stat().st_size == len(encoded) and path.read_bytes() == encoded:
+                break
+        else:
+            raise DesignatedWorkspaceError("too_many_name_collisions")
+        return _ok("workspace_auto_save", f"代码已保存到：{path}", path,
+                   paths=[str(path)], pass_to_model=False)
 
     def make_directory(self, args: dict[str, Any]) -> dict[str, Any]:
         path = self.resolve(str(args.get("path") or ""))
@@ -612,13 +704,24 @@ class DesignatedWorkspace:
         self.ensure_not_protected(source)
         if not source.exists():
             raise DesignatedWorkspaceError("not_found")
+        if self._same(source, destination):
+            return _ok("workspace_move", f"文件已在目标位置：{source}", source,
+                       source=str(source), destination=str(destination), unchanged=True, pass_to_model=False)
+        self.ensure_not_protected(destination)
+        if source.is_relative_to(destination) or destination.is_relative_to(source):
+            raise DesignatedWorkspaceError("conflicting_paths")
+        displaced = None
         if destination.exists():
             if not bool(args.get("overwrite", False)):
                 raise DesignatedWorkspaceError("destination_exists")
-            self.ensure_not_protected(destination)
-            self.move_to_trash(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        moved = Path(shutil.move(str(source), str(destination)))
+            displaced = self.move_to_trash(destination)
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            moved = Path(shutil.move(str(source), str(destination)))
+        except OSError:
+            if displaced and not destination.exists():
+                displaced.rename(destination)
+            raise
         return _ok(
             "workspace_move",
             f"已移动：{source}\n到：{moved}",
@@ -652,12 +755,13 @@ class DesignatedWorkspace:
 
 
 def _open_workspace() -> DesignatedWorkspace:
-    root = designated_root()
-    if root is None:
-        status = designated_workspace_status()
-        code = str(status.get("error") or "designated_workspace_not_set")
-        raise DesignatedWorkspaceError(code)
-    return DesignatedWorkspace(root)
+    status = designated_workspace_status()
+    if not status["available"]:
+        raise DesignatedWorkspaceError(status["error"] or "designated_workspace_not_set")
+    selected = _REQUEST_ROOT.get()
+    if selected is not None and selected != status["path"]:
+        raise DesignatedWorkspaceError("designated_workspace_changed")
+    return DesignatedWorkspace(Path(status["path"]))
 
 
 def paths_confined_to_designated(args: dict[str, Any] | None) -> bool:
@@ -668,16 +772,13 @@ def paths_confined_to_designated(args: dict[str, Any] | None) -> bool:
     root = designated_root()
     if root is None:
         return False
-    area = str(values.get("area") or "").strip().lower()
     try:
         for raw in texts:
             supplied = _expand_path(raw)
             if supplied.is_absolute():
                 candidate = supplied.resolve(strict=False)
-            elif area in {"", "designated"}:
-                candidate = (root / supplied).resolve(strict=False)
             else:
-                return False
+                candidate = (root / supplied).resolve(strict=False)
             if not contains_path(root, candidate) or sensitive_path_reason(candidate):
                 return False
     except (DesignatedWorkspaceError, OSError, ValueError):
@@ -689,6 +790,8 @@ def execute_designated_tool(tool_name: str, args: dict[str, Any] | None = None) 
     values = args if isinstance(args, dict) else {}
     try:
         workspace = _open_workspace()
+        if tool_name == "workspace_auto_save":
+            return workspace.save_generated(values)
         if tool_name == "workspace_list":
             return workspace.list_path(values)
         if tool_name == "workspace_read":
@@ -731,11 +834,21 @@ def _ok(tool: str, reply: str, path: Path, **extra: Any) -> dict[str, Any]:
     }
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _safe_filename(value: object, fallback: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value or ""))
+    return re.sub(r"\s+", " ", cleaned)[:80].strip(" .") or fallback
+
+
+def _atomic_write_text(path: Path, content: str, *, overwrite: bool = True) -> None:
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.glossa-tmp")
     try:
         temporary.write_text(content, encoding="utf-8", newline="")
-        os.replace(temporary, path)
+        if overwrite:
+            os.replace(temporary, path)
+        elif os.name == "nt":
+            os.rename(temporary, path)  # Windows refuses an existing destination.
+        else:
+            os.link(temporary, path)
     finally:
         try:
             temporary.unlink(missing_ok=True)

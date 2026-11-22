@@ -84,7 +84,8 @@ class NewDialogueUiTests(unittest.TestCase):
         new = self.store.active_id()
         self.assertNotEqual(new, self.old)
         self.assertEqual(self.window.active_conversation_id, new)
-        self.assertIn("新对话", self.window.conversation.session_label.text())
+        self.assertIn("新对话", self.window.conversation.windowTitle())
+        self.assertFalse(self.window.conversation.session_bar.isVisible())
         self.assertIn("已另开", self.window.bubble_text)
         self.assertIn("原对话已保留", self.window.conversation.status_strip.stage_label.text())
         self.assertEqual(self.window.entry.text(), "")
@@ -104,7 +105,8 @@ class NewDialogueUiTests(unittest.TestCase):
     def test_health_switch_updates_identity_and_clears_stale_reply(self):
         self.window.apply_session_result({"ok": True, "temporary": False, "conversation_id": "different", "conversation_title": "控制台切换的对话"})
         self.assertEqual(self.window.bubble_text, "")
-        self.assertIn("控制台切换的对话", self.window.conversation.session_label.text())
+        self.assertIn("控制台切换的对话", self.window.conversation.windowTitle())
+        self.assertFalse(self.window.conversation.session_bar.isVisible())
 
 
 if __name__ == "__main__":

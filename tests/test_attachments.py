@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import tempfile
 import unittest
@@ -113,7 +115,7 @@ class AttachmentPreparationTests(unittest.TestCase):
         self.assertEqual(error_codes(sensitive_error.exception), {"sensitive_path"})
 
         with (
-            patch.object(attachments, "PROTECTED_DATA_DIR", protected_root),
+            patch("data_paths.DEFAULT_DATA_DIR", protected_root),
             self.assertRaises(AttachmentBatchError) as protected_error,
         ):
             prepare_attachments([protected_file])
@@ -416,7 +418,7 @@ class AttachmentEndpointTests(unittest.TestCase):
             response = self.client.post(
                 "/chat",
                 headers=self.headers,
-                json={"message": "看看这张截图", "attachments": attachment_paths(image_path)},
+                json={"mode": "casual", "message": "看看这张截图", "attachments": attachment_paths(image_path)},
             )
 
         self.assertEqual(response.status_code, 200)
@@ -426,6 +428,58 @@ class AttachmentEndpointTests(unittest.TestCase):
         self.assertFalse(body["attachment_results"][0]["sensitive_content_omitted"])
         last_msg = captured["messages"][-1]
         self.assertEqual(last_msg.get("images"), [raw_b64])
+
+    def test_inkling_receives_vision_description_as_text(self):
+        image_path = self.root / "sample.png"
+        Image.new("RGB", (64, 48), "navy").save(image_path)
+        with (
+            patch.object(main.model_router, "describe_image", return_value="固定样例图中有深蓝色矩形。") as describe,
+            patch("main.generate_model_response", return_value=self.output("图中是深蓝色矩形。")) as generate,
+        ):
+            response = self.client.post("/chat", headers=self.headers, json={
+                "mode": "normal", "message": "描述附件", "attachments": attachment_paths(image_path),
+            })
+        self.assertTrue(response.json()["ok"])
+        describe.assert_called_once()
+        message = generate.call_args.args[0][-1]
+        self.assertIn("固定样例图中有深蓝色矩形", message["content"])
+        self.assertNotIn("images", message)
+
+    def test_streamed_clipboard_png_and_file_reach_inkling_in_order(self):
+        png = io.BytesIO()
+        Image.new("RGB", (5, 3), "green").save(png, "PNG")
+        encoded = base64.b64encode(png.getvalue()).decode("ascii")
+        text = self.write_text("caption.txt", "配图说明")
+        with (
+            patch.object(main.model_router, "describe_image", return_value="绿色图块") as describe,
+            patch.object(main.screen_context_provider, "extract_text_from_image", return_value=None),
+            patch("main.generate_model_response", return_value=self.output()) as generate,
+        ):
+            response = self.client.post("/chat/stream", headers=self.headers, json={
+                "mode": "normal", "attachments": [
+                    {"screenshot_number": 2, "png_base64": encoded}, {"path": str(text)},
+                ],
+            })
+        self.assertEqual(response.status_code, 200)
+        result = json.loads(response.text.splitlines()[-1])["result"]
+        self.assertTrue(result["ok"])
+        self.assertEqual([a["name"] for a in result["attachment_results"]], ["截图-2.png", text.name])
+        self.assertEqual(describe.call_args.args[0], encoded)
+        message = generate.call_args.args[0][-1]["content"]
+        self.assertIn("绿色图块", message)
+        self.assertIn("配图说明", message)
+        self.assertNotIn(encoded, main.memory_store.history_path.read_text(encoding="utf-8"))
+
+    def test_invalid_screenshot_is_rejected_before_generation(self):
+        with patch("main.generate_model_response") as generate:
+            for invalid in ("invalid!", base64.b64encode(b"not an image").decode("ascii")):
+                with self.subTest(invalid=invalid):
+                    result = self.client.post("/chat", headers=self.headers, json={
+                        "attachments": [{"screenshot_number": 1, "png_base64": invalid}],
+                    }).json()
+                    self.assertEqual(result["error"], "attachment_validation_failed")
+                    self.assertEqual(result["attachment_errors"][0]["code"], "read_failed")
+            generate.assert_not_called()
 
 
 if __name__ == "__main__":

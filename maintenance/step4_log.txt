@@ -1,7 +1,0 @@
-Glossa code self-check update
-[05:23:14] dependency: pyflakes 3.4.0
-[05:23:14] C compiler for self-check: C:\Users\ts263\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\gcc.EXE | works: True
-[05:23:57] unit tests (exit 0): Ran 373 tests in 41.512s | OK
-[05:23:57] Asked the running Glossa to shut down.
-[05:23:59] Glossa restarted, backend reachable: True
-[05:23:59] STEP4 DONE

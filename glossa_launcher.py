@@ -43,7 +43,9 @@ def python_exe(gui: bool = False) -> Path:
 def creation_flags() -> int:
     if os.name != "nt":
         return 0
-    return subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+    # DETACHED_PROCESS would override CREATE_NO_WINDOW and leave console
+    # helpers started by Ollama without a hidden console to inherit.
+    return subprocess.CREATE_NO_WINDOW
 
 
 def startup_info() -> subprocess.STARTUPINFO | None:

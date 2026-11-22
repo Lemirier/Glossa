@@ -141,7 +141,7 @@ class ResponseQualityTests(unittest.TestCase):
         self.assertIn("web_search", self.tool_names("搜一下今天上海的天气"))
         self.assertIn("screen_context", self.tool_names("看看我现在屏幕上的报错"))
         self.assertTrue({"file_read", "directory_list"} <= self.tool_names(r"请读取 C:\notes.txt 并分析"))
-        self.assertIn("workspace_delete", self.tool_names("删除 Glossa 工作区文件"))
+        self.assertNotIn("workspace_delete", self.tool_names("删除 Glossa 工作区文件"))
 
     def test_screen_and_file_tools_stay_available(self):
         self.assertIn("screen_context", self.tool_names("看看这个报错是什么意思"))
@@ -480,6 +480,42 @@ class ResponseQualityTests(unittest.TestCase):
         self.assertIn("ORIGINAL-START", retry_content)
         self.assertIn("FINAL-DO-NOT-LOSE", retry_content)
         self.assertIn("系统完整性重试要求", retry_content)
+
+    def test_quality_retry_keeps_a_tool_transcript(self):
+        router = make_test_router()
+        bad = response_payload("我正在分析这个问题，稍后回答你。")
+        good = response_payload("核对后的答案。")
+        seen: list[list[dict]] = []
+
+        def provider(_cfg, messages, _keep_alive):
+            seen.append(messages)
+            return bad if len(seen) == 1 else good
+
+        messages = [
+            {"role": "user", "content": "ORIGINAL-REQUEST"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "file_read", "arguments": {"path": "a.txt"}}}],
+            },
+            {"role": "tool", "tool_name": "file_read", "content": "FILE-BODY"},
+        ]
+        with patch.object(router, "call_provider", side_effect=provider):
+            output = router.generate(
+                messages=messages,
+                normalize_text=str.strip,
+                mode="serious",
+                output_validator=is_acceptable_model_output,
+                quality_retry_instruction="直接回答原问题。",
+            )
+
+        self.assertEqual(output.text, "核对后的答案。")
+        retry = seen[1]
+        self.assertEqual(retry[0]["content"], "ORIGINAL-REQUEST")
+        self.assertEqual(retry[2]["role"], "tool")
+        self.assertIn("FILE-BODY", retry[2]["content"])
+        self.assertEqual(retry[-1]["role"], "user")
+        self.assertIn("系统完整性重试要求", retry[-1]["content"])
 
     def test_repeated_rejection_falls_back_to_next_model(self):
         router = make_test_router()

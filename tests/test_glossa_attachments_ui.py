@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import tempfile
@@ -11,8 +12,9 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import requests
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage, QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import glossa_desktop
@@ -157,6 +159,147 @@ class GlossaAttachmentsUiTests(unittest.TestCase):
         self.assertEqual(self.window.ui_state.value, "conversation")
         self.assertFalse(self.window.attachment_bar.isVisible())
         self.assertTrue(response.closed)
+
+    def test_ctrl_v_pastes_screenshot_as_attachment_and_preserves_text_and_pixels(self):
+        self.window.show_input()
+        editor = self.window.entry
+        clipboard = self.app.clipboard()
+        self.addCleanup(clipboard.clear)
+        image = QImage(9, 5, QImage.Format.Format_ARGB32)
+        image.fill(QColor(17, 51, 85, 170))
+        editor.setText("看看这张图")
+        clipboard.setImage(image)
+        self.assertTrue(editor.canPaste())
+        QTest.keyClick(editor, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(editor.text(), "看看这张图")
+        shot, = self.window.attachment_paths
+        self.assertEqual(self.attachment_chip_count(), 1)
+        self.assertTrue(self.window.send_btn.isEnabled())
+        mime = QMimeData()
+        mime.setData("image/png", shot.png)
+        clipboard.setMimeData(mime)
+        menu = editor.createStandardContextMenu()
+        paste = next(action for action in menu.actions() if action.objectName() == "edit-paste")
+        self.assertTrue(paste.isEnabled())
+        paste.trigger()
+        self.assertEqual(self.attachment_chip_count(), 2)
+        self.window.remove_attachment(self.window.attachment_paths[-1])
+        clipboard.setText("，谢谢")
+        QTest.keyClick(editor, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        with patch.object(glossa_desktop.requests, "post", return_value=FakeStreamResponse(self.completed_result())) as post:
+            self.window.send_message()
+            self.wait_until_idle()
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["message"], "看看这张图，谢谢")
+        sent, = payload["attachments"]
+        self.assertNotIn("path", sent)
+        decoded = QImage.fromData(base64.b64decode(sent["png_base64"]))
+        self.assertEqual(decoded.size(), image.size())
+        self.assertEqual(decoded.pixelColor(0, 0), image.pixelColor(0, 0))
+        self.assertEqual(self.window.attachment_paths, [])
+
+    def test_pasted_screenshot_stays_with_its_draft_across_cancel_and_session_switch(self):
+        self.window.show_input()
+        mime = QMimeData()
+        image = QImage(2, 2, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        mime.setImageData(image)
+        self.window.entry.insertFromMimeData(mime)
+        first, = self.window.attachment_paths
+        with patch.object(self.window, "_start_worker"):
+            self.window.send_message()
+            request_id = self.window.active_request_id
+            self.window.entry.insertFromMimeData(mime)
+            second, = self.window.attachment_paths
+            self.assertNotEqual(first.number, second.number)
+            self.assertFalse(self.window.send_btn.isEnabled())
+            self.window.stop_active_request()
+            self.window.apply_stream_event({"type": "status", "phase": "cancel_confirmed", "request_id": request_id})
+            self.window.swap_composer_draft()
+            self.assertEqual(self.window.attachment_paths, [first])
+        self.window._activate_temporary_ui("screenshot-test")
+        self.assertEqual(self.window.attachment_paths, [])
+        self.window.entry.insertFromMimeData(mime)
+        self.window._restore_normal_ui()
+        self.assertEqual(self.window.attachment_paths, [first])
+        self.assertEqual(self.window.alternate_draft["attachments"], (second,))
+
+    def test_rejected_screenshot_preserves_draft_and_attachment(self):
+        self.window.show_input()
+        self.window.entry.setText("已有草稿")
+        self.window.add_attachment_paths([str(self.first)])
+        image = QImage(4, 3, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        with patch("attachments.MAX_TOTAL_ATTACHMENT_BYTES", self.first.stat().st_size + 1):
+            self.window.add_pasted_image(image)
+        self.assertEqual(self.window.attachment_paths, [self.first.resolve()])
+        self.assertEqual(self.window.entry.text(), "已有草稿")
+        self.assertIn("附件合计", self.window.conversation.status_strip.stage_label.text())
+
+    def test_can_compose_and_attach_during_generation_but_cannot_send(self):
+        self.window.show_input()
+        self.assertEqual(self.window.entry.placeholderText(), "")
+        self.assertFalse(self.window.conversation.session_bar.isVisible())
+        self.assertFalse(self.window.conversation.status_strip.isVisible())
+        self.window.entry.setText("第一条")
+        self.window.add_attachment_paths([str(self.first)])
+        with patch.object(self.window, "_start_worker") as start:
+            self.window.send_message()
+            request_id = self.window.turn.request_id
+            self.assertTrue(self.window.entry.isEnabled())
+            self.assertTrue(self.window.attachment_btn.isEnabled())
+            self.window.entry.insertPlainText("下一条")
+            with patch.object(glossa_desktop.QFileDialog, "getOpenFileNames", return_value=([str(self.second)], "")):
+                self.window.attachment_btn.click()
+            self.assertFalse(self.window.send_btn.isEnabled())
+            self.app.sendEvent(self.window.entry, QKeyEvent(QEvent.Type.KeyPress, Qt.Key_Return, Qt.NoModifier))
+            self.window.send_btn.click()
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(self.window.inflight_draft["attachments"], (self.first.resolve(),))
+            self.window.apply_reply(self.completed_result(request_id=request_id))
+            self.assertEqual(self.window.entry.text(), "下一条")
+            self.assertEqual(self.window.attachment_paths, [self.second.resolve()])
+            self.assertTrue(self.window.send_btn.isEnabled())
+
+    def test_file_dropped_on_busy_editor_attaches_to_next_message(self):
+        self.window.show_input()
+        with patch.object(self.window, "_start_worker"):
+            self.window.send_payload({"message": "前一条"})
+        self.window.entry.setText("下一条")
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(self.second))])
+        args = (Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        viewport = self.window.entry.viewport()
+        self.app.sendEvent(viewport, QDragEnterEvent(QPoint(4, 4), *args))
+        drop = QDropEvent(QPointF(4, 4), *args)
+        self.app.sendEvent(viewport, drop)
+        self.assertTrue(drop.isAccepted())
+        self.assertEqual(self.window.attachment_paths, [self.second.resolve()])
+        self.assertEqual(self.window.entry.text(), "下一条")
+        self.assertFalse(self.window.send_btn.isEnabled())
+
+    def test_stopping_preserves_both_drafts_and_their_attachments(self):
+        self.window.show_input()
+        self.window.entry.setText("原问题")
+        self.window.add_attachment_paths([str(self.first)])
+        with patch.object(self.window, "_start_worker"):
+            self.window.send_message()
+            rid = self.window.active_request_id
+            self.window.entry.setText("接下来的问题")
+            self.window.add_attachment_paths([str(self.second)])
+            self.window.stop_active_request()
+            self.window.apply_stream_event({"type": "status", "phase": "cancel_confirmed", "request_id": rid})
+            self.assertEqual(self.window.entry.text(), "接下来的问题")
+            self.assertEqual(self.window.attachment_paths, [self.second.resolve()])
+            action = self.window.conversation.status_strip.draft_button
+            self.assertTrue(action.isVisible())
+            action.click()
+            self.assertEqual(self.window.entry.text(), "原问题")
+            self.assertEqual(self.window.attachment_paths, [self.first.resolve()])
+            self.window.send_message()
+            self.assertEqual(self.window.entry.text(), "接下来的问题")
+            self.assertEqual(self.window.attachment_paths, [self.second.resolve()])
+            self.assertFalse(action.isVisible())
 
     def test_connection_failure_restores_message_and_attachments(self):
         self.window.add_attachment_paths([str(self.first)])

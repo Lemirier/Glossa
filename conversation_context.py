@@ -18,7 +18,7 @@ CONSTRAINT = re.compile(r"只|不要|不能|必须|要求|重点|最关心|不�
 READ_ONLY_TOOLS = frozenset({"web_search", "web_fetch", "file_search", "file_read", "directory_list", "workspace_list", "workspace_read"})
 
 
-def _normalized_path_key(value: object) -> str:
+def normalized_path_key(value: object) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
@@ -31,8 +31,8 @@ def _normalized_path_key(value: object) -> str:
 def _same_source_target(left: "Source", right: "Source") -> bool:
     if (left.tool, left.label) == (right.tool, right.label):
         return True
-    left_path = _normalized_path_key(left.metadata.get("path"))
-    right_path = _normalized_path_key(right.metadata.get("path"))
+    left_path = normalized_path_key(left.metadata.get("path"))
+    right_path = normalized_path_key(right.metadata.get("path"))
     return bool(left_path and right_path and left_path == right_path)
 
 
@@ -44,13 +44,20 @@ class Source:
     metadata: dict
 
 
+def tool_evidence(result: dict) -> str:
+    content = str(result.get("context") or result.get("reply") or "")
+    if not content and result.get("matches"):
+        content = json.dumps(result["matches"], ensure_ascii=False)
+    if result.get("truncated"):
+        content = "【工具结果不完整，仅可据已返回部分作答。】\n" + content
+    return content
+
+
 def source_from_result(result: dict) -> Source | None:
     if not result.get("ok", True):
         return None
     tool = str(result.get("tool") or "unknown")
-    content = str(result.get("context") or result.get("reply") or "")
-    if not content and result.get("matches"):
-        content = json.dumps(result["matches"], ensure_ascii=False)
+    content = tool_evidence(result)
     if not content:
         return None
     safe, _ = redact_sensitive_text(content)
@@ -145,6 +152,8 @@ class ConversationContext:
                     if source.tool == "workspace_write"
                     else "之前读取的资料，可能过时；仅节选"
                 )
+                if source.metadata.get("truncated"):
+                    source_note += "；工具返回结果不完整"
                 excerpts.append(f"来源：{source.label}（{source.tool}，{source_note}）\n{excerpt}")
             body = trim_text_to_token_budget(header, min(1400, token_budget // 2))
             if excerpts:

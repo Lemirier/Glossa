@@ -679,7 +679,7 @@ main {
   flex: 1;
   overflow: auto;
   padding: 28px 32px;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 
 .message {
@@ -694,12 +694,22 @@ main {
 }
 
 .message.assistant {
-  padding-left: 38px;
-  border-left: 4px solid var(--accent);
+  padding-left: 30px;
   background:
-    linear-gradient(90deg, transparent 25px, rgba(184, 58, 46, 0.22) 25px, rgba(184, 58, 46, 0.22) 26px, transparent 26px, transparent 28px, rgba(184, 58, 46, 0.18) 28px, rgba(184, 58, 46, 0.18) 29px, transparent 29px),
-    repeating-linear-gradient(180deg, transparent 0px, transparent 27px, rgba(210, 186, 160, 0.26) 27px, rgba(210, 186, 160, 0.26) 28px),
+    linear-gradient(90deg, transparent 15px, var(--line-strong) 15px 16px, transparent 16px),
+    repeating-linear-gradient(180deg, transparent 0 27px, rgba(170, 138, 105, 0.055) 27px 28px),
     var(--card);
+  box-shadow: 0 2px 6px rgba(65, 43, 27, 0.04);
+}
+
+.math-inline, .math-display {
+  background: var(--card);
+}
+
+.math-display {
+  display: block;
+  overflow-x: auto;
+  padding: 0.5em 0;
 }
 
 .message.user {
@@ -849,7 +859,7 @@ main {
   border-radius: 10px;
   overflow: hidden;
   background: #1e1916;
-  box-shadow: 0 4px 12px rgba(24, 16, 10, 0.16);
+
 }
 
 .code-block-header {
@@ -865,14 +875,43 @@ main {
 }
 
 .code-copy-btn {
-  padding: 2px 9px;
-  font-size: 0.74rem;
+  position: relative;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   border-radius: 6px;
-  background: #3a2f28;
-  border: 1px solid #59473c;
+  background: transparent;
+  border: 1px solid transparent;
   color: #f7ece0;
 }
 
+.code-copy-btn::before,
+.code-copy-btn::after {
+  content: '';
+  position: absolute;
+  width: 9px;
+  height: 12px;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+}
+.code-copy-btn::before { top: 5px; left: 6px; clip-path: polygon(0 0, 100% 0, 100% 2px, 2px 2px, 2px 100%, 0 100%); }
+.code-copy-btn::after { top: 8px; left: 10px; }
+.code-copy-btn[data-state="copied"]::before,
+.code-copy-btn[data-state="error"]::before { display: none; }
+.code-copy-btn[data-state="copied"]::after,
+.code-copy-btn[data-state="error"]::after {
+  content: '✓';
+  inset: 0;
+  width: auto;
+  height: auto;
+  display: grid;
+  place-items: center;
+  border: none;
+  font-size: 16px;
+}
+.code-copy-btn[data-state="error"]::after { content: '!'; }
+
+.code-copy-btn:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 .code-copy-btn:hover:not(:disabled) {
   background: var(--accent);
   border-color: var(--accent);
@@ -906,6 +945,15 @@ main {
 @keyframes pulsePending {
   0%, 100% { border-color: #e2d0bc; }
   50% { border-color: var(--accent); }
+}
+
+@keyframes streamInk {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stream-ink { animation: streamInk linear; }
 }
 
 .message.pending {
@@ -1628,7 +1676,11 @@ td:first-child {
   .brand {
     font-size: 1.15rem;
   }
+  .topbar-actions { gap: 6px; }
+  .palette-trigger span, .palette-trigger kbd { display: none; }
+  .brand { gap: 5px; }
   .brand span {
+    white-space: nowrap;
     font-size: 0.76rem;
   }
   .connection {

@@ -183,29 +183,16 @@ class DesignatedWorkspaceTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse((outside / "escape.txt").exists())
 
-    def test_relative_code_workspace_write_stays_in_the_configured_workspace(self):
+    def test_legacy_area_absolute_path_cannot_write_outside_selection(self):
         self.assertTrue(set_designated_workspace(str(self.folder))["ok"])
-        config = Path(self.temporary.name) / "workspace.json"
-        root = Path(self.temporary.name) / "glossa-workspace"
-        config.write_text(
-            json.dumps(
-                {"enabled": True, "root": str(root), "code_directory": "代码", "project_directory": "项目"},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        result = execute_workspace_tool(
-            "workspace_write",
-            {"area": "code", "path": "hello.py", "content": "print(1)"},
-            config_path=config,
-        )
-        self.assertTrue(result["ok"])
-        self.assertEqual((root / "代码" / "hello.py").read_text(encoding="utf-8"), "print(1)")
-        self.assertFalse((self.folder / "hello.py").exists())
+        outside = Path(self.temporary.name) / "old-code" / "hello.py"
+        result = execute_workspace_tool("workspace_write", {"area": "code", "path": str(outside), "content": "print(1)"})
+        self.assertEqual(result["error"], "path_outside_workspace")
+        self.assertFalse(outside.parent.exists())
 
     def test_temporary_session_cannot_modify_the_folder(self):
         self.assertTrue(set_designated_workspace(str(self.folder))["ok"])
-        with patch("temporary_session.privacy_active", return_value=True):
+        with patch("workspace_tools.privacy_active", return_value=True):
             result = execute_workspace_tool(
                 "workspace_write",
                 {"area": "designated", "path": "a.txt", "content": "x"},
@@ -262,7 +249,7 @@ class DesignatedWorkspaceTests(unittest.TestCase):
                 [],
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             main.continuation_target_allowed(
                 "workspace_write",
                 {"area": "code", "path": "a.py", "content": "x"},
@@ -313,13 +300,13 @@ class DesignatedWorkspaceTests(unittest.TestCase):
                 "title": "cnn",
                 "language": "python",
                 "content": "print('hello')\n",
-                "relative_path": r"D:\Learn\DL\train\3_CNN分类.py",
+                "relative_path": r"D:\Projects\Demo\样例分类.py",
             },
         )
         with patch("main.persist_model_workspace", side_effect=AssertionError("code workspace")):
             saved = main.persist_generated_workspace(output, request)
         self.assertIsNone(saved)
-        self.assertFalse((self.folder / "3_CNN分类.py").exists())
+        self.assertFalse((self.folder / "样例分类.py").exists())
         self.assertEqual(output.text, "代码如下。")
 
         written = execute_workspace_tool(
@@ -333,6 +320,92 @@ class DesignatedWorkspaceTests(unittest.TestCase):
         self.assertFalse(main.requires_designated_file_delivery(request))
         self.assertTrue(main.requires_code_workspace(request))
         self.assertTrue(main.delivers_generated_file(request))
+
+    def test_batch_preflight_and_partial_write_receipt(self):
+        import designated_workspace as workspace
+
+        self.assertTrue(set_designated_workspace(str(self.folder))["ok"])
+        def batch(names):
+            return execute_workspace_tool("workspace_write", {"files": [
+                {"path": name, "content": name} for name in names
+            ]})
+
+        (self.folder / "ordinary").touch()
+        for names in (["first", "ordinary/child"], ["first", "first"], ["first", "first/child"]):
+            self.assertFalse(batch(names)["ok"])
+            self.assertFalse((self.folder / "first").exists())
+
+        original_write = workspace._atomic_write_text
+        def write(path, content, *, overwrite):
+            if path.name == "locked":
+                raise PermissionError
+            original_write(path, content, overwrite=overwrite)
+
+        with patch.object(workspace, "_atomic_write_text", side_effect=write):
+            result = batch(["first", "locked", "last"])
+        self.assertEqual(result["error"], "partial_write")
+        self.assertEqual(result["paths"], [str(self.folder / "first")])
+        self.assertEqual(result["failed_path"], str(self.folder / "locked"))
+        self.assertEqual(result["pending_paths"], [str(self.folder / name) for name in ("locked", "last")])
+        self.assertEqual((self.folder / "first").read_text(), "first")
+        self.assertFalse((self.folder / "last").exists())
+
+        initial = {"ok": True, "tool": "workspace_read", "path": str(self.folder / "first"), "context": "old"}
+        with (
+            patch("main._execute_named_tool", return_value=result) as execute,
+            patch("main.generate_model_response_with_progress", side_effect=[
+                ModelOutput(text="", tool_name="workspace_write", tool_args={"path": "first", "content": "updated"}),
+                ModelOutput(text="所有文件已经保存好了。"),
+            ]),
+            patch("main.remember_turn") as remember,
+        ):
+            response = main.run_read_only_tool_analysis("在指定工作区修改文件 first", initial, 0, "test")
+        body = json.loads(response.body)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "partial_write")
+        self.assertEqual(body["reply"], result["reply"])
+        self.assertEqual(body["tool_steps"][-1]["paths"], result["paths"])
+        self.assertIn(result["reply"], remember.call_args.args[1])
+        self.assertEqual(execute.call_count, 1)
+
+    def test_move_to_same_path_and_nested_targets_preserves_source(self):
+        self.assertTrue(set_designated_workspace(str(self.folder))["ok"])
+        folder = self.folder / "docs"
+        folder.mkdir()
+        source = folder / "a.txt"
+        source.write_text("original")
+        for overwrite in (True, False):
+            result = execute_workspace_tool("workspace_move", {"path": "docs/a.txt", "destination": str(source), "overwrite": overwrite})
+            self.assertTrue(result["unchanged"])
+        for start, end in (("docs", "docs/sub"), ("docs/a.txt", "docs")):
+            result = execute_workspace_tool("workspace_move", {"path": start, "destination": end, "overwrite": True})
+            self.assertEqual(result["error"], "conflicting_paths")
+        self.assertEqual(source.read_text(), "original")
+        self.assertEqual(list(self.folder.iterdir()), [folder])
+
+    def test_read_analysis_rechecks_write_claim_only_when_authorized(self):
+        self.assertTrue(set_designated_workspace(str(self.folder))["ok"])
+        target = self.folder / "demo.py"
+        target.write_text("original")
+        result = {"ok": True, "tool": "workspace_read", "path": str(target), "context": "original"}
+        false_receipt = "已经保存 demo.py。"
+        write = ModelOutput(text="", tool_name="workspace_write", tool_args={"path": "demo.py", "content": "new"})
+        with patch("main.generate_model_response_with_progress", side_effect=[
+            ModelOutput(text=false_receipt), write, ModelOutput(text="已保存 demo.py。")
+        ]) as generate, patch("main.remember_turn"):
+            body = json.loads(main.run_read_only_tool_analysis("在指定工作区修改 demo.py", result, 0, "test").body)
+        self.assertTrue(body["ok"])
+        self.assertEqual(generate.call_count, 3)
+        self.assertEqual(target.read_text(), "new")
+
+        for request, expected_calls in (("只读查看 demo.py，不要写入", 1), ("在指定工作区修改 demo.py", 2)):
+            with patch("main.generate_model_response_with_progress", side_effect=lambda *a: ModelOutput(text=false_receipt + "计算结果为 5。")) as generate, patch("main.remember_turn") as remember:
+                body = json.loads(main.run_read_only_tool_analysis(request, result, 0, "test").body)
+            self.assertEqual(generate.call_count, expected_calls)
+            self.assertNotIn(false_receipt, body["reply"])
+            self.assertIn("没有成功写入", body["reply"])
+            self.assertIn("计算结果为 5", body["reply"])
+            self.assertNotIn(false_receipt, remember.call_args.args[1])
 
     def test_read_then_write_closes_tools_and_unverified_write_claim_triggers_recheck(self):
         self.assertTrue(set_designated_workspace(str(self.folder))["ok"])
@@ -373,7 +446,11 @@ class DesignatedWorkspaceTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(target.read_text(encoding="utf-8"), "def dm04():\n    return 42\n")
         self.assertEqual(len(seen_Prompts), 2)
-        self.assertEqual(seen_Prompts[1][1], [])
+        verify_names = {item["function"]["name"] for item in seen_Prompts[1][1]}
+        self.assertIn("workspace_read", verify_names)
+        self.assertIn("file_read", verify_names)
+        self.assertNotIn("workspace_write", verify_names)
+        self.assertNotIn("workspace_delete", verify_names)
         self.assertIn("def dm04():", seen_Prompts[1][0])
         self.assertNotIn("#4. empty", seen_Prompts[1][0])
 

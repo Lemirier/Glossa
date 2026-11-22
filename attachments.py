@@ -9,15 +9,13 @@ import re
 import threading
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from privacy import redact_sensitive_text, sensitive_path_reason
 
 
-BASE_DIR = Path(__file__).resolve().parent
-PROTECTED_DATA_DIR = BASE_DIR / "data"
 
 MAX_ATTACHMENTS = 5
 MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
@@ -174,9 +172,22 @@ class AttachmentBatchError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class ClipboardImage:
+    number: int
+    png: bytes = field(repr=False)
+
+    @property
+    def name(self) -> str:
+        return f"截图-{self.number}.png"
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True, slots=True)
 class AttachmentSource:
     index: int
-    path: Path
+    path: Path | ClipboardImage
     name: str
     size_bytes: int
     kind: str
@@ -318,12 +329,6 @@ def _path_kind(path: Path) -> str | None:
     return None
 
 
-def _is_within(path: Path, root: Path) -> bool:
-    path_text = str(path).rstrip("\\/").casefold()
-    root_text = str(root.resolve(strict=False)).rstrip("\\/").casefold()
-    return path_text == root_text or path_text.startswith(root_text + "\\") or path_text.startswith(root_text + "/")
-
-
 def _is_remote_drive(path: Path) -> bool:
     if not path.drive or not hasattr(ctypes, "windll"):
         return False
@@ -334,7 +339,13 @@ def _is_remote_drive(path: Path) -> bool:
     return int(drive_type) == 4  # DRIVE_REMOTE
 
 
-def inspect_attachment_sources(raw_paths: Iterable[str | Path]) -> tuple[AttachmentSource, ...]:
+def _check_attachment_privacy(path: Path, index: int, name: str) -> None:
+    if reason := sensitive_path_reason(path):
+        code = "protected_app_data" if reason == "protected_app_data" else "sensitive_path"
+        raise AttachmentPolicyError(code, index=index, name=name)
+
+
+def inspect_attachment_sources(raw_paths: Iterable[str | Path | ClipboardImage]) -> tuple[AttachmentSource, ...]:
     values = list(raw_paths)
     if len(values) > MAX_ATTACHMENTS:
         raise AttachmentBatchError(
@@ -350,6 +361,15 @@ def inspect_attachment_sources(raw_paths: Iterable[str | Path]) -> tuple[Attachm
         raw = str(raw_value or "").strip()
         fallback_name = _safe_name(raw)
         try:
+            if isinstance(raw_value, ClipboardImage):
+                size = len(raw_value.png)
+                if size > MAX_ATTACHMENT_BYTES:
+                    raise AttachmentPolicyError("attachment_too_large", index=index, name=raw_value.name)
+                if not raw_value.png.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise AttachmentPolicyError("read_failed", index=index, name=raw_value.name)
+                total_bytes += size
+                sources.append(AttachmentSource(index, raw_value, raw_value.name, size, "image"))
+                continue
             if not raw:
                 raise AttachmentPolicyError("empty_path", index=index, name=fallback_name)
             if re.search(r"[\x00-\x1f]", raw):
@@ -367,8 +387,7 @@ def inspect_attachment_sources(raw_paths: Iterable[str | Path]) -> tuple[Attachm
                 raise AttachmentPolicyError("alternate_data_stream", index=index, name=fallback_name)
 
             original = Path(raw)
-            if sensitive_path_reason(original):
-                raise AttachmentPolicyError("sensitive_path", index=index, name=fallback_name)
+            _check_attachment_privacy(original, index, fallback_name)
             try:
                 resolved = original.resolve(strict=True)
             except FileNotFoundError:
@@ -379,10 +398,7 @@ def inspect_attachment_sources(raw_paths: Iterable[str | Path]) -> tuple[Attachm
                 raise AttachmentPolicyError("invalid_path", index=index, name=fallback_name) from None
 
             safe_name = _safe_name(resolved.name)
-            if sensitive_path_reason(resolved):
-                raise AttachmentPolicyError("sensitive_path", index=index, name=safe_name)
-            if _is_within(resolved, PROTECTED_DATA_DIR):
-                raise AttachmentPolicyError("protected_app_data", index=index, name=safe_name)
+            _check_attachment_privacy(resolved, index, safe_name)
             if _is_remote_drive(resolved):
                 raise AttachmentPolicyError("remote_path", index=index, name=safe_name)
             try:
@@ -417,7 +433,7 @@ def inspect_attachment_sources(raw_paths: Iterable[str | Path]) -> tuple[Attachm
 
 
 def prepare_attachments(
-    raw_paths: Iterable[str | Path],
+    raw_paths: Iterable[str | Path | ClipboardImage],
     *,
     vision_describer: VisionDescriber | None = None,
     ocr_extractor: OcrExtractor | None = None,
@@ -445,7 +461,10 @@ def prepare_attachments(
             )
             if source.kind == "image":
                 safe_text, sensitive = raw_text, False
-                raw_image_b64 = base64.b64encode(_read_bounded_bytes(source)).decode("ascii")
+                raw_image_b64 = (
+                    base64.b64encode(_read_bounded_bytes(source)).decode("ascii")
+                    if direct_image else None
+                )
             else:
                 safe_text, sensitive = redact_sensitive_text(raw_text)
                 raw_image_b64 = None
@@ -552,6 +571,9 @@ def _extract_source(
 
 
 def _read_bounded_bytes(source: AttachmentSource) -> bytes:
+    if isinstance(source.path, ClipboardImage):
+        return source.path.png
+    _check_attachment_privacy(source.path, source.index, source.name)
     try:
         with source.path.open("rb") as stream:
             data = stream.read(MAX_ATTACHMENT_BYTES + 1)
@@ -580,6 +602,7 @@ def _validate_office_archive(source: AttachmentSource, data: bytes) -> None:
 
 
 def _extract_text(source: AttachmentSource, char_limit: int) -> tuple[str, str, bool]:
+    _check_attachment_privacy(source.path, source.index, source.name)
     try:
         with source.path.open("rb") as stream:
             data = stream.read(MAX_TEXT_READ_BYTES + 1)

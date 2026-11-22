@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from desktop_tools import (
+    choose_search_roots,
+    find_files,
     extract_local_paths,
     is_search_directory_excluded,
     is_search_reparse_directory,
@@ -36,6 +38,45 @@ class DesktopSearchTests(unittest.TestCase):
 
             self.assertFalse(timed_out)
             self.assertEqual(matches, [wanted])
+
+    def test_explicit_scope_and_search_evidence_respect_directory_and_result_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            folder = parent / "project (training)"
+            folder.mkdir()
+            (parent / "outside-note.txt").touch()
+            for n in range(12):
+                (folder / f"note-{n}.txt").touch()
+            with patch("desktop_tools.existing_drive_roots", side_effect=AssertionError("scope widened")):
+                self.assertEqual(choose_search_roots(str(folder)), [folder])
+                for scope in (str(folder / "absent"), "unknown scope", str(parent / "outside-note.txt")):
+                    self.assertEqual(find_files("note", scope)["error"], "no_roots")
+                exact = find_files("note", str(folder))
+                self.assertFalse(exact["truncated"])
+                self.assertEqual(len(exact["matches"]), 12)
+                self.assertTrue(all(path in exact["context"] for path in exact["matches"]))
+                self.assertNotIn("outside-note", exact["context"])
+                (folder / "note-extra.txt").touch()
+                clipped = find_files("note", str(folder))
+                self.assertEqual(len(clipped["matches"]), 12)
+                self.assertTrue(clipped["truncated"])
+                self.assertIn("不完整", clipped["context"])
+
+    def test_incomplete_search_does_not_auto_open_the_only_visible_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            candidate = folder / "sub" / "note.txt"
+            candidate.parent.mkdir()
+            candidate.write_text("do not auto-open")
+            with patch("desktop_tools.search_paths", return_value=([candidate], 123, True)):
+                result = locate_and_read(str(folder / "note.txt"))
+                self.assertTrue(result["truncated"])
+                self.assertEqual(result["tool"], "file_search")
+                self.assertNotIn("do not auto-open", str(result))
+            with patch("desktop_tools.search_paths", return_value=([], 123, True)):
+                missing = find_files("note", str(folder))
+                self.assertTrue(missing["truncated"])
+                self.assertIn("不完整", missing["context"])
 
     def test_root_system_name_is_not_blocked_inside_documents(self):
         with tempfile.TemporaryDirectory() as raw_root:

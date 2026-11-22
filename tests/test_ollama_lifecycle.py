@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import MagicMock, Mock, patch
 
 import glossa_launcher
@@ -26,65 +31,65 @@ class OllamaLifecycleTests(unittest.TestCase):
             "large": {"provider": "ollama", "base_url": url},
         }}), encoding="utf-8")
 
-    def test_start_waits_for_api_and_shutdown_stops_application(self):
-        app = self.root / "ollama app.exe"
-        app.touch()
+    def test_cold_start_uses_headless_server_even_with_desktop_app_installed(self):
+        (self.root / "ollama app.exe").touch()
         process = Mock(pid=42)
-        process.poll.return_value = 0
+        process.poll.return_value = None
         starter = Mock(return_value=process)
         manager = ollama_lifecycle.OllamaLifecycle(self.config)
         with (
             patch.object(ollama_lifecycle, "find_ollama_executable", return_value=self.executable),
             patch.object(ollama_lifecycle, "ollama_ready", side_effect=[False, False, True]),
             patch.object(ollama_lifecycle.time, "sleep"),
-            patch.object(ollama_lifecycle, "stop_installed_ollama") as stop,
         ):
             manager.start(starter)
-            self.assertTrue(manager.active)
+            self.assertIs(manager.process, process)
             manager.stop()
             manager.stop()
-        starter.assert_called_once_with(
-            [str(app)], "ollama", extra_env={"OLLAMA_HOST": "127.0.0.1:11434"}
-        )
-        stop.assert_called_once_with(self.root)
-        self.assertFalse(manager.active)
+        args, kwargs = starter.call_args
+        self.assertEqual(args[0][-2:], [str(self.executable), "serve"])
+        self.assertEqual(args[1], "ollama")
+        self.assertEqual(kwargs["extra_env"], {"OLLAMA_HOST": "127.0.0.1:11434"})
+        process.wait.assert_called_once()
+        self.assertIsNone(manager.process)
 
-    def test_running_service_is_reused_and_still_closed_with_glossa(self):
+    def test_running_service_is_reused_without_claiming_its_service_or_models(self):
         manager = ollama_lifecycle.OllamaLifecycle(self.config)
         starter = Mock()
         with (
-            patch.object(ollama_lifecycle, "find_ollama_executable", return_value=self.executable),
-            patch.object(ollama_lifecycle, "ollama_ready", return_value=True),
-            patch.object(ollama_lifecycle, "stop_installed_ollama") as stop,
+            patch.object(ollama_lifecycle, "find_ollama_executable") as find,
+            patch.object(ollama_lifecycle, "ollama_ready", return_value=True) as probe,
+            patch.object(ollama_lifecycle, "_create_job") as create,
         ):
             manager.start(starter)
             manager.stop()
         starter.assert_not_called()
-        stop.assert_called_once_with(self.root)
+        find.assert_not_called()
+        create.assert_not_called()
+        probe.assert_called_once()
 
-    def test_cli_fallback_and_timeout_allow_cleanup(self):
+    def test_server_start_timeout_allows_cleanup(self):
         manager = ollama_lifecycle.OllamaLifecycle(self.config)
         starter = Mock(return_value=Mock(pid=42))
         with (
             patch.object(ollama_lifecycle, "find_ollama_executable", return_value=self.executable),
             patch.object(ollama_lifecycle, "ollama_ready", return_value=False),
-            patch.object(ollama_lifecycle, "stop_installed_ollama") as stop,
         ):
             with self.assertRaisesRegex(RuntimeError, "timeout"):
                 manager.start(starter, timeout=0)
             manager.stop()
-        self.assertEqual(starter.call_args.args[0], [str(self.executable), "serve"])
-        stop.assert_called_once()
+        self.assertEqual(starter.call_args.args[0][-2:], [str(self.executable), "serve"])
+        starter.return_value.wait.assert_called_once()
 
     def test_remote_configuration_never_starts_or_stops_local_ollama(self):
         self.write_config("http://192.0.2.1:11434")
         manager = ollama_lifecycle.OllamaLifecycle(self.config)
         starter = Mock()
-        with patch.object(ollama_lifecycle, "stop_installed_ollama") as stop:
+        with patch.object(ollama_lifecycle, "ollama_ready") as probe:
             manager.start(starter)
             manager.stop()
         starter.assert_not_called()
-        stop.assert_not_called()
+        probe.assert_not_called()
 
     def test_ipv6_endpoint_keeps_its_bind_address(self):
         self.write_config("http://[::1]:11435")
@@ -92,15 +97,74 @@ class OllamaLifecycleTests(unittest.TestCase):
 
     def test_start_can_be_cancelled_and_cleaned_up(self):
         manager = ollama_lifecycle.OllamaLifecycle(self.config)
+        process = Mock(pid=42)
         with (
             patch.object(ollama_lifecycle, "find_ollama_executable", return_value=self.executable),
             patch.object(ollama_lifecycle, "ollama_ready", return_value=False),
-            patch.object(ollama_lifecycle, "stop_installed_ollama") as stop,
         ):
             with self.assertRaisesRegex(RuntimeError, "cancelled"):
-                manager.start(Mock(return_value=Mock(pid=42)), cancelled=lambda: True)
+                manager.start(Mock(return_value=process), cancelled=lambda: True)
             manager.stop()
-        stop.assert_called_once()
+        process.wait.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Windows job ownership")
+    def test_spawn_failure_releases_job(self):
+        import pywintypes
+        import win32job
+
+        manager = ollama_lifecycle.OllamaLifecycle(self.config)
+        start = Mock(side_effect=OSError("spawn failed"))
+        with (
+            patch.object(ollama_lifecycle, "find_ollama_executable", return_value=self.executable),
+            patch.object(ollama_lifecycle, "ollama_ready", return_value=False),
+        ):
+            with self.assertRaises(OSError):
+                manager.start(start)
+            manager.stop()
+        job_name = start.call_args.args[0][2]
+        with self.assertRaises(pywintypes.error) as failure:
+            win32job.OpenJobObject(win32job.JOB_OBJECT_QUERY, False, job_name)
+        self.assertEqual(failure.exception.winerror, 2)  # ERROR_FILE_NOT_FOUND
+
+    @unittest.skipUnless(os.name == "nt", "Windows job ownership")
+    def test_owned_runner_exits_even_when_server_already_exited_and_peer_stays_alive(self):
+        import win32api
+        import win32con
+        import win32event
+
+        marker = self.root / "runner.pid"
+        leave = self.root / "exit-server"
+        runner = "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+        server = (
+            "import pathlib, subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', *sys.argv[1:3]], creationflags=subprocess.CREATE_NO_WINDOW)\n"
+            "while not pathlib.Path(sys.argv[3]).exists(): time.sleep(0.02)"
+        )
+        python = sys._base_executable
+        peer = subprocess.Popen([python, "-c", "import time; time.sleep(60)"], creationflags=subprocess.CREATE_NO_WINDOW)
+        self.addCleanup(peer.wait, 5)
+        self.addCleanup(peer.kill)
+        manager = ollama_lifecycle.OllamaLifecycle(self.config)
+        self.addCleanup(manager.stop)
+
+        def start(command, component, **kwargs):
+            return glossa_launcher.start_process(
+                [*command[:-2], python, "-c", server, runner, str(marker), str(leave)], component, **kwargs
+            )
+
+        with (
+            patch.object(ollama_lifecycle, "find_ollama_executable", return_value=self.executable),
+            patch.object(ollama_lifecycle, "ollama_ready", side_effect=lambda url: marker.exists() and marker.stat().st_size > 0),
+        ):
+            manager.start(start)
+        handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, int(marker.read_text()))
+        self.addCleanup(handle.Close)
+        self.assertEqual(win32event.WaitForSingleObject(handle, 0), win32event.WAIT_TIMEOUT)
+        leave.touch()
+        self.assertEqual(manager.process.wait(10), 0)
+        manager.stop()
+        self.assertEqual(win32event.WaitForSingleObject(handle, 5000), win32event.WAIT_OBJECT_0)
+        self.assertIsNone(peer.poll())
 
     def test_health_probe_requires_ollama_version_payload(self):
         response = MagicMock(status=200)
@@ -112,6 +176,41 @@ class OllamaLifecycleTests(unittest.TestCase):
             self.assertTrue(ollama_lifecycle.ollama_ready("http://127.0.0.1:11434"))
             response.read.return_value = b'[]'
             self.assertFalse(ollama_lifecycle.ollama_ready("http://127.0.0.1:11434"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows job ownership")
+    def test_abrupt_launcher_exit_releases_live_runner(self):
+        import win32api
+        import win32con
+        import win32event
+
+        # A separate owner can disappear without running Python finally blocks.
+        controller = dedent("""\
+            import os, sys, time, uuid
+            from pathlib import Path
+            import ollama_lifecycle
+            from glossa_launcher import start_process
+            name = "Local\\\\GlossaOllama-" + uuid.uuid4().hex
+            job = ollama_lifecycle._create_job(name)
+            runner = "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+            start_process([sys.executable, ollama_lifecycle.__file__, name, sys._base_executable,
+                           "-c", runner, sys.argv[1]], "ollama")
+            while not Path(sys.argv[2]).exists():
+                time.sleep(0.02)
+            os._exit(17)
+        """)
+        marker, crash = self.root / "runner.pid", self.root / "crash"
+        owner = glossa_launcher.start_process([sys.executable, "-c", controller, str(marker), str(crash)])
+        self.addCleanup(owner.wait, 10)
+        self.addCleanup(crash.touch)
+        deadline = time.monotonic() + 10
+        while not (marker.exists() and marker.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, int(marker.read_text()))
+        self.addCleanup(handle.Close)
+        self.assertEqual(win32event.WaitForSingleObject(handle, 0), win32event.WAIT_TIMEOUT)
+        crash.touch()
+        self.assertEqual(owner.wait(10), 17)
+        self.assertEqual(win32event.WaitForSingleObject(handle, 5000), win32event.WAIT_OBJECT_0)
 
 
 class LauncherLifecycleTests(unittest.TestCase):

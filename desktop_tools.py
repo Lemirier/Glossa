@@ -10,8 +10,10 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
 
+from data_paths import protected_data_roots
+from directory_files import directory_page, latest_note, read_latest_file
 from app_logging import get_logger
-from privacy import redact_sensitive_text, resolved_read_path, sensitive_path_reason
+from privacy import SENSITIVE_DIRECTORY_NAMES, redact_sensitive_text, resolved_read_path, sensitive_path_reason
 from web_tools import web_fetch, web_search
 from workspace_tools import WORKSPACE_TOOL_NAMES, execute_workspace_tool, workspace_status
 
@@ -119,22 +121,13 @@ def handle_desktop_tool(message: str) -> dict | None:
         workspace = workspace_status()
         if workspace.get("enabled") and workspace.get("available"):
             workspace_text = (
-                f"{workspace.get('root')} 是我的专属工作区，可以在其中读取、写入、"
-                "建目录、移动、重命名和删除；其他电脑路径仍然只读。"
+                f"当前指定工作区是 {workspace['root']}。所有项目和代码文件都保存在这里，"
+                "可以在其中读取、写入、建目录、移动、重命名和删除。其余路径只读。"
             )
         else:
-            workspace_text = (
-                "专属工作区当前不可用"
-                f"（{workspace.get('error') or 'workspace_unavailable'}）；其他电脑路径仍然只读。"
-            )
-        from designated_workspace import designated_workspace_status
-
-        designated = designated_workspace_status()
-        if designated.get("available") and designated.get("path"):
-            workspace_text = workspace_text.replace(
-                "其他电脑路径仍然只读。",
-                f"指定工作区 {designated['path']} 内也可以读取和修改；这两个范围以外的路径仍然只读。",
-            )
+            workspace_text = "请右键 Glossa 选择「指定工作区」后再保存项目文件。"
+            if workspace.get("error"):
+                workspace_text = f"指定工作区当前不可用（{workspace['error']}）。" + workspace_text
         return ok_result(
             "我能截图、短录屏，只读搜索电脑文件，也能按明确命令联网检索。" + workspace_text,
             "idle",
@@ -142,7 +135,7 @@ def handle_desktop_tool(message: str) -> dict | None:
         )
 
     if re.fullmatch(r"/workspace", text, flags=re.I):
-        return execute_workspace_tool("workspace_list", {"area": "root", "path": ""})
+        return execute_workspace_tool("workspace_list", {"path": ""})
 
     if re.fullmatch(r"/screenshot", text, flags=re.I):
         return capture_screenshot()
@@ -218,6 +211,8 @@ def execute_model_tool(tool_name: str, tool_args: dict | None = None) -> dict | 
             resolve_read_path(raw_path),
             tool_name == "directory_list",
             bool_arg(args.get("analyze"), default=True),
+            file_pattern=str(args.get("file_pattern") or ""),
+            latest_file=tool_name == "file_read" and bool_arg(args.get("latest_file"), default=False),
         )
 
     return None
@@ -258,10 +253,12 @@ def resolve_read_path(path_text: str) -> Path:
 
 
 def normalize_local_path_text(path_text: str) -> str:
-    text = str(path_text or "").strip().strip(_PATH_TRAILING_JUNK).strip()
+    text = str(path_text or "").strip()
+    if len(text) >= 2 and (text[0], text[-1]) in {('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")}:
+        text = text[1:-1]
     if text.lower().startswith("file:///"):
         text = unquote(text[8:]).strip()
-    return text.strip().strip(_PATH_TRAILING_JUNK).strip()
+    return text
 
 
 def extract_local_paths(text: str) -> list[str]:
@@ -278,7 +275,7 @@ def extract_local_paths(text: str) -> list[str]:
     for match in _BARE_LOCAL_PATH.finditer(source):
         if any(occupied[index] for index in range(match.start(), match.end())):
             continue
-        _add_extracted_path(match.group(0), found, seen)
+        _add_extracted_path(match.group(0).rstrip(_PATH_TRAILING_JUNK), found, seen)
     return found
 
 
@@ -433,7 +430,7 @@ def read_given_local_paths(paths: list[str]) -> dict:
         matches=[item.get("path") for item in results if item.get("path")],
         pass_to_model=any(item.get("pass_to_model") for item in results),
         context="\n\n".join(sections) + note,
-        truncated=any(item.get("truncated") for item in results),
+        truncated=len(paths) > len(selected) or any(item.get("truncated") for item in results),
         sensitive_content_omitted=any(item.get("sensitive_content_omitted") for item in results),
     )
 
@@ -449,23 +446,26 @@ def locate_and_read(raw_path: str) -> dict:
     if not _searchable_filename(name):
         return result
     roots, timeout = _locate_roots(path)
-    located = _locate_exact_name(name, roots, timeout)
-    if located is None:
+    candidates, incomplete = _locate_exact_name(name, roots, timeout)
+    if not candidates and not incomplete:
         return result
-    if isinstance(located, list):
-        lines = "\n".join(f"{index + 1}. {item}" for index, item in enumerate(located[:3]))
-        more = f"\n还有 {len(located) - 3} 个同名文件。" if len(located) > 3 else ""
-        listing = "\n".join(str(item) for item in located)
+    if len(candidates) != 1 or incomplete:
+        lines = "\n".join(f"{index + 1}. {item}" for index, item in enumerate(candidates[:3]))
+        more = f"\n还有 {len(candidates) - 3} 个同名文件。" if len(candidates) > 3 else ""
+        listing = "\n".join(str(item) for item in candidates)
+        notice = "搜索不完整，无法核实唯一匹配。\n" if incomplete else ""
         return ok_result(
-            f"路径不存在：{path}\n找到 {len(located)} 个同名文件，没有擅自打开：\n{lines}{more}",
+            f"{notice}路径不存在：{path}\n找到 {len(candidates)} 个同名文件，没有擅自打开：\n{lines}{more}",
             "thinking",
             "file_search",
             query=name,
-            matches=[str(item) for item in located],
+            matches=[str(item) for item in candidates],
             path=str(path),
             pass_to_model=True,
-            context=f"原路径不存在：{path}\n同名文件：\n{listing}",
+            context=f"{notice}原路径不存在：{path}\n同名文件：\n{listing}",
+            truncated=incomplete,
         )
+    located = candidates[0]
     opened = inspect_path_read_only(located, False, True)
     if not opened.get("ok"):
         # A discovered credential path is not a result. Report the original miss.
@@ -512,10 +512,10 @@ def _locate_roots(path: Path) -> tuple[list[Path], float]:
     return roots, LOCATE_USER_SECONDS
 
 
-def _locate_exact_name(name: str, roots: list[Path], timeout: float) -> Path | list[Path] | None:
+def _locate_exact_name(name: str, roots: list[Path], timeout: float) -> tuple[list[Path], bool]:
     if not roots:
-        return None
-    matches, _, _ = search_paths(name, roots, timeout=timeout)
+        return [], False
+    matches, _, incomplete = search_paths(name, roots, timeout=timeout)
     exact: list[Path] = []
     for item in matches:
         if item.name.casefold() != name.casefold() or sensitive_path_reason(item):
@@ -525,21 +525,17 @@ def _locate_exact_name(name: str, roots: list[Path], timeout: float) -> Path | l
                 exact.append(item)
         except OSError:
             continue
-    if len(exact) == 1:
-        return exact[0]
-    if len(exact) > 1:
-        return exact
-    return None
+    return exact, incomplete
 
 
-def inspect_path_read_only(path: Path, force_directory: bool, pass_to_model: bool) -> dict:
+def inspect_path_read_only(path: Path, force_directory: bool, pass_to_model: bool, *, latest_file: bool = False, file_pattern: str = "") -> dict:
     reason = sensitive_path_reason(path)
     if reason:
         LOGGER.warning("sensitive_path_blocked reason=%s", reason)
         return error_result(
-            "出于安全保护，Glossa 不读取凭据、私钥或本地密钥配置文件。",
+            "Glossa 的内部数据目录受保护。" if reason == "protected_app_data" else "出于安全保护，Glossa 不读取凭据、私钥或本地密钥配置文件。",
             "file_access",
-            "sensitive_path",
+            "protected_app_data" if reason == "protected_app_data" else "sensitive_path",
             path=str(path),
             sensitive_content_omitted=True,
         )
@@ -554,8 +550,12 @@ def inspect_path_read_only(path: Path, force_directory: bool, pass_to_model: boo
         return error_result(f"路径不存在：{path}", "file_access", "not_found")
 
     try:
+        if latest_file:
+            if not path.is_dir():
+                return error_result(f"需要提供目录路径：{path}", "file_read", "not_directory")
+            return read_latest_file(path, "file_read", lambda child: inspect_path_read_only(child, False, pass_to_model), file_pattern=file_pattern)
         if path.is_dir():
-            return list_directory_read_only(path, pass_to_model)
+            return list_directory_read_only(path, pass_to_model, file_pattern=file_pattern)
         if force_directory:
             return error_result(f"这不是目录：{path}", "directory_list", "not_directory")
         return read_file_read_only(path, pass_to_model)
@@ -565,7 +565,7 @@ def inspect_path_read_only(path: Path, force_directory: bool, pass_to_model: boo
         return error_result(f"读取失败：{path}", "file_access", exc.__class__.__name__)
 
 
-def list_directory_read_only(path: Path, pass_to_model: bool) -> dict:
+def list_directory_read_only(path: Path, pass_to_model: bool, *, file_pattern: str = "") -> dict:
     """List a directory and the files inside each immediate subdirectory.
 
     The next level is included because a directory-first cap used to fill the
@@ -577,60 +577,45 @@ def list_directory_read_only(path: Path, pass_to_model: bool) -> dict:
     scanned = 0
     truncated = False
 
+    summary = ""
+
     def consume(directory: Path, prefix: str, descend: bool) -> None:
-        nonlocal scanned, truncated
-        if len(lines) >= MAX_LISTING_LINES or scanned > MAX_DIRECTORY_SCAN:
+        nonlocal scanned, truncated, summary
+        remaining = MAX_LISTING_LINES - len(lines)
+        if remaining <= 0 or (not descend and scanned >= MAX_DIRECTORY_SCAN):
             truncated = True
             return
-        files: list[tuple[str, int | None, bool]] = []
-        folders: list[tuple[str, str, bool]] = []
-        try:
-            iterator = os.scandir(directory)
-        except OSError:
-            truncated = True
-            return
-        with iterator:
-            for entry in iterator:
-                scanned += 1
-                if scanned > MAX_DIRECTORY_SCAN:
-                    truncated = True
-                    break
-                relative = f"{prefix}/{entry.name}" if prefix else entry.name
-                entry_path = Path(entry.path)
-                protected = sensitive_path_reason(entry_path) is not None
-                try:
-                    is_directory = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    is_directory = False
-                if is_directory:
-                    follow = descend and not protected and not is_search_reparse_directory(entry)
-                    folders.append((relative, entry.path, follow))
-                else:
-                    size = None
-                    if not protected:
-                        try:
-                            size = entry.stat(follow_symlinks=False).st_size
-                        except OSError:
-                            size = None
-                    files.append((relative, size, protected))
-        files.sort(key=lambda item: item[0].lower())
-        folders.sort(key=lambda item: item[0].lower())
-        shown = 0
-        for relative, size, protected in files:
-            if shown >= MAX_DIRECTORY_CHILD_ENTRIES or len(lines) >= MAX_LISTING_LINES:
+        page = directory_page(
+            directory, min(remaining, MAX_DIRECTORY_CHILD_ENTRIES),
+            file_pattern=file_pattern,
+            scan_limit=None if descend else MAX_DIRECTORY_SCAN - scanned,
+        )
+        scanned += page.scanned
+        truncated |= not page.complete or page.matched > len(page.entries)
+        if descend:
+            newest = page.latest()
+            if newest:
+                summary = latest_note(directory, newest)
+            elif not page.complete:
+                summary = "本层未扫描完整，无法确定最新文件。"
+        for item in page.entries:
+            if len(lines) >= MAX_LISTING_LINES:
                 truncated = True
                 return
-            label = "[FILE 受保护]" if protected else f"[FILE {format_bytes(size)}]"
-            lines.append(f"{label} {relative}")
-            shown += 1
-        for relative, folder_path, follow in folders:
-            if shown >= MAX_DIRECTORY_CHILD_ENTRIES or len(lines) >= MAX_LISTING_LINES:
-                truncated = True
-                return
-            lines.append(f"[DIR] {relative}")
-            shown += 1
-            if follow:
-                consume(Path(folder_path), relative, False)
+            relative = f"{prefix}/{item.name}" if prefix else item.name
+            child = directory / item.name
+            protected = sensitive_path_reason(child) is not None
+            if item.directory:
+                lines.append(f"[DIR] {relative}")
+                if descend and not item.link and not protected:
+                    try:
+                        consume(child, relative, False)
+                    except OSError:
+                        truncated = True
+            else:
+                label = "[FILE 受保护]" if protected else f"[FILE {format_bytes(item.size)}]"
+                stamp = f" · 修改于 {item.modified_time()}" if item.modified_ns is not None and not protected else ""
+                lines.append(f"{label} {relative}{stamp}")
 
     consume(path, "", True)
     preview_lines = lines[:10]
@@ -641,11 +626,14 @@ def list_directory_read_only(path: Path, pass_to_model: bool) -> dict:
         suffix += f"\n另有 {hidden} 项未在气泡中展开。"
     if truncated:
         suffix += "\n目录较大，更多条目这次没有列出。"
-    context = "直接内容，以及下一层子目录中的文件和文件夹。更深层未展开。\n" + (
+    context = (f"本层匹配 {file_pattern} 的文件。\n" if file_pattern else "直接内容，以及下一层子目录中的文件和文件夹。更深层未展开。\n") + (
         "\n".join(lines) if lines else "（空目录）"
     )
     if truncated:
         context += "\n（还有未列出的条目。）"
+    if summary:
+        preview = summary + "\n" + preview
+        context = summary + "\n" + context
     return ok_result(
         f"只读列出 {path}：\n{preview}{suffix}",
         "thinking",
@@ -774,26 +762,22 @@ def find_files(query: str | None, scope: str) -> dict:
     if not roots:
         return error_result("没有可搜索的位置。这个电脑有点沉默。", "file_search", "no_roots")
 
-    matches, scanned, timed_out = search_paths(query, roots)
-    root_label = "、".join(str(root) for root in roots[:3])
-    if len(roots) > 3:
-        root_label += f" 等 {len(roots)} 处"
-
-    if not matches:
-        suffix = "搜索时间到了，这次先停在这里。" if timed_out else "没找到。"
-        return ok_result(f"在 {root_label} 里找过“{query}”，{suffix}", "thinking", "file_search", query=query, scanned=scanned)
-
-    top = matches[:3]
-    lines = "\n".join(f"{index + 1}. {path}" for index, path in enumerate(top))
-    more = f"\n还有 {len(matches) - len(top)} 个结果。" if len(matches) > len(top) else ""
-    timeout_note = "\n搜索超时，结果可能不全。" if timed_out else ""
+    matches, scanned, incomplete = search_paths(query, roots)
+    locations = "、".join(str(root) for root in roots)
+    paths = [str(path) for path in matches]
+    if paths:
+        summary = f"在 {locations} 搜索“{query}”，找到 {len(paths)} 个匹配项。"
+    else:
+        summary = f"在 {locations} 已扫描的范围内没有找到“{query}”。"
+    if incomplete:
+        summary += "搜索不完整（结果上限、超时或部分目录无法读取），无法确认全部匹配项。"
+    preview = "\n".join(paths[:3])
+    if len(paths) > 3:
+        preview += f"\n另有 {len(paths) - 3} 项。"
     return ok_result(
-        f"找到 {len(matches)} 个：\n{lines}{more}{timeout_note}",
-        "happy",
-        "file_search",
-        query=query,
-        matches=[str(path) for path in matches],
-        scanned=scanned,
+        (summary + "\n" + preview).rstrip(), "happy" if paths else "thinking", "file_search",
+        query=query, matches=paths, scanned=scanned, truncated=incomplete,
+        context="\n".join([summary, *paths]),
     )
 
 
@@ -828,6 +812,16 @@ def choose_search_roots(scope: str) -> list[Path]:
         roots.extend(named_roots.values())
         roots.append(home)
         roots.extend(existing_drive_roots())
+    elif normalized in {"指定工作区", "workspace", "."}:
+        from designated_workspace import designated_root
+
+        root = designated_root()
+        if root is not None:
+            roots.append(root)
+    elif normalized:
+        path = Path(os.path.expandvars(normalize_local_path_text(scope))).expanduser()
+        if path.is_absolute():
+            roots.append(path)
     else:
         roots.extend(named_roots.values())
         roots.append(home)
@@ -838,12 +832,14 @@ def choose_search_roots(scope: str) -> list[Path]:
     seen = set()
     for root in roots:
         try:
-            resolved = root.resolve()
-        except OSError:
-            resolved = root
+            if sensitive_path_reason(root) or not root.is_dir():
+                continue
+            resolved = root.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
         key = str(resolved).lower()
-        if key not in seen and root.exists():
-            unique.append(root)
+        if key not in seen:
+            unique.append(resolved)
             seen.add(key)
 
     return unique
@@ -866,10 +862,15 @@ def search_paths(query: str, roots: list[Path], timeout: float | None = None) ->
 
     query_lower = query.lower()
     wildcard = any(char in query for char in "*?")
-    queue = deque(root for root in roots if not is_search_directory_excluded(root))
+    private_roots = protected_data_roots()
+    queue = deque(
+        root.resolve() for root in roots
+        if root.is_dir() and not sensitive_path_reason(root) and not is_search_directory_excluded(root)
+    )
+    incomplete = False
     seen_directories: set[str] = set()
 
-    while queue and len(matches) < MAX_SEARCH_RESULTS:
+    while queue:
         if time.monotonic() > deadline:
             return matches, scanned, True
 
@@ -884,25 +885,22 @@ def search_paths(query: str, roots: list[Path], timeout: float | None = None) ->
                     scanned += 1
                     if scanned % 128 == 0 and time.monotonic() > deadline:
                         return matches, scanned, True
-                    name_lower = entry.name.lower()
                     path = Path(entry.path)
 
-                    if entry.is_dir(follow_symlinks=False):
-                        if is_search_reparse_directory(entry) or is_search_directory_excluded(path):
+                    if is_search_reparse_directory(entry) or path in private_roots:
+                        continue
+                    directory = entry.is_dir(follow_symlinks=False)
+                    if directory:
+                        if is_search_directory_excluded(path) or path.name.casefold() in SENSITIVE_DIRECTORY_NAMES:
                             continue
-                        if path_matches(entry.name, query, query_lower, wildcard):
-                            add_match(path, matches, seen_matches)
-                            if len(matches) >= MAX_SEARCH_RESULTS:
-                                break
                         queue.append(path)
-                    elif path_matches(entry.name, query, query_lower, wildcard):
+                    if path_matches(entry.name, query, query_lower, wildcard) and not sensitive_path_reason(path):
                         add_match(path, matches, seen_matches)
-                        if len(matches) >= MAX_SEARCH_RESULTS:
-                            break
-        except (OSError, PermissionError):
-            continue
-
-    return matches, scanned, False
+                        if len(matches) > MAX_SEARCH_RESULTS:
+                            return matches[:MAX_SEARCH_RESULTS], scanned, True
+        except OSError:
+            incomplete = True
+    return matches, scanned, incomplete
 
 
 def is_search_directory_excluded(path: Path) -> bool:

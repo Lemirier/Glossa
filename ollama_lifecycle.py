@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from app_logging import get_logger
 
@@ -65,74 +66,62 @@ def ollama_ready(base_url: str) -> bool:
         return False
 
 
-def _process_image(handle: int) -> Path | None:
-    from ctypes import wintypes
+def _create_job(name: str):
+    import win32job
 
-    query = ctypes.windll.kernel32.QueryFullProcessImageNameW
-    query.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-    query.restype = wintypes.BOOL
-    buffer = ctypes.create_unicode_buffer(32768)
-    size = wintypes.DWORD(len(buffer))
-    if query(int(handle), 0, buffer, ctypes.byref(size)):
-        return Path(buffer.value)
-    return None
-
-
-def stop_installed_ollama(install_dir: Path) -> None:
-    """Stop the tray app first, then its server/runners, using verified handles."""
-    if os.name != "nt":
-        return
-    import win32api
-    import win32con
-    import win32event
-    import win32process
-    import pywintypes
-
-    handles = []
+    job = win32job.CreateJobObject(None, name)
     try:
-        for pid in win32process.EnumProcesses():
-            handle = None
-            try:
-                handle = win32api.OpenProcess(
-                    win32con.PROCESS_QUERY_LIMITED_INFORMATION
-                    | win32con.PROCESS_TERMINATE
-                    | win32con.SYNCHRONIZE,
-                    False,
-                    pid,
-                )
-                image = _process_image(handle)
-                if (
-                    image is not None
-                    and image.name.casefold().startswith("ollama")
-                    and image.is_relative_to(install_dir)
-                ):
-                    handles.append((image.name.casefold() != "ollama app.exe", pid, handle))
-                    handle = None
-            except (OSError, pywintypes.error):
-                continue  # System and already-exited processes are expected.
-            finally:
-                if handle is not None:
-                    handle.Close()
-        for _, pid, handle in sorted(handles, key=lambda item: item[0]):
-            try:
-                if win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_OBJECT_0:
-                    continue
-                win32api.TerminateProcess(handle, 0)
-                win32event.WaitForSingleObject(handle, 2000)
-                LOGGER.info("ollama_process_stopped pid=%d", pid)
-            except (OSError, pywintypes.error):
-                LOGGER.exception("ollama_process_stop_failed pid=%d", pid)
+        limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
+        return job
+    except BaseException:
+        job.Close()
+        raise
+
+
+def _serve_in_job(name: str, command: list[str]) -> int:
+    import win32api
+    import win32job
+
+    # Join before Ollama can create a runner. Only the launcher keeps a job
+    # handle after this point, so even a launcher crash releases the whole tree.
+    job = win32job.OpenJobObject(win32job.JOB_OBJECT_ASSIGN_PROCESS, False, name)
+    try:
+        win32job.AssignProcessToJobObject(job, win32api.GetCurrentProcess())
     finally:
-        for _, _, handle in handles:
-            handle.Close()
+        job.Close()
+    return subprocess.call(
+        command, stdin=subprocess.DEVNULL, stdout=sys.stdout,
+        stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+def _stop_job(job) -> None:
+    import pywintypes
+    import win32job
+
+    try:
+        win32job.TerminateJobObject(job, 0)
+        # A runner may still be tearing down its CUDA context after the server
+        # exits. Wait for the job before the launcher releases its instance lock.
+        deadline = time.monotonic() + 5
+        while win32job.QueryInformationJobObject(job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]:
+            if time.monotonic() >= deadline:
+                LOGGER.warning("owned_ollama_job_exit_timeout")
+                break
+            time.sleep(0.05)
+    except pywintypes.error:
+        LOGGER.exception("owned_ollama_job_shutdown_failed")
+    finally:
+        job.Close()
 
 
 class OllamaLifecycle:
     def __init__(self, config_path: Path):
         self.base_url = local_ollama_url(config_path)
-        self.executable: Path | None = None
         self.process: subprocess.Popen | None = None
-        self.active = False
+        self._job = None
 
     def start(
         self,
@@ -144,39 +133,49 @@ class OllamaLifecycle:
         if self.base_url is None:
             LOGGER.info("ollama_lifecycle_skipped reason=no_local_endpoint")
             return
-        self.executable = find_ollama_executable()
-        self.active = True
+        if self.process is not None:
+            return
         if ollama_ready(self.base_url):
             LOGGER.info("ollama_existing_service_reused")
             return
-        app = self.executable.with_name("ollama app.exe")
-        args = [str(app)] if os.name == "nt" and app.is_file() else [str(self.executable), "serve"]
-        self.process = start_process(
-            args,
-            "ollama",
-            extra_env={"OLLAMA_HOST": self.base_url.removeprefix("http://")},
-        )
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if cancelled():
-                raise RuntimeError("Glossa startup was cancelled")
-            if ollama_ready(self.base_url):
-                LOGGER.info("ollama_service_ready pid=%d", self.process.pid)
-                return
-            time.sleep(0.2)
-        raise RuntimeError("Ollama did not become ready before the startup timeout")
+        command = [str(find_ollama_executable()), "serve"]
+        try:
+            if os.name == "nt":
+                name = "Local\\GlossaOllama-" + uuid4().hex
+                self._job = _create_job(name)
+                command = [sys.executable, str(Path(__file__).resolve()), name, *command]
+            self.process = start_process(
+                command, "ollama", extra_env={"OLLAMA_HOST": self.base_url.removeprefix("http://")},
+            )
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if cancelled():
+                    raise RuntimeError("Glossa startup was cancelled")
+                if ollama_ready(self.base_url):
+                    LOGGER.info("ollama_service_ready supervisor_pid=%d", self.process.pid)
+                    return
+                if self.process.poll() is not None:
+                    raise RuntimeError("Ollama exited before becoming ready")
+                time.sleep(0.2)
+            raise RuntimeError("Ollama did not become ready before the startup timeout")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        if not self.active:
-            return
         try:
-            if self.executable is not None:
-                stop_installed_ollama(self.executable.parent)
+            if self._job is not None:
+                _stop_job(self._job)
+                self._job = None
+            elif self.process is not None and self.process.poll() is None:
+                self.process.terminate()
             if self.process is not None:
-                if self.process.poll() is None:
-                    self.process.terminate()
                 self.process.wait(timeout=4)
+                LOGGER.info("owned_ollama_stopped supervisor_pid=%d", self.process.pid)
+                self.process = None
         except (OSError, subprocess.SubprocessError):
-            LOGGER.exception("ollama_shutdown_failed")
-        finally:
-            self.active = False
+            LOGGER.exception("owned_ollama_shutdown_failed")
+
+
+if __name__ == "__main__":
+    raise SystemExit(_serve_in_job(sys.argv[1], sys.argv[2:]))

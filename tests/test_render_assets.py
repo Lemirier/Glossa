@@ -56,6 +56,8 @@ class RenderAssetTests(unittest.TestCase):
     @classmethod
     def character_images(cls) -> dict[tuple[str, str], QImage]:
         return {
+            ("casual", "normal"): cls.opaque_image("#eee1c2"),
+            ("casual", "thinking"): cls.opaque_image("#d7c5aa"),
             ("normal", "normal"): cls.opaque_image("#f1b36c"),
             ("normal", "thinking"): cls.opaque_image("#eda04d"),
             ("serious", "normal"): cls.opaque_image("#bb765b"),
@@ -100,10 +102,9 @@ class RenderAssetTests(unittest.TestCase):
         sprite_renderer = GlossaRenderer(
             GlossaAssets(
                 character_sprites=self.character_images(),
-                fire_spirit=self.opaque_image("#ff812e"),
             )
         )
-        for mode in ("normal", "serious"):
+        for mode in ("casual", "normal", "serious"):
             for visual_state in ("normal", "thinking"):
                 with self.subTest(mode=mode, visual_state=visual_state):
                     image = self.render_offscreen(
@@ -120,7 +121,13 @@ class RenderAssetTests(unittest.TestCase):
         renderer = GlossaRenderer(assets)
 
         self.assertTrue(assets.has_complete_character_set())
-        self.assertFalse(assets.fire_spirit.isNull())
+        selected = []
+        for mode in ("casual", "normal", "serious"):
+            for state in ("normal", "thinking"):
+                image = renderer.character_sprite_for(mode, state)
+                self.assertEqual(image, assets.character_sprites[(mode, state)])
+                self.assertFalse(any(image == other for other in selected), (mode, state))
+                selected.append(image)
         self.assertEqual(renderer.render_strategy(), "glossa_sprites")
         self.assertTrue(self.has_visible_pixels(self.render_offscreen(renderer)))
 

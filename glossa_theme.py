@@ -18,84 +18,86 @@ _DEFAULT_TOKENS: dict[str, Any] = {
     "material": {
         "daylight": {
             "name": "daylight",
-            "label": "日间纸面",
-            "paper": "#faf5ee",
-            "paperDeep": "#f2e8dc",
-            "paperCard": "#fffdf9",
-            "paperRaised": "#ebe0d1",
-            "rule": "#e6d6c3",
-            "border": "#cfb499",
-            "margin": "#e3a6a0",
-            "ink": "#2c1e16",
-            "inkMuted": "#785f4e",
-            "ember": "#d96b27",
-            "emberHover": "#c45918",
-            "emberGlow": "#ffb36b",
-            "emberSoft": "#fbe6d4",
-            "vignette": "rgba(60, 30, 10, 0.0)",
+            "label": "暖阳瓷金",
+            "paper": "#ebdecc",
+            "paperAlpha": "rgba(235, 222, 204, 1.0)",
+            "paperDeep": "#dfd0bc",
+            "paperCard": "#f6eee1",
+            "paperRaised": "#d7c5ad",
+            "rule": "#d3bfa5",
+            "border": "#a4825c",
+            "margin": "#b87a6a",
+            "ink": "#2a201b",
+            "inkMuted": "#6a5648",
+            "ember": "#3c322e",
+            "emberHover": "#29211e",
+            "emberGlow": "#dfb878",
+            "emberSoft": "#e7d7c0",
+            "vignette": "rgba(46, 24, 24, 0.0)",
         },
         "lamplit": {
             "name": "lamplit",
-            "label": "灯下纸面",
-            "paper": "#f3e3cc",
-            "paperDeep": "#e9d3b5",
-            "paperCard": "#f9eedc",
-            "paperRaised": "#dfc5a2",
-            "rule": "#dcc3a2",
-            "border": "#c49a6c",
-            "margin": "#d98f7d",
-            "ink": "#24170f",
-            "inkMuted": "#6d5341",
-            "ember": "#e5702a",
-            "emberHover": "#cf5c18",
-            "emberGlow": "#ffc27a",
-            "emberSoft": "#f7d9b5",
-            "vignette": "rgba(60, 30, 10, 0.18)",
+            "label": "暮金暖釉",
+            "paper": "#e7d4b8",
+            "paperAlpha": "rgba(231, 212, 184, 1.0)",
+            "paperDeep": "#dac29e",
+            "paperCard": "#f3e6d0",
+            "paperRaised": "#d0b58d",
+            "rule": "#c9ae87",
+            "border": "#a47a46",
+            "margin": "#bc725a",
+            "ink": "#241a14",
+            "inkMuted": "#654e3a",
+            "ember": "#42332a",
+            "emberHover": "#2e231c",
+            "emberGlow": "#e2b264",
+            "emberSoft": "#e2cda7",
+            "vignette": "rgba(96, 54, 28, 0.12)",
         },
         "carbon": {
             "name": "carbon",
-            "label": "复写纸",
-            "paper": "#eef0f2",
-            "paperAlpha": "rgba(238, 240, 242, 0.88)",
-            "paperDeep": "#e2e6ea",
-            "paperCard": "#f5f7f9",
-            "paperRaised": "#d7dde3",
-            "rule": "#d5d9de",
-            "border": "#b0bac4",
-            "margin": "#b7c0c9",
-            "ink": "#2b3036",
-            "inkMuted": "#66707b",
-            "ember": "#6c7682",
-            "emberHover": "#57606b",
-            "emberGlow": "#9aa4b0",
-            "emberSoft": "#dfe4e8",
-            "vignette": "rgba(30, 36, 44, 0.06)",
+            "label": "银雾蓝图",
+            "paper": "#dce4ec",
+            "paperAlpha": "rgba(220, 228, 236, 1.0)",
+            "paperDeep": "#cfd8e2",
+            "paperCard": "#eef3f8",
+            "paperRaised": "#c5d0db",
+            "rule": "#c0cad4",
+            "border": "#8292a2",
+            "margin": "#96a4b2",
+            "ink": "#242b32",
+            "inkMuted": "#5c6a76",
+            "ember": "#45515e",
+            "emberHover": "#333d47",
+            "emberGlow": "#a5b3c0",
+            "emberSoft": "#d4dde6",
+            "vignette": "rgba(32, 42, 52, 0.06)",
         },
     },
     "accent": {
-        "plum": "#b8322a",
-        "leather": "#2a211c",
-        "leatherLight": "#3d2f28",
-        "brass": "#c9a46a",
-        "brassLight": "#dfc08a",
-        "onEmber": "#fffaf5",
-        "success": "#1f6b47",
-        "successBg": "#e3f4eb",
-        "danger": "#a82e1e",
-        "dangerBg": "#fceae6",
+        "plum": "#3c322d",
+        "leather": "#382f2b",
+        "leatherLight": "#4d413b",
+        "brass": "#b9945d",
+        "brassLight": "#d6b57e",
+        "onEmber": "#f9f1e2",
+        "success": "#48735d",
+        "successBg": "#e8f0ea",
+        "danger": "#9e4338",
+        "dangerBg": "#f5e4e0",
     },
     "evidence": {
-        "web": "#5b7a99",
-        "web_search": "#5b7a99",
-        "web_fetch": "#5b7a99",
-        "file": "#b08a5a",
-        "screen": "#4f8c86",
-        "attachment": "#d96b27",
-        "memory": "#8a5a8c",
-        "response": "#b8322a",
-        "tool": "#7c6855",
+        "web": "#687c8e",
+        "web_search": "#687c8e",
+        "web_fetch": "#687c8e",
+        "file": "#9f8864",
+        "screen": "#65857e",
+        "attachment": "#b29c78",
+        "memory": "#81728a",
+        "response": "#965851",
+        "tool": "#837c73",
     },
-    "radius": {"paper": 14, "slip": 10, "chip": 6, "seal": 999},
+    "radius": {"paper": 15, "slip": 10, "chip": 6, "seal": 999},
     "type": {"body": 15, "bubble": 16, "meta": 11, "margin": 11, "lineHeight": 1.75},
     "motion": {
         "instant": 90,
@@ -204,55 +206,42 @@ def get_palette(material: MaterialName | str = "daylight") -> Palette:
     acc = TOKENS.get("accent") or _DEFAULT_TOKENS["accent"]
     return Palette(
         name=normalized,
-        label=str(mat.get("label", "日间纸面")),
-        paper=str(mat.get("paper", "#faf5ee")),
-        paper_deep=str(mat.get("paperDeep", "#f2e8dc")),
-        paper_card=str(mat.get("paperCard", "#fffdf9")),
-        paper_raised=str(mat.get("paperRaised", "#ebe0d1")),
-        rule=str(mat.get("rule", "#e6d6c3")),
-        border=str(mat.get("border", "#cfb499")),
-        margin=str(mat.get("margin", "#e3a6a0")),
-        ink=str(mat.get("ink", "#2c1e16")),
-        ink_muted=str(mat.get("inkMuted", "#785f4e")),
-        ember=str(mat.get("ember", "#d96b27")),
-        ember_hover=str(mat.get("emberHover", "#c45918")),
-        ember_glow=str(mat.get("emberGlow", "#ffb36b")),
-        ember_soft=str(mat.get("emberSoft", "#fbe6d4")),
-        vignette=str(mat.get("vignette", "rgba(60, 30, 10, 0.0)")),
-        plum=str(acc.get("plum", "#b8322a")),
-        leather=str(acc.get("leather", "#2a211c")),
-        leather_light=str(acc.get("leatherLight", "#3d2f28")),
-        brass=str(acc.get("brass", "#c9a46a")),
-        brass_light=str(acc.get("brassLight", "#dfc08a")),
-        on_ember=str(acc.get("onEmber", "#fffaf5")),
-        success=str(acc.get("success", "#1f6b47")),
-        success_bg=str(acc.get("successBg", "#e3f4eb")),
-        danger=str(acc.get("danger", "#a82e1e")),
-        danger_bg=str(acc.get("dangerBg", "#fceae6")),
+        label=str(mat.get("label", "暖阳瓷金")),
+        paper=str(mat.get("paper", "#efe3cf")),
+        paper_deep=str(mat.get("paperDeep", "#e2d2ba")),
+        paper_card=str(mat.get("paperCard", "#f7efe1")),
+        paper_raised=str(mat.get("paperRaised", "#dcc9ae")),
+        rule=str(mat.get("rule", "#d5c0a3")),
+        border=str(mat.get("border", "#a4845e")),
+        margin=str(mat.get("margin", "#b87a6a")),
+        ink=str(mat.get("ink", "#2a201a")),
+        ink_muted=str(mat.get("inkMuted", "#6d5a4b")),
+        ember=str(mat.get("ember", "#3c322d")),
+        ember_hover=str(mat.get("emberHover", "#2a221e")),
+        ember_glow=str(mat.get("emberGlow", "#dbb574")),
+        ember_soft=str(mat.get("emberSoft", "#e7d8c2")),
+        vignette=str(mat.get("vignette", "rgba(46, 26, 20, 0.0)")),
+        plum=str(acc.get("plum", "#3c322d")),
+        leather=str(acc.get("leather", "#382f2b")),
+        leather_light=str(acc.get("leatherLight", "#4d413b")),
+        brass=str(acc.get("brass", "#b9945d")),
+        brass_light=str(acc.get("brassLight", "#d6b57e")),
+        on_ember=str(acc.get("onEmber", "#f9f1e2")),
+        success=str(acc.get("success", "#48735d")),
+        success_bg=str(acc.get("successBg", "#e8f0ea")),
+        danger=str(acc.get("danger", "#9e4338")),
+        danger_bg=str(acc.get("dangerBg", "#f5e4e0")),
     )
 
 
 def evidence_color(kind: str) -> str:
     ev = TOKENS.get("evidence") or _DEFAULT_TOKENS["evidence"]
     key = str(kind or "tool").strip().lower()
-    return str(ev.get(key) or ev.get("tool") or "#7c6855")
+    return str(ev.get(key) or ev.get("tool") or "#7c6e62")
 
 
 def evidence_icon(kind: str) -> str:
-    key = str(kind or "").strip().lower()
-    if key in {"web", "web_search", "web_fetch"}:
-        return "🌐"
-    if key == "file":
-        return "📄"
-    if key == "screen":
-        return "🖥"
-    if key == "attachment":
-        return "📎"
-    if key == "memory":
-        return "🔖"
-    if key == "response":
-        return "✂"
-    return "◈"
+    return ""
 
 
 def rich_text_style(
@@ -270,13 +259,15 @@ def rich_text_style(
         surface = surface_or_material
         mat_name = material
     pal = get_palette(mat_name)
-    code_bg = "#22" + pal.ember.lstrip("#")
-    rule_col = "#73" + pal.ember.lstrip("#")
+    # Warm toasted-caramel tea wash for code blocks (zero cold cement-grey glare!)
+    code_bg = "#1e825934" if mat_name != "carbon" else "#18485868"
+    rule_col = "#56" + pal.brass.lstrip("#")
+    accent_col = "#845d3b" if mat_name != "carbon" else pal.ember
     if surface == "history":
         return RichTextStyle(
             pixel_size=pixel_size if pixel_size is not None else 12,
             color=pal.ink,
-            accent=pal.ember,
+            accent=accent_col,
             code_background=code_bg,
             rule_color=rule_col,
             center=False if center is None else bool(center),
@@ -285,7 +276,7 @@ def rich_text_style(
     return RichTextStyle(
         pixel_size=pixel_size if pixel_size is not None else 16,
         color=pal.ink,
-        accent=pal.ember,
+        accent=accent_col,
         code_background=code_bg,
         rule_color=rule_col,
         center=True if center is None else bool(center),
@@ -296,9 +287,21 @@ def rich_text_style(
 def qss(component: str, material: MaterialName | str = "daylight") -> str:
     p = get_palette(material)
     radii = TOKENS.get("radius") or _DEFAULT_TOKENS["radius"]
-    r_paper = int(radii.get("paper", 14))
+    r_paper = int(radii.get("paper", 15))
     r_slip = int(radii.get("slip", 10))
     r_chip = int(radii.get("chip", 6))
+
+    carbon = p.name == "carbon"
+    hover_wash = "rgba(255, 255, 255, 0.45)" if carbon else "rgba(255, 249, 236, 0.56)"
+    panel_bg = (
+        "#dce4ec"
+        if carbon
+        else ("#e7d4b8" if p.name == "lamplit" else "#ebdecc")
+    )
+    panel_border = "rgba(130, 148, 166, 0.82)" if carbon else "rgba(174, 140, 102, 0.84)"
+    card_bg = "#ebf0f5" if carbon else "#f4ebdd"
+    card_user_bg = "#e3ebf2" if carbon else "#ece0ce"
+    card_border = "rgba(142, 158, 174, 0.40)" if carbon else "rgba(172, 142, 104, 0.42)"
 
     if component == "bubble_text":
         return f"""
@@ -312,16 +315,16 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QScrollBar:vertical {{
             background: transparent;
-            width: 5px;
+            width: 4px;
             margin: 0;
         }}
         QScrollBar::handle:vertical {{
-            background: {p.border};
-            min-height: 18px;
+            background: rgba(158, 132, 98, 0.50);
+            min-height: 20px;
             border-radius: 2px;
         }}
         QScrollBar::handle:vertical:hover {{
-            background: {p.ember};
+            background: {p.brass};
         }}
         QScrollBar::add-line:vertical,
         QScrollBar::sub-line:vertical,
@@ -333,86 +336,96 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         """
 
     if component == "status_strip":
-        mode_bg = p.plum if p.name == "lamplit" else p.paper_card
-        mode_fg = p.on_ember if p.name == "lamplit" else p.ink_muted
-        mode_border = p.brass if p.name == "lamplit" else p.border
         return f"""
         QFrame#turnStatusStrip {{
             background: transparent;
             border: none;
         }}
         QLabel#stageIconLabel {{
-            color: {p.ember};
+            color: {p.ink};
             font-size: 11px;
-            font-weight: 700;
-            padding-left: 1px;
+            font-weight: 400;
+            padding: 0;
         }}
         QLabel#stageLabel {{
             color: {p.ink};
             font-size: 11px;
-            font-weight: 600;
+            font-weight: 400;
             padding-left: 2px;
         }}
         QLabel#idleHintLabel {{
             color: {p.ink_muted};
             font-size: 11px;
-            font-weight: 500;
+            font-weight: 400;
             padding-left: 2px;
         }}
-        QLabel#modeLabel {{
+        QLabel#turnMetadata, QLabel#modeLabel {{
+            color: {p.ink};
             background: transparent;
             border: none;
+            font-size: 11px;
+            font-weight: 400;
+            padding-left: 2px;
         }}
         QLabel#elapsedLabel {{
+            color: {p.ink};
             background: transparent;
             border: none;
         }}
         QPushButton#evidenceChip {{
-            color: {p.ink};
-            background: {p.ember_soft};
-            border: 1px solid {p.border};
-            border-left: 3px solid {p.ember};
-            border-radius: {r_chip}px;
-            padding: 2px 8px;
-            font-size: 10px;
-            font-weight: 600;
+            color: {p.ink_muted};
+            background: transparent;
+            border: none;
+            border-radius: 4px;
+            padding: 1px 4px;
+            font-size: 11px;
+            font-weight: 400;
         }}
         QPushButton#evidenceChip:hover {{
-            background: {p.paper_raised};
-            border-color: {p.ember};
+            color: {p.ink};
+            background: {hover_wash};
+        }}
+        QPushButton#evidenceOverflow {{
+            color: {p.ink};
+            background: transparent;
+            border: none;
+            border-radius: 4px;
+            padding: 1px 5px;
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        QPushButton#evidenceOverflow:hover {{
+            background: {hover_wash};
         }}
         QPushButton#statusAction {{
             color: {p.ink_muted};
-            background: {p.paper_card};
-            border: 1px solid {p.border};
-            border-radius: 9px;
-            padding: 2px 8px;
-            font-size: 10px;
-            font-weight: 600;
+            background: transparent;
+            border: none;
+            border-radius: 6px;
+            padding: 2px 6px;
+            font-size: 11px;
+            font-weight: 400;
         }}
         QPushButton#statusAction:hover {{
             color: {p.ink};
-            background: {p.ember_soft};
-            border-color: {p.ember};
+            background: {hover_wash};
         }}
         QPushButton#stopButton {{
-            color: {p.danger};
-            background: {p.danger_bg};
-            border: 1px solid {p.margin};
-            border-radius: 9px;
-            padding: 2px 9px;
-            font-size: 10px;
-            font-weight: 600;
+            color: {p.ink};
+            background: transparent;
+            border: none;
+            border-radius: 6px;
+            padding: 2px 7px;
+            font-size: 11px;
+            font-weight: 500;
         }}
         QPushButton#stopButton:hover:enabled {{
-            color: {p.on_ember};
-            background: {p.danger};
-            border-color: {p.danger};
+            color: {p.danger};
+            background: {hover_wash};
         }}
         QPushButton#stopButton:disabled {{
             color: {p.ink_muted};
-            background: {p.paper_card};
-            border-color: {p.rule};
+            background: transparent;
         }}
         """
 
@@ -423,9 +436,9 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             border: none;
         }}
         QFrame#sessionBar QLabel {{
-            color: {p.ink};
-            font-size: 12px;
-            font-weight: 700;
+            color: {p.ink_muted};
+            font-size: 11px;
+            font-weight: 500;
         }}
         QFrame#sessionBar QPushButton {{
             background: transparent;
@@ -440,32 +453,37 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             border: none;
         }}
         QFrame#attachmentBar QPushButton {{
-            color: {p.ink};
-            background: {p.paper_card};
-            border: 1px solid {p.border};
-            border-left: 3px solid {p.brass};
-            border-radius: {r_chip}px;
-            padding: 3px 9px;
+            color: {p.ink_muted};
+            background: transparent;
+            border: none;
+            border-radius: 4px;
+            padding: 1px 4px;
             text-align: left;
             font-size: 11px;
-            font-weight: 600;
+            font-weight: 400;
         }}
         QFrame#attachmentBar QPushButton:hover {{
-            background: {p.ember_soft};
-            border-color: {p.ember};
+            color: {p.ink};
+            background: {hover_wash};
+        }}
+        QFrame#attachmentBar QPushButton#attachmentOverflowButton {{
+            color: {p.ink};
+            font-size: 12px;
+            font-weight: 600;
+            padding: 1px 5px;
         }}
         """
 
     if component == "composer":
         return f"""
         QFrame#composerFrame {{
-            background: {p.paper_card};
-            border: 1px solid {p.border};
-            border-radius: 12px;
+            background: transparent;
+            border: none;
+            border-radius: 11px;
         }}
         QFrame#composerFrame[dragActive="true"] {{
-            background: {p.ember_soft};
-            border: 1px dashed {p.ember};
+            background: rgba(252, 244, 228, 0.72);
+            border: 1px dashed {p.brass};
         }}
         QTextEdit#composerEntry {{
             color: {p.ink};
@@ -488,50 +506,67 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
     if component == "focus_panel":
         return f"""
         QFrame#focusCard {{
-            background: {p.paper};
-            border: 1px solid {p.border};
-            border-left: 5px solid {p.leather};
-            border-radius: {r_paper + 2}px;
+            background: {panel_bg};
+            border: 1px solid {panel_border};
+            border-radius: {r_paper}px;
         }}
         QPushButton#focusTab {{
             color: {p.ink_muted};
-            background: {p.paper_deep};
-            border: 1px solid {p.rule};
-            border-radius: {r_chip + 2}px;
-            padding: 7px 10px;
+            background: transparent;
+            border: none;
+            border-bottom: 2px solid transparent;
+            border-radius: 0px;
+            padding: 5px 6px;
             font-size: 12px;
-            font-weight: 600;
+            font-weight: 400;
         }}
         QPushButton#focusTab:hover {{
             color: {p.ink};
-            background: {p.paper_raised};
         }}
         QPushButton#focusTab[active="true"] {{
-            color: {p.on_ember};
-            background: {p.ember};
-            border-color: {p.ember_hover};
+            color: {p.ink};
+            font-weight: 600;
+            border-bottom: 2px solid {p.ink};
         }}
         QPushButton#panelAction, QPushButton#cardAction {{
-            color: {p.ink};
-            background: {p.paper_card};
-            border: 1px solid {p.border};
-            border-radius: {r_chip + 1}px;
-            padding: 5px 10px;
+            color: {p.ink_muted};
+            background: transparent;
+            border: none;
+            border-radius: {r_chip}px;
+            padding: 3px 7px;
             font-size: 11px;
-            font-weight: 600;
+            font-weight: 500;
         }}
         QPushButton#panelAction:hover, QPushButton#cardAction:hover {{
-            background: {p.ember_soft};
-            border-color: {p.ember};
+            color: {p.ink};
+            background: {hover_wash};
         }}
         QLabel#pageHint, QLabel#memoryStatus, QLabel#coreMemoryStatus, QLabel#workspaceDetached {{
             color: {p.ink_muted};
             font-size: 11px;
         }}
+        QLabel#fileTableTitle {{
+            color: {p.ink_muted};
+            font-size: 11px;
+            font-weight: 500;
+        }}
+        QFrame#fileRow {{
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid {card_border};
+        }}
+        QLabel#fileRowName {{
+            color: {p.ink};
+            font-size: 11.5px;
+        }}
+        QLabel#fileRowMeta {{
+            color: {p.ink_muted};
+            font-size: 10.5px;
+        }}
         QLineEdit#historySearchEdit {{
             color: {p.ink};
-            background: {p.paper_card};
-            border: 1px solid {p.border};
+            background: {card_bg};
+            border: 1px solid {card_border};
             border-radius: 8px;
             padding: 5px 10px;
             font-size: 11.5px;
@@ -539,8 +574,8 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             selection-background-color: {p.ember_soft};
         }}
         QLineEdit#historySearchEdit:focus {{
-            border: 1px solid {p.ember};
-            background: #ffffff;
+            border: 1px solid {p.brass};
+            background: {p.paper_card};
         }}
         QListWidget {{
             color: {p.ink};
@@ -550,30 +585,27 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QListWidget::item {{ background: transparent; border: none; padding: 3px 0; }}
         QFrame#turnCard {{
-            background: {p.paper_card};
-            border: 1px solid {p.rule};
-            border-left: 3px solid {p.ember};
-            border-radius: {r_slip + 1}px;
+            background: {card_bg};
+            border: 1px solid {card_border};
+            border-radius: {r_slip}px;
         }}
         QFrame#turnCard[role="user"] {{
-            background: {p.paper_deep};
-            border: 1px solid {p.border};
-            border-left: 3px solid {p.brass};
+            background: {card_user_bg};
+            border: 1px solid {card_border};
         }}
         QFrame#sourceCard {{
-            background: {p.paper_card};
-            border: 1px solid {p.border};
-            border-left: 4px solid {p.brass};
-            border-radius: {r_slip + 1}px;
+            background: {card_bg};
+            border: 1px solid {card_border};
+            border-radius: {r_slip}px;
         }}
         QLabel#turnMeta {{
             color: {p.ink_muted};
             font-size: 10px;
         }}
         QLabel#turnRole {{
-            color: {p.ember};
+            color: {p.ink};
             font-size: 11px;
-            font-weight: 700;
+            font-weight: 600;
         }}
         QLabel#turnText, QLabel#sourceText {{
             color: {p.ink};
@@ -581,10 +613,9 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QTextEdit#memoryEditor, QTextEdit#coreMemoryEditor {{
             color: {p.ink};
-            background: {p.paper_card};
-            border: 1px solid {p.border};
-            border-left: 4px solid {p.plum};
-            border-radius: {r_slip + 1}px;
+            background: {card_bg};
+            border: 1px solid {card_border};
+            border-radius: {r_slip}px;
             padding: 10px;
             font-size: 12px;
             selection-color: {p.ink};
@@ -592,16 +623,16 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QScrollBar:vertical {{
             background: transparent;
-            width: 8px;
+            width: 5px;
             margin: 3px 0;
         }}
         QScrollBar::handle:vertical {{
-            background: {p.border};
-            min-height: 25px;
-            border-radius: 4px;
+            background: rgba(158, 132, 98, 0.48);
+            min-height: 24px;
+            border-radius: 2.5px;
         }}
         QScrollBar::handle:vertical:hover {{
-            background: {p.ember};
+            background: {p.brass};
         }}
         QScrollBar::add-line, QScrollBar::sub-line,
         QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; height: 0; }}
@@ -610,91 +641,91 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
     if component == "workspace":
         return f"""
         QWidget#workspaceWindow {{
-            background: {p.leather};
-            border: 1px solid {p.brass};
+            background: {panel_bg};
+            border: 1px solid {panel_border};
             border-radius: 12px;
         }}
         QLabel#workspaceEyebrow {{
-            color: {p.brass};
+            color: {p.ink_muted};
             font-size: 10px;
-            font-weight: 700;
-            letter-spacing: 1px;
+            font-weight: 600;
+            letter-spacing: 0.8px;
         }}
         QLabel#workspaceTitle {{
-            color: {p.on_ember};
-            font-size: 16px;
-            font-weight: 700;
+            color: {p.ink};
+            font-size: 14px;
+            font-weight: 600;
         }}
         QLabel#languageBadge {{
-            color: {p.leather};
-            background: {p.brass};
-            border: 1px solid {p.brass_light};
-            border-radius: {r_chip + 2}px;
-            padding: 4px 10px;
+            color: {p.ink_muted};
+            background: rgba(60, 48, 38, 0.08);
+            border: none;
+            border-radius: {r_chip}px;
+            padding: 2px 8px;
             font-size: 11px;
-            font-weight: 700;
+            font-weight: 500;
         }}
         QLabel#workspaceStatus {{
-            color: {p.rule};
+            color: {p.ink_muted};
             font-size: 11px;
         }}
         QPlainTextEdit#workspaceEditor {{
-            color: {p.on_ember};
-            background: {p.leather_light};
-            border: 1px solid {p.brass};
-            border-radius: {r_slip + 2}px;
-            padding: 12px;
-            selection-color: {p.leather};
-            selection-background-color: {p.ember_glow};
+            color: {p.ink};
+            background: {card_bg};
+            border: 1px solid {card_border};
+            border-radius: {r_slip}px;
+            padding: 10px;
+            selection-color: {p.ink};
+            selection-background-color: {p.ember_soft};
         }}
         QPushButton {{
-            color: {p.on_ember};
-            background: {p.leather_light};
-            border: 1px solid {p.brass};
-            border-radius: {r_chip + 2}px;
-            padding: 6px 13px;
-            font-size: 12px;
-            font-weight: 600;
+            color: {p.ink_muted};
+            background: transparent;
+            border: none;
+            border-radius: {r_chip}px;
+            padding: 4px 10px;
+            font-size: 11.5px;
+            font-weight: 500;
         }}
         QPushButton:hover {{
-            background: {p.ember};
-            border-color: {p.brass_light};
-        }}
-        QPushButton:pressed {{
-            background: {p.ember_hover};
+            color: {p.ink};
+            background: {hover_wash};
         }}
         QPushButton#copyButton {{
-            color: {p.leather};
-            background: {p.brass};
-            border-color: {p.brass_light};
-            font-weight: 700;
+            padding: 0;
+            color: {p.ink};
+            background: {card_bg};
+            border: 1px solid {card_border};
+            font-weight: 600;
         }}
         QPushButton#copyButton:hover {{
-            background: {p.brass_light};
+            background: {p.paper_card};
         }}
         QPushButton#clearButton {{
-            color: {p.margin};
-            border-color: {p.margin};
+            color: {p.ink_muted};
+        }}
+        QPushButton#clearButton:hover {{
+            color: {p.danger};
         }}
         QScrollBar:vertical {{
             background: transparent;
-            width: 10px;
-            margin: 5px 2px 5px 0;
+            width: 6px;
+            margin: 4px 1px;
         }}
         QScrollBar::handle:vertical {{
-            background: {p.brass};
-            min-height: 28px;
-            border-radius: 4px;
+            background: rgba(158, 132, 98, 0.48);
+            min-height: 24px;
+            border-radius: 3px;
         }}
         QScrollBar:horizontal {{
             background: transparent;
-            height: 10px;
-            margin: 0 5px 2px 5px;
+            height: 6px;
+            margin: 1px 4px;
         }}
         QScrollBar::handle:horizontal {{
-            background: {p.brass};
-            min-width: 28px;
-            border-radius: 4px;
+            background: rgba(158, 132, 98, 0.48);
+            min-width: 24px;
+            border-radius: 3px;
         }}
         QScrollBar::add-line,
         QScrollBar::sub-line,
@@ -723,7 +754,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             selection-background-color: {p.ember_soft};
         }}
         QLineEdit:focus {{
-            border: 2px solid {p.ember};
+            border: 1.5px solid {p.ink};
         }}
         QPushButton {{
             color: {p.ink};
@@ -732,37 +763,35 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             border-radius: {r_chip + 2}px;
             padding: 6px 13px;
             font-size: 13px;
-            font-weight: 600;
+            font-weight: 500;
         }}
         QPushButton:hover {{
-            background: {p.ember_soft};
-            border-color: {p.ember};
+            background: {p.paper_card};
+            border-color: {p.ink};
         }}
         """
 
     if component == "context_panel":
         return f"""
         QWidget#panelCard {{
-            background: {p.paper};
-            border: 1px solid {p.border};
-            border-top: 3px solid {p.ember};
+            background: {panel_bg};
+            border: 1px solid {panel_border};
             border-radius: {r_paper}px;
         }}
         QLabel#statusLabel {{
             color: {p.ink};
-            background: {p.ember_soft};
-            border: 1px solid {p.border};
-            border-radius: {r_chip + 1}px;
-            font-weight: 700;
+            background: transparent;
+            border: none;
+            font-weight: 600;
             font-size: 12px;
-            padding: 5px 8px;
+            padding: 4px 8px;
         }}
         QFrame#panelSeparator {{
-            background: {p.rule};
+            background: {card_border};
             max-height: 1px;
             min-height: 1px;
             border: none;
-            margin: 4px 2px;
+            margin: 4px 4px;
         }}
         QPushButton {{
             color: {p.ink};
@@ -772,10 +801,10 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             padding: 7px 11px;
             border-radius: {r_chip + 1}px;
             font-size: 13px;
-            font-weight: 500;
+            font-weight: 400;
         }}
         QPushButton:hover:enabled {{
-            background: {p.ember_soft};
+            background: {hover_wash};
             color: {p.ink};
         }}
         QPushButton:disabled {{
@@ -783,7 +812,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QPushButton#exitButton {{
             color: {p.danger};
-            font-weight: 600;
+            font-weight: 500;
         }}
         QPushButton#exitButton:hover {{
             background: {p.danger_bg};

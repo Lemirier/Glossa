@@ -11,7 +11,7 @@ from privacy import redact_sensitive_text
 
 
 BASE_DIR = Path(__file__).resolve().parent
-# Deliberately outside the model-writable workspace configured in config/workspace.json:
+# Deliberately outside the user-designated project workspace:
 # Glossa's own tools must not be able to edit or trash her memory files.
 DATA_DIR = DEFAULT_DATA_DIR
 HISTORY_NAME = "chat_history.jsonl"

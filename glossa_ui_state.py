@@ -14,6 +14,38 @@ class UiState(str, Enum):
     FOCUS = "focus"
 
 
+@dataclass(slots=True)
+class DesktopTurn:
+    request_id: str | None = None
+    started_at: float | None = None
+    draft: dict | None = None
+    busy: bool = False
+    body: str = ""
+    stage: str = ""
+    stop_pending: bool = False
+    finished: bool = False
+
+    def request_stop(self) -> bool:
+        if not self.busy or not self.request_id or self.stop_pending:
+            return False
+        self.stop_pending = True
+        return True
+
+    def finish(self, data: dict, delivery: str) -> dict | None:
+        """Resolve the final body once and transfer ownership of the sent draft."""
+        error = data.get("error")
+        if error != "request_cancelled" and not (self.body and self.stop_pending and delivery != "completed"):
+            self.body = str(data.get("reply") or "刚才的响应没有完整回来，请再说一次。")
+        self.busy = self.stop_pending = False
+        self.started_at = self.request_id = None
+        self.finished = True
+        self.stage = ""
+        original, self.draft = self.draft, None
+        if delivery != "completed" or error in {"request_cancelled", "attachment_validation_failed"}:
+            return original
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class OverlayLayout:
     side: str

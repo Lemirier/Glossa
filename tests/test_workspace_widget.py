@@ -41,7 +41,9 @@ class WorkspaceWidgetTests(unittest.TestCase):
         self.assertEqual(self.workspace.language_label.text(), "Python")
         self.assertEqual(self.workspace.editor.toPlainText(), code)
 
-        self.workspace.copy_content()
+        self.assertFalse(self.workspace.copy_button.icon().isNull())
+        self.assertLess(self.workspace.copy_button.y(), self.workspace.editor.y())
+        self.workspace.copy_button.click()
         self.assertEqual(QApplication.clipboard().text(), code)
 
     def test_empty_or_non_code_payload_does_not_replace_content(self):

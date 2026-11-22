@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any, Callable, Iterable
 import requests
 
 from app_logging import get_logger
+from chat_modes import MODE_CYCLE, MODE_EFFORTS, normalize_mode
+from llama_runtime import local_inference
 from cancellation import (
     CancellationToken,
     RequestCancelled,
@@ -23,7 +26,7 @@ from cancellation import (
     raise_if_cancelled,
 )
 from privacy import redact_sensitive_text
-from usage_tracking import report_metrics, usage_call
+from usage_tracking import current_live_output, report_metrics, usage_call
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -63,6 +66,18 @@ VALID_TOOL_NAMES = {
     "workspace_move",
     "workspace_delete",
 }
+# Read-only calls may share one model step. A mutation stays alone.
+PARALLEL_READ_TOOLS = frozenset({
+    "screen_context",
+    "file_search",
+    "file_read",
+    "directory_list",
+    "web_search",
+    "web_fetch",
+    "workspace_list",
+    "workspace_read",
+})
+MAX_PARALLEL_TOOL_CALLS = 4
 VALID_WORKSPACE_KINDS = {"none", "code"}
 MAX_WORKSPACE_CHARS = 60000
 MAX_WORKSPACE_TITLE_CHARS = 80
@@ -91,8 +106,10 @@ MODEL_RESPONSE_SCHEMA = {
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
                 "seconds": {"type": "integer", "minimum": 1, "maximum": 10},
                 "analyze": {"type": "boolean"},
+                "latest_file": {"type": "boolean"},
+                "file_pattern": {"type": "string"},
                 "force_refresh": {"type": "boolean"},
-                "area": {"type": "string", "enum": ["root", "code", "project", "designated"]},
+                "area": {"type": "string", "enum": ["designated"]},
                 "destination": {"type": "string"},
                 "content": {"type": "string"},
                 "overwrite": {"type": "boolean"},
@@ -175,8 +192,16 @@ def _ollama_function_tool(
 
 _AREA_PROPERTY = {
     "type": "string",
-    "enum": ["root", "code", "project", "designated"],
-    "description": "root、code、project 是专属工作区；designated 是用户指定的文件夹（开启指定工作区时默认使用 designated）",
+    "enum": ["designated"],
+    "description": "所有项目文件都在用户指定的文件夹内，路径相对此文件夹。",
+}
+_FILE_PATTERN_PROPERTY = {
+    "type": "string",
+    "description": "按本层文件名过滤后再排序，例如用户说 Python 文件时传 *.py。忽略大小写。",
+}
+_LATEST_FILE_PROPERTY = {
+    "type": "boolean",
+    "description": "读取目录内最近修改的一个文件时设为 true，path 传目录本身。按实际修改时间选择并打开本层文件。",
 }
 OLLAMA_CHAT_TOOLS = [
     _ollama_function_tool(
@@ -195,20 +220,20 @@ OLLAMA_CHAT_TOOLS = [
         "由你自主判断是否调用。在电脑中定位已存在的文件或文件夹；不能用于创建新文件。",
         {
             "query": {"type": "string"},
-            "scope": {"type": "string", "description": "可选盘符或目录范围"},
+            "scope": {"type": "string", "description": "搜索的完整目录路径、指定工作区、盘符或 all。用户给出目录时传原路径。"},
         },
         ["query"],
     ),
     _ollama_function_tool(
         "file_read",
         "由你自主判断是否调用。需要查看本机文件内容，或追问上下文中的路径时，传入完整路径只读读取。目录也可以调用，程序会列出该层和下一层文件。没调用就不要声称没有文件权限。敏感凭据路径会被拒绝。",
-        {"path": {"type": "string"}, "analyze": {"type": "boolean"}},
+        {"path": {"type": "string"}, "analyze": {"type": "boolean"}, "latest_file": _LATEST_FILE_PROPERTY, "file_pattern": _FILE_PATTERN_PROPERTY},
         ["path"],
     ),
     _ollama_function_tool(
         "directory_list",
         "由你自主判断是否调用。需要查看目录里有哪些文件时，传入完整路径。结果包含该层和下一层文件名；更深层可再对子目录调用。没调用就不要声称没有文件权限。",
-        {"path": {"type": "string"}, "analyze": {"type": "boolean"}},
+        {"path": {"type": "string"}, "analyze": {"type": "boolean"}, "file_pattern": _FILE_PATTERN_PROPERTY},
         ["path"],
     ),
     _ollama_function_tool(
@@ -229,7 +254,7 @@ OLLAMA_CHAT_TOOLS = [
     _ollama_function_tool(
         "workspace_list",
         "由你自主判断是否调用。列出工作区目录。操作用户指定的文件夹时把 area 设为 designated。",
-        {"area": _AREA_PROPERTY, "path": {"type": "string"}},
+        {"area": _AREA_PROPERTY, "path": {"type": "string"}, "file_pattern": _FILE_PATTERN_PROPERTY},
     ),
     _ollama_function_tool(
         "workspace_read",
@@ -238,6 +263,8 @@ OLLAMA_CHAT_TOOLS = [
             "area": _AREA_PROPERTY,
             "path": {"type": "string"},
             "analyze": {"type": "boolean"},
+            "latest_file": _LATEST_FILE_PROPERTY,
+            "file_pattern": _FILE_PATTERN_PROPERTY,
         },
         ["path"],
     ),
@@ -304,8 +331,18 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, utf8_estimate, dense_ascii_estimate)
 
 
-def estimate_message_tokens(message: dict[str, str]) -> int:
-    return MESSAGE_OVERHEAD_TOKENS + estimate_text_tokens(str(message.get("content", "")))
+def estimate_message_tokens(message: dict[str, Any]) -> int:
+    parts = [str(message.get("content") or "")]
+    tool_name = message.get("tool_name")
+    if tool_name:
+        parts.append(str(tool_name))
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        try:
+            parts.append(json.dumps(tool_calls, ensure_ascii=False, sort_keys=True, default=str))
+        except (TypeError, ValueError):
+            parts.append(str(tool_calls))
+    return MESSAGE_OVERHEAD_TOKENS + estimate_text_tokens("\n".join(part for part in parts if part))
 
 
 def estimate_messages_tokens(messages: Iterable[dict[str, str]]) -> int:
@@ -738,6 +775,7 @@ def post_stream_with_cancellation(
     payload: dict[str, Any],
     timeout: tuple[float, float],
     cancellation_token: CancellationToken | None = None,
+    headers: dict[str, str] | None = None,
 ) -> requests.Response:
     """Open a streamed response without pinning the request worker on headers.
 
@@ -754,8 +792,21 @@ def post_stream_with_cancellation(
     """
 
     token = cancellation_token or current_cancellation_token()
+    count_tokens = current_live_output() is not None and headers is None
+    request_options = {"headers": headers} if headers else {}
+
+    def open_stream():
+        if count_tokens:
+            response = requests.post(url, json={**payload, "logprobs": True}, stream=True, timeout=timeout)
+            if response.status_code not in (400, 422, 500, 501) or "logprob" not in response.text.lower():
+                return response
+            _close_provider_response(response)
+            if token is not None:
+                token.raise_if_cancelled("provider_token_counts_unavailable")
+        return requests.post(url, json=payload, stream=True, timeout=timeout, **request_options)
+
     if token is None:
-        return requests.post(url, json=payload, stream=True, timeout=timeout)
+        return open_stream()
 
     outcomes: Queue[tuple[str, Any]] = Queue(maxsize=1)
     ownership_lock = Lock()
@@ -765,7 +816,7 @@ def post_stream_with_cancellation(
         try:
             outcome: tuple[str, Any] = (
                 "response",
-                requests.post(url, json=payload, stream=True, timeout=timeout),
+                open_stream(),
             )
         except BaseException as exc:
             outcome = ("error", exc)
@@ -813,10 +864,114 @@ def post_stream_with_cancellation(
         raise
 
 
+def _merge_stream_calls(collected: list[dict], incoming: list) -> None:
+    if any(not isinstance(call, dict) for call in incoming):
+        raise ModelRouterError("Invalid streamed tool call", code="provider_invalid_tool_call")
+    # Providers can send a cumulative snapshot or a delta. Keep repeated
+    # calls within one batch intact for the normal mutation/batch validator.
+    if incoming == collected[:len(incoming)]:
+        return
+    overlap = min(len(collected), len(incoming))
+    while overlap and collected[-overlap:] != incoming[:overlap]:
+        overlap -= 1
+    for call in incoming[overlap:]:
+        call_id = call.get("id")
+        previous = next((item for item in collected if call_id and item.get("id") == call_id), None)
+        if previous is not None:
+            if previous != call:
+                raise ModelRouterError("Conflicting streamed tool call ID", code="provider_invalid_tool_call")
+            continue
+        collected.append(call)
+        if len(collected) > MAX_PARALLEL_TOOL_CALLS:
+            raise ModelRouterError("Too many streamed tool calls", code="provider_invalid_tool_call")
+
+
+def llama_chat_messages(messages: list[dict]) -> list[dict]:
+    """Translate Glossa's tool transcript to llama.cpp's OpenAI wire format."""
+    wire = []
+    pending: dict[str, list[str]] = {}
+    for index, message in enumerate(messages):
+        item = dict(message)
+        if item["role"] != "tool":
+            pending.clear()
+        if item["role"] == "assistant" and item.get("tool_calls"):
+            calls = []
+            for pos, call in enumerate(item["tool_calls"]):
+                function = dict(call["function"])
+                arguments = function.get("arguments", {})
+                if not isinstance(arguments, str):
+                    function["arguments"] = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+                call_id = call.get("id") or f"call_glossa_{index}_{pos}"
+                pending.setdefault(function["name"], []).append(call_id)
+                calls.append({**call, "id": call_id, "type": "function", "function": function})
+            item["tool_calls"] = calls
+        elif item["role"] == "tool":
+            call_id = item.get("tool_call_id")
+            name = item.pop("tool_name", None) or item.get("name")
+            if call_id and not name:
+                name = next((key for key, ids in pending.items() if call_id in ids), None)
+            if name:
+                item["name"] = name
+                ids = pending.get(name, [])
+                if not call_id and ids:
+                    item["tool_call_id"] = ids.pop(0)
+                elif call_id in ids:
+                    ids.remove(call_id)
+        wire.append(item)
+    return wire
+
+
+def llama_chat_events(lines):
+    """Merge OpenAI SSE tool argument fragments before any tool can execute."""
+    calls = {}
+    metrics = {}
+    finish = None
+    for raw in lines:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        if not raw or not raw.startswith("data:"):
+            continue
+        data = raw[5:].strip()
+        if data == "[DONE]":
+            if finish:
+                yield {"done": True, "done_reason": finish, "message": {"tool_calls": list(calls.values())}, **metrics}
+            return
+        try:
+            frame = json.loads(data)
+        except ValueError as exc:
+            raise ModelRouterError("Invalid llama.cpp stream event", code="provider_invalid_stream") from exc
+        if not isinstance(frame, dict):
+            raise ModelRouterError("Invalid llama.cpp stream event", code="provider_invalid_stream")
+        if frame.get("error"):
+            yield {"error": frame["error"]}
+            return
+        usage = frame.get("usage") or {}
+        if usage:
+            metrics.update(prompt_eval_count=usage.get("prompt_tokens"), eval_count=usage.get("completion_tokens"))
+        timings = frame.get("timings") or {}
+        if "predicted_ms" in timings:
+            metrics["eval_duration"] = round(timings["predicted_ms"] * 1_000_000)
+        for choice in frame.get("choices", ()):
+            finish = choice.get("finish_reason") or finish
+            delta = choice.get("delta") or {}
+            for fragment in delta.get("tool_calls") or ():
+                index = fragment.get("index", 0)
+                if type(index) is not int or not 0 <= index < MAX_PARALLEL_TOOL_CALLS:
+                    raise ModelRouterError("Invalid tool index", code="provider_invalid_tool_call")
+                call = calls.setdefault(index, {"function": {"name": "", "arguments": ""}})
+                if fragment.get("id"):
+                    call["id"] = fragment["id"]
+                for key in ("name", "arguments"):
+                    call["function"][key] += (fragment.get("function") or {}).get(key) or ""
+            yield {"message": {"content": delta.get("content"),
+                               "thinking": bool(delta.get("reasoning_content") or delta.get("tool_calls"))}}
+
+
 def collect_ollama_stream(
     response: requests.Response,
     content_callback: ProviderContentCallback | None = None,
     cancellation_token: CancellationToken | None = None,
+    *, llama_cpp: bool = False,
 ) -> ProviderStreamResult:
     """Collect one Ollama NDJSON chat stream without discarding length-limited output."""
     token = cancellation_token or current_cancellation_token()
@@ -824,8 +979,9 @@ def collect_ollama_stream(
     saw_event = False
     completed = False
     done_reason = ""
-    latest_tool_calls: tuple[dict[str, Any], ...] = ()
+    tool_calls: list[dict] = []
     thinking_filter = _InlineThinkingFilter()
+    progress = current_live_output()
     close_lock = Lock()
     response_closed = False
 
@@ -850,7 +1006,8 @@ def collect_ollama_stream(
         if token is not None:
             token.raise_if_cancelled("provider_stream_start")
 
-        for raw_line in response.iter_lines(decode_unicode=True):
+        lines = response.iter_lines(decode_unicode=False)
+        for raw_line in llama_chat_events(lines) if llama_cpp else lines:
             if token is not None:
                 token.raise_if_cancelled("provider_stream_read")
             if not raw_line:
@@ -858,7 +1015,7 @@ def collect_ollama_stream(
             if isinstance(raw_line, bytes):
                 raw_line = raw_line.decode("utf-8")
             try:
-                event = json.loads(raw_line)
+                event = raw_line if llama_cpp else json.loads(raw_line)
             except (TypeError, ValueError) as exc:
                 raise ModelRouterError(
                     "Provider returned an invalid JSON stream",
@@ -878,6 +1035,15 @@ def collect_ollama_stream(
                 )
 
             message = event.get("message")
+            if progress is not None:
+                count = event.get("eval_count")
+                if type(count) is int and count >= 0 and (event.get("done") or count > 0):
+                    if not event.get("done"):  # Final metrics are handled by report_metrics below.
+                        progress.update(count, cumulative=True)
+                elif isinstance(event.get("logprobs"), list) and event["logprobs"]:
+                    progress.update(len(event["logprobs"]))
+                elif isinstance(message, dict) and any(message.get(k) for k in ("thinking", "content", "tool_calls")):
+                    progress.update(1, estimated=True)
             if isinstance(message, dict):
                 # Qwen thinking is intentionally never copied into content,
                 # callbacks, logs or history. Ollama exposes it separately.
@@ -894,11 +1060,7 @@ def collect_ollama_stream(
                         token.raise_if_cancelled("provider_stream_token_delivered")
                 raw_tool_calls = message.get("tool_calls")
                 if isinstance(raw_tool_calls, list) and raw_tool_calls:
-                    normalized_calls = tuple(
-                        dict(item) for item in raw_tool_calls if isinstance(item, dict)
-                    )
-                    if normalized_calls:
-                        latest_tool_calls = normalized_calls
+                    _merge_stream_calls(tool_calls, raw_tool_calls)
 
             if event.get("done") is True:
                 report_metrics(event)
@@ -922,7 +1084,7 @@ def collect_ollama_stream(
             content="".join(chunks),
             done_reason=done_reason or "stop",
             truncated=done_reason == "length",
-            tool_calls=latest_tool_calls,
+            tool_calls=tuple(tool_calls),
         )
     except RequestCancelled:
         raise
@@ -1060,40 +1222,21 @@ def _provided_tool_parameter_schemas(
     return schemas
 
 
-def parse_native_tool_calls(
-    value: tuple[dict[str, Any], ...],
-    allowed_tools: Iterable[dict[str, Any]] | None = None,
-) -> ModelToolCall | None:
-    """Parse one native call, optionally enforcing this request's exact tools.
-
-    ``allowed_tools=None`` preserves the historical public helper behavior for
-    callers that only need syntax parsing.  The generation path always passes
-    its concrete list (including an empty list), making that list a hard
-    capability and argument-schema boundary.
-    """
-
-    if not value:
-        return None
-    if len(value) != 1:
-        raise ModelRouterError(
-            "Provider returned multiple tool calls; only one is allowed per step",
-            code="provider_invalid_tool_call",
-        )
-    raw_call = value[0]
+def _parse_one_native_tool_call(
+    raw_call: dict[str, Any],
+    parameter_schemas: dict[str, dict[str, Any]] | None,
+) -> ModelToolCall:
     function = raw_call.get("function")
     if not isinstance(function, dict):
         raise ModelRouterError("Provider returned an invalid tool call", code="provider_invalid_tool_call")
     name = str(function.get("name") or "").strip()
     if name not in VALID_TOOL_NAMES or name == "none":
         raise ModelRouterError("Provider selected an unknown tool", code="provider_invalid_tool_call")
-    parameter_schema = None
-    if allowed_tools is not None:
-        parameter_schema = _provided_tool_parameter_schemas(allowed_tools).get(name)
-        if parameter_schema is None:
-            raise ModelRouterError(
-                "Provider selected a tool that was not offered for this request",
-                code="provider_invalid_tool_call",
-            )
+    if parameter_schemas is not None and name not in parameter_schemas:
+        raise ModelRouterError(
+            "Provider selected a tool that was not offered for this request",
+            code="provider_invalid_tool_call",
+        )
     arguments = function.get("arguments")
     if isinstance(arguments, str):
         try:
@@ -1105,12 +1248,66 @@ def parse_native_tool_calls(
             ) from exc
     if not isinstance(arguments, dict):
         raise ModelRouterError("Provider returned invalid tool arguments", code="provider_invalid_tool_call")
+    parameter_schema = None if parameter_schemas is None else parameter_schemas.get(name)
     if parameter_schema is not None and not _matches_json_schema(arguments, parameter_schema):
         raise ModelRouterError(
             "Provider returned tool arguments that do not match the offered schema",
             code="provider_invalid_tool_call",
         )
     return ModelToolCall(name=name, arguments=dict(arguments))
+
+
+def parse_native_tool_call_list(
+    value: tuple[dict[str, Any], ...],
+    allowed_tools: Iterable[dict[str, Any]] | None = None,
+) -> tuple[ModelToolCall, ...]:
+    """Parse one step of native calls.
+
+    Zero calls is an ordinary answer. One call may be any offered tool.
+    Two to four calls are accepted only when every call is read-only.
+    A mutation combined with anything else, more than one mutation, or more
+    than four calls is rejected before anything runs.
+    """
+
+    if not value:
+        return ()
+    if len(value) > MAX_PARALLEL_TOOL_CALLS:
+        raise ModelRouterError(
+            "Provider returned more than 4 tool calls in one step",
+            code="provider_invalid_tool_call",
+        )
+    parameter_schemas = None
+    if allowed_tools is not None:
+        parameter_schemas = _provided_tool_parameter_schemas(allowed_tools)
+    calls = tuple(_parse_one_native_tool_call(raw_call, parameter_schemas) for raw_call in value)
+    if len(calls) > 1 and any(call.name not in PARALLEL_READ_TOOLS for call in calls):
+        raise ModelRouterError(
+            "Provider returned multiple tool calls; only read-only tools can run together",
+            code="provider_invalid_tool_call",
+        )
+    return calls
+
+
+def parse_native_tool_calls(
+    value: tuple[dict[str, Any], ...],
+    allowed_tools: Iterable[dict[str, Any]] | None = None,
+) -> ModelToolCall | None:
+    """Parse exactly one native call.
+
+    ``allowed_tools=None`` preserves the historical public helper behavior for
+    callers that only need syntax parsing.  Generation uses
+    ``parse_native_tool_call_list`` so a read-only batch can pass through.
+    """
+
+    calls = parse_native_tool_call_list(value, allowed_tools)
+    if not calls:
+        return None
+    if len(calls) != 1:
+        raise ModelRouterError(
+            "Provider returned multiple tool calls; only one is allowed per step",
+            code="provider_invalid_tool_call",
+        )
+    return calls[0]
 
 
 def classify_model_error(exc: Exception) -> str:
@@ -1168,6 +1365,7 @@ class ModelConfig:
     # Thinking level to use for this tier when a request is flagged as needing
     # reasoning (see effective_thinking).  False keeps the tier non-thinking.
     auto_thinking: bool | str = False
+    chat_instructions: str = ""
 
     @property
     def chat_url(self) -> str:
@@ -1225,20 +1423,69 @@ def budgeted_config(cfg: ModelConfig) -> ModelConfig:
     return replace(cfg, max_tokens=min(cfg.max_tokens, cap)) if cap else cfg
 
 
-def fit_messages_to_context(messages: list[dict[str, str]], cfg: ModelConfig) -> list[dict[str, str]]:
-    """Keep system/current messages and discard the oldest complete turns first."""
+def _protected_tail_start(messages: list[dict[str, Any]]) -> int:
+    """Index of the current user turn plus the tool exchange that follows it.
+
+    A trailing retry user message stays with the tool calls it comments on.
+    History before that index can be dropped. The exchange itself cannot be
+    split, or a tool result would be sent without its assistant tool_calls.
+    """
+
+    last_user = 0
+    for index, message in enumerate(messages):
+        if message.get("role") == "user":
+            last_user = index
+    if last_user > 0 and messages[last_user - 1].get("role") == "tool":
+        cursor = last_user - 1
+        while cursor > 0 and messages[cursor].get("role") in {"tool", "assistant"}:
+            cursor -= 1
+        if messages[cursor].get("role") == "user":
+            return cursor
+        return cursor + 1
+    return last_user
+
+
+def fit_messages_to_context(messages: list[dict[str, Any]], cfg: ModelConfig) -> list[dict[str, Any]]:
+    """Keep the current turn and discard the oldest complete turns first."""
     fitted = [dict(message) for message in messages]
     budget = input_token_budget(cfg)
 
     while len(fitted) > 2 and estimate_messages_tokens(fitted) > budget:
-        removable_end = min(3, len(fitted) - 1)
-        del fitted[1:removable_end]
+        protected = _protected_tail_start(fitted)
+        if protected <= 1:
+            break
+        end = 2
+        role = fitted[1].get("role")
+        if role == "assistant" and fitted[1].get("tool_calls"):
+            while end < protected and fitted[end].get("role") == "tool":
+                end += 1
+        elif role == "tool":
+            while end < protected and fitted[end].get("role") == "tool":
+                end += 1
+        elif role == "user" and end < protected and fitted[2].get("role") == "assistant":
+            end = 3
+            if fitted[2].get("tool_calls"):
+                while end < protected and fitted[end].get("role") == "tool":
+                    end += 1
+        end = min(end, protected)
+        if end <= 1:
+            break
+        del fitted[1:end]
 
     if fitted and estimate_messages_tokens(fitted) > budget:
-        fixed_tokens = estimate_messages_tokens(fitted[:-1])
+        target = len(fitted) - 1
+        last_tokens = estimate_text_tokens(str(fitted[target].get("content") or ""))
+        protected = _protected_tail_start(fitted)
+        if last_tokens <= MESSAGE_OVERHEAD_TOKENS and protected < target:
+            target = max(
+                range(protected, len(fitted)),
+                key=lambda index: estimate_text_tokens(str(fitted[index].get("content") or "")),
+            )
+        others = fitted[:target] + fitted[target + 1 :]
+        fixed_tokens = estimate_messages_tokens(others)
         content_budget = max(1, budget - fixed_tokens - MESSAGE_OVERHEAD_TOKENS)
-        fitted[-1]["content"] = trim_text_to_token_budget(
-            str(fitted[-1].get("content", "")),
+        fitted[target]["content"] = trim_text_to_token_budget(
+            str(fitted[target].get("content") or ""),
             content_budget,
         )
 
@@ -1325,6 +1572,7 @@ class ModelOutput:
     duration_ms: int = DEFAULT_DURATION_MS
     tool_name: str = "none"
     tool_args: dict[str, Any] | None = None
+    tool_calls: list[dict[str, Any]] | None = None
     mode: str = "normal"
     model_tier: str = ""
     model_name: str = ""
@@ -1333,11 +1581,17 @@ class ModelOutput:
     raw_text: str = ""
     latency_ms: int = 0
     attempts: list[dict[str, str]] | None = None
-    workspace: dict[str, str] | None = None
+    workspace: dict[str, Any] | None = None
     truncated: bool = False
     truncation_reason: str | None = None
 
     def to_response(self) -> dict[str, Any]:
+        workspace = normalize_workspace(self.workspace)
+        if workspace["kind"] == "code" and self.workspace:
+            # Provider parsing strips these fields. Only the local save operation sets them.
+            for key in ("saved", "saved_path", "saved_paths", "save_error"):
+                if key in self.workspace:
+                    workspace[key] = self.workspace[key]
         return {
             "text": self.text,
             "emotion": self.emotion,
@@ -1355,7 +1609,7 @@ class ModelOutput:
             "raw_len": len(self.raw_text),
             "model_latency_ms": self.latency_ms,
             "model_attempts": self.attempts or [],
-            "workspace": normalize_workspace(self.workspace),
+            "workspace": workspace,
             "truncated": self.truncated,
             "truncation_reason": self.truncation_reason,
         }
@@ -1470,17 +1724,19 @@ def parse_native_model_content(
 ) -> dict[str, Any]:
     """Convert native Ollama content/tool fields to the stable Glossa envelope."""
 
-    tool_call = None
+    tool_calls: tuple[ModelToolCall, ...] = ()
     if not provider_result.truncated:
-        tool_call = parse_native_tool_calls(provider_result.tool_calls, allowed_tools)
+        tool_calls = parse_native_tool_call_list(provider_result.tool_calls, allowed_tools)
+    first = tool_calls[0] if tool_calls else None
     return {
         "text": normalize_text(provider_result.content),
         "emotion": "idle",
         "action": DEFAULT_ACTION,
         "intensity": DEFAULT_INTENSITY,
         "duration_ms": DEFAULT_DURATION_MS,
-        "tool_name": tool_call.name if tool_call else "none",
-        "tool_args": tool_call.arguments if tool_call else {},
+        "tool_name": first.name if first else "none",
+        "tool_args": first.arguments if first else {},
+        "tool_calls": [{"name": call.name, "arguments": call.arguments} for call in tool_calls],
         "workspace": empty_workspace(),
     }
 
@@ -1623,6 +1879,19 @@ def parse_truncated_model_content(raw_text: str, normalize_text) -> dict[str, An
     }
 
 
+def _inkling_chat_instructions(provider: str, model_name: str) -> str:
+    if provider != "llamacpp" or not re.fullmatch(r"Inkling-2-Mini(?:[-:].+)?", model_name, re.I):
+        return ""
+    try:
+        directory = CONFIG_PATH.parent
+        core = (directory / "inkling_core.md").read_text(encoding="utf-8-sig").strip()
+        reply = (directory / "inkling_reply.md").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
+        LOGGER.warning("inkling_profile_unavailable reason=%s", type(exc).__name__)
+        return ""
+    return "\n\n".join(part for part in (core, reply) if part)
+
+
 def load_model_settings(path: Path = CONFIG_PATH) -> tuple[dict[str, ModelConfig], str, str, list[str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     models = data.get("models", {})
@@ -1648,6 +1917,7 @@ def load_model_settings(path: Path = CONFIG_PATH) -> tuple[dict[str, ModelConfig
             top_k=int(cfg.get("top_k", 20)),
             presence_penalty=None if presence_penalty is None else float(presence_penalty),
             auto_thinking=auto_thinking,
+            chat_instructions=_inkling_chat_instructions(str(cfg["provider"]), str(cfg["model_name"])),
         )
 
     default_mode = str(data.get("default_mode") or data.get("default_tier") or "medium")
@@ -1683,6 +1953,8 @@ class ModelRouter:
         return {tier: cfg.model_name for tier, cfg in self.configs.items()}
 
     def tier_for_mode(self, mode: str) -> str:
+        if mode == "casual" and mode in self.configs:
+            return mode
         if mode == "serious":
             return self.serious_mode
         return self.default_mode
@@ -1692,8 +1964,8 @@ class ModelRouter:
 
     def mode_summary(self) -> dict[str, dict[str, object]]:
         return {
-            "normal": self.mode_info("normal"),
-            "serious": self.mode_info("serious"),
+            mode: self.mode_info(mode) for mode in MODE_CYCLE
+            if mode != "casual" or mode in self.configs
         }
 
     def mode_info(self, mode: str) -> dict[str, object]:
@@ -1705,10 +1977,13 @@ class ModelRouter:
             "label": cfg.label,
             "provider": cfg.provider,
             "thinking": cfg.thinking,
+            "thinking_levels": list(MODE_EFFORTS[normalize_mode(mode)]),
             "thinking_label": cfg.thinking_label,
         }
 
     def fallback_chain(self, requested_tier: str) -> list[str]:
+        if requested_tier == "casual" and requested_tier not in self.fallback_order:
+            return [requested_tier]
         if requested_tier not in self.fallback_order:
             requested_tier = self.default_mode
         # Always try the requested tier first, then every remaining configured
@@ -1730,6 +2005,7 @@ class ModelRouter:
         structured: bool = True,
         tools: list[dict[str, Any]] | None = None,
         reasoning_hint: bool = False,
+        reasoning_effort: str | None = None,
     ) -> ModelOutput:
         """Generate one response, optionally exposing it to request cancellation."""
 
@@ -1746,6 +2022,7 @@ class ModelRouter:
                     normalize_text,
                     keep_alive=keep_alive,
                     mode=mode,
+                    reasoning_effort=reasoning_effort,
                     output_validator=output_validator,
                     quality_retry_instruction=quality_retry_instruction,
                     event_callback=event_callback,
@@ -1762,12 +2039,13 @@ class ModelRouter:
         normalize_text,
         keep_alive: str = "30m",
         mode: str = "normal",
+        reasoning_effort: str | None = None,
         output_validator: Callable[[ModelOutput], bool] | None = None,
         quality_retry_instruction: str = "",
         event_callback: ModelEventCallback | None = None,
     ) -> ModelOutput:
         raise_if_cancelled("generation_start")
-        requested_mode = "serious" if mode == "serious" else "normal"
+        requested_mode = normalize_mode(mode)
         requested_tier = self.tier_for_mode(requested_mode)
         requested_model = self.configs[requested_tier].model_name
         attempts: list[dict[str, str]] = []
@@ -1776,6 +2054,10 @@ class ModelRouter:
         for tier_index, tier in enumerate(fallback_chain):
             raise_if_cancelled("fallback_boundary")
             cfg = budgeted_config(self.configs[tier])
+            if tier == requested_tier and reasoning_effort is not None:
+                if reasoning_effort not in MODE_EFFORTS[requested_mode]:
+                    raise ValueError("Unsupported reasoning effort for mode")
+                cfg = replace(cfg, thinking=reasoning_effort)
             attempt_messages = messages
             max_quality_attempts = 2 if output_validator is not None else 1
 
@@ -1876,6 +2158,7 @@ class ModelRouter:
                         duration_ms=parsed["duration_ms"],
                         tool_name=parsed["tool_name"],
                         tool_args=parsed["tool_args"],
+                        tool_calls=parsed.get("tool_calls") or None,
                         workspace=parsed["workspace"],
                         mode=requested_mode,
                         model_tier=tier,
@@ -1984,15 +2267,26 @@ class ModelRouter:
                             # could then delete both that turn and the original
                             # request, leaving only "answer the original" with no
                             # original request left to answer.
-                            original_request = str(messages[-1].get("content") or "")
-                            retry_message = (
-                                f"{original_request}\n\n"
-                                "[系统完整性重试要求]\n"
-                                f"{instruction}"
-                            )
-                            attempt_messages = messages[:-1] + [
-                                {**messages[-1], "role": "user", "content": retry_message}
-                            ]
+                            # A tool transcript must stay intact: the retry is a
+                            # short user message after the tool results, and the
+                            # fitter keeps that exchange with the request.
+                            if messages and messages[-1].get("role") == "user":
+                                original_request = str(messages[-1].get("content") or "")
+                                retry_message = (
+                                    f"{original_request}\n\n"
+                                    "[系统完整性重试要求]\n"
+                                    f"{instruction}"
+                                )
+                                attempt_messages = messages[:-1] + [
+                                    {**messages[-1], "role": "user", "content": retry_message}
+                                ]
+                            else:
+                                attempt_messages = list(messages) + [
+                                    {
+                                        "role": "user",
+                                        "content": "[系统完整性重试要求]\n" + instruction,
+                                    }
+                                ]
                         raise_if_cancelled("quality_retry_boundary")
                         continue
 
@@ -2033,6 +2327,7 @@ class ModelRouter:
                             "tier": tier,
                             "model": cfg.model_name,
                             "status": "failed",
+                            "provider": cfg.provider,
                             "error": error_code,
                             "detail": str(exc)[:240],
                         }
@@ -2059,8 +2354,64 @@ class ModelRouter:
         messages: list[dict[str, str]],
         keep_alive: str,
     ) -> ProviderStreamResult:
-        with usage_call(cfg.model_name, "chat"):
+        with usage_call(cfg.model_name, "chat"), self.provider_slot(cfg):
+            if cfg.provider == "llamacpp":
+                # Bind to the provider actually serving this attempt. Shared history,
+                # retries, fallback models and background summarization stay independent.
+                if cfg.chat_instructions and messages and messages[0].get("role") == "system":
+                    system = {**messages[0], "content": messages[0]["content"] + "\n\n" + cfg.chat_instructions}
+                    messages = [system, *messages[1:]]
+                return self._llama_chat(cfg, messages, effective_thinking(cfg), _PROVIDER_RESPONSE_SCHEMA.get(),
+                                        _PROVIDER_TOOLS.get(), _PROVIDER_CONTENT_CALLBACK.get())
+            if self.uses_llama_cpp:
+                keep_alive = 0
             return self._call_provider(cfg, messages, keep_alive)
+
+    @property
+    def uses_llama_cpp(self):
+        return any(cfg.provider == "llamacpp" for cfg in self.configs.values())
+
+    def provider_slot(self, cfg):
+        return local_inference.use(cfg.provider) if self.uses_llama_cpp else nullcontext()
+
+    def _llama_chat(self, cfg, messages, effort, schema=None, tools=None, callback=None):
+        if any(message.get("images") for message in messages):
+            raise ModelRouterError("Inkling 文本运行时需要先通过识图模型处理图片")
+        try:
+            url, key = local_inference.start(cfg)
+        except FileNotFoundError as exc:
+            raise ModelRouterError("缺少本地权重或运行时", code="llama_files_missing") from exc
+        except RequestCancelled:
+            raise
+        except (OSError, RuntimeError) as exc:
+            raise ModelRouterError("llama.cpp 启动失败", code="llama_start_failed") from exc
+        payload = {
+            "model": cfg.model_name, "messages": llama_chat_messages(fit_messages_to_context(messages, cfg)),
+            "stream": True, "stream_options": {"include_usage": True}, "max_tokens": cfg.max_tokens,
+            "chat_template_kwargs": {"reasoning_effort": effort or "none"}, "min_p": 0.0,
+            **cfg.sampling_options(),
+        }
+        if tools:
+            payload["tools"] = tools
+        if schema:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "glossa", "schema": schema}}
+        try:
+            response = post_stream_with_cancellation(
+                url, payload=payload, headers={"Authorization": "Bearer " + key},
+                timeout=(PROVIDER_CONNECT_TIMEOUT_SECONDS, cfg.timeout),
+                cancellation_token=current_cancellation_token(),
+            )
+            try:
+                response.raise_for_status()
+            except BaseException:
+                response.close()
+                raise
+            return collect_ollama_stream(response, callback, current_cancellation_token(), llama_cpp=True)
+        except RequestCancelled:
+            # The HTTP opener may still be waiting on prompt evaluation. This
+            # request owns the GPU slot, so a late response cannot outlive it.
+            local_inference.stop()
+            raise
 
     def _call_provider(
         self,
@@ -2129,8 +2480,13 @@ class ModelRouter:
         temperature: float = 0.3,
     ) -> str:
         selected = tier if tier in self.configs else self.default_mode
-        with usage_call(self.configs[selected].model_name, "memory"):
-            return self._plain_chat(prompt, tier, keep_alive, max_tokens, temperature)
+        cfg = self.configs[selected]
+        with usage_call(cfg.model_name, "memory"), self.provider_slot(cfg):
+            if cfg.provider == "llamacpp":
+                cfg = replace(cfg, max_tokens=max(64, min(max_tokens, cfg.max_tokens)), temperature=temperature)
+                return self._llama_chat(cfg, [{"role": "user", "content": prompt}],
+                                        cfg.thinking if tier in self.configs else "none").content.strip()
+            return self._plain_chat(prompt, tier, 0 if self.uses_llama_cpp else keep_alive, max_tokens, temperature)
 
     def _plain_chat(
         self,
@@ -2144,8 +2500,8 @@ class ModelRouter:
 
         Used for internal utility work (e.g. long-term memory summarization) where
         emotion/action/tool fields would only get in the way. Defaults to the
-        default (normal-mode) tier, so summaries never trigger the serious tier's
-        reasoning pass.
+        default tier's weights with thinking disabled so the summary fits its
+        short output budget. Explicitly selected tiers retain their settings.
         """
         selected_tier = tier if tier in self.configs else self.default_mode
         cfg = self.configs[selected_tier]
@@ -2157,7 +2513,7 @@ class ModelRouter:
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "keep_alive": keep_alive,
-            "think": cfg.thinking,
+            "think": cfg.thinking if tier in self.configs else False,
             "options": {
                 "temperature": temperature,
                 "num_ctx": cfg.context_length,
@@ -2209,8 +2565,9 @@ class ModelRouter:
         prompt: str,
         keep_alive: str | None = None,
     ) -> str:
-        with usage_call(self.vision_config().model_name, "vision"):
-            return self._describe_image(image_b64, prompt, keep_alive)
+        cfg = self.vision_config()
+        with usage_call(cfg.model_name, "vision"), self.provider_slot(cfg):
+            return self._describe_image(image_b64, prompt, 0 if self.uses_llama_cpp else keep_alive)
 
     def _describe_image(
         self,

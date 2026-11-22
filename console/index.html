@@ -5,6 +5,7 @@
   <title>Glossa 管理控制台 · 余烬手账档案馆</title>
   <link rel="stylesheet" href="/console/assets/tokens.css">
   <link rel="stylesheet" href="/console/assets/style.css">
+  <script defer src="/console/assets/katex.min.js"></script>
   <script defer src="/console/assets/app.js"></script>
 </head>
 <body>
@@ -22,7 +23,7 @@
       Glossa <span>手账档案馆</span>
     </a>
     <div class="topbar-actions">
-      <button id="open-palette" type="button" class="palette-trigger" title="快速跳转与检索 (Ctrl+K)">
+      <button id="open-palette" aria-label="速查手账" type="button" class="palette-trigger" title="快速跳转与检索 (Ctrl+K)">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.2"/><path d="m12.5 12.5 4.2 4.2"/></svg>
         <span>速查手账…</span>
         <kbd>Ctrl+K</kbd>
@@ -72,11 +73,11 @@
               <span class="eyebrow">INDEX DRAWER</span>
               <h1>对话卡片匣</h1>
             </div>
-            <button id="new-conversation" class="primary compact">＋ 新建手账</button>
+            <button id="new-conversation" class="primary compact">新建对话</button>
           </div>
           <label class="sr-only" for="conversation-query">搜索对话标题</label>
           <input id="conversation-query" type="search" placeholder="筛选手账标题…">
-          <label class="check filter"><input id="archived-filter" type="checkbox">显示封存归档卷</label>
+          <label class="check filter"><input id="archived-filter" type="checkbox">显示已归档</label>
           <div id="conversation-items" class="conversation-items" aria-label="对话列表"></div>
           <button id="more-conversations" class="quiet" hidden>加载更多对话</button>
         </aside>
@@ -88,6 +89,7 @@
               <p id="chat-subtitle">每册手账保留独立上下文，共享长期记忆。</p>
             </div>
             <div class="chat-heading-actions">
+              <button id="chat-latest" class="secondary compact" hidden>回到最新</button>
               <button id="details-toggle" class="secondary compact" aria-expanded="false" disabled>卷宗设置</button>
             </div>
           </header>
@@ -118,14 +120,15 @@
               <label class="sr-only" for="chat-input">发送给 Glossa 的消息</label>
               <textarea id="chat-input" rows="3" maxlength="120000" placeholder="在手账上继续书写…" disabled></textarea>
               <div class="composer-tools">
-                <label for="chat-mode">火候模式</label>
+                <label for="chat-mode">回答模式</label>
                 <select id="chat-mode">
-                  <option value="normal">普通 · 日间纸面</option>
-                  <option value="serious">认真 · 灯下纸面</option>
+                  <option value="normal">默认</option>
+                  <option value="serious">认真思考</option>
+                  <option value="casual">闲的没事</option>
                 </select>
-                <span class="composer-hint">Enter 落笔发送 · Shift+Enter 换行</span>
+                <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
                 <button id="stop-chat" type="button" class="secondary" hidden>停止生成</button>
-                <button id="send-chat" type="submit" class="primary" disabled>落笔发送 ↑</button>
+                <button id="send-chat" type="submit" class="primary" disabled>发送</button>
               </div>
             </form>
           </div>
@@ -163,7 +166,7 @@
           <span id="memory-count" class="muted"></span>
           <span id="memory-state" role="status"></span>
           <button id="reload-memory" class="secondary">重新载入</button>
-          <button id="save-memory" class="primary">盖章保存记忆</button>
+          <button id="save-memory" class="primary">保存记忆</button>
         </div>
         <p class="footnote">修改只影响之后发起的对话。临时会话（复写纸模式）既不读取也不写入这些记忆。</p>
       </section>

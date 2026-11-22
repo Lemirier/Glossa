@@ -247,5 +247,5 @@ class ConsoleStore:
             total = dict(db.execute("SELECT " + aggregate + " FROM usage" + where, args).fetchone())
             groups = [dict(row) for row in db.execute("SELECT model,purpose," + aggregate + " FROM usage" + where + " GROUP BY model,purpose ORDER BY calls DESC", args)]
             recent = [dict(row) for row in db.execute("SELECT * FROM usage" + where + " ORDER BY created_at DESC LIMIT 30", args)]
-            daily = [dict(row) for row in db.execute("SELECT substr(created_at,1,10) AS date," + aggregate + " FROM usage" + where + " GROUP BY substr(created_at,1,10) ORDER BY date ASC LIMIT 30", args)]
-        return {"total": total, "groups": groups, "recent": recent, "daily": daily}
+            daily = [dict(row) for row in db.execute("SELECT substr(created_at,1,10) AS date," + aggregate + " FROM usage" + where + " GROUP BY date ORDER BY date DESC LIMIT 14", args)]
+        return {"total": total, "groups": groups, "recent": recent, "daily": daily[::-1]}
