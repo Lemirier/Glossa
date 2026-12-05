@@ -15,10 +15,14 @@ from model_router import (
     ProviderStreamResult,
     TRUNCATION_NOTICE,
     WORKSPACE_RESPONSE_SCHEMA,
+    _STRATA_REQUESTED,
     collect_ollama_stream,
     estimate_text_tokens,
+    fit_llama_prompt,
     fit_messages_to_context,
     llama_chat_messages,
+    llama_prompt_tokens,
+    llama_usage_metrics,
     parse_native_tool_call_list,
     parse_native_tool_calls,
     post_stream_with_cancellation,
@@ -64,6 +68,71 @@ def native_call(name: str, arguments) -> tuple[dict, ...]:
 
 
 class ModelStreamingTests(unittest.TestCase):
+    def test_qwen4_summary_switches_and_native_usage_for_both_engines(self):
+        cfg = ModelRouter().config_for_mode("serious")
+        for provider in ("llamacpp", "strata"):
+            cfg = replace(cfg, provider=provider)
+            self.assertEqual(cfg.llama_template_kwargs("none"), {"enable_thinking": False, "reasoning_effort": "off"})
+            self.assertEqual(cfg.llama_template_kwargs("medium"), {"reasoning_effort": "high"})
+        self.assertEqual(llama_usage_metrics({"usage": {"prompt_tokens": 29, "completion_tokens": 11},
+                                              "timings": {"predicted_ms": 378.25}}),
+                         {"prompt_eval_count": 29, "eval_count": 11, "eval_duration": 378250000})
+        self.assertEqual(llama_usage_metrics({"timings": {"predicted_ms": None}}), {})
+
+    def test_llama_measures_rendered_template_with_tools_and_effort(self):
+        url = "http://127.0.0.1:1234/v1/chat/completions"
+        headers = {"Authorization": "Bearer test"}
+        payload = {"messages": [{"role": "user", "content": "题目"}], "tools": [native_tool("file_read")],
+                   "chat_template_kwargs": {"reasoning_effort": "medium"}}
+        template, tokens = Mock(), Mock()
+        template.json.return_value = {"prompt": "rendered"}
+        tokens.json.return_value = {"tokens": [1, 2, 3]}
+        with patch("model_router.post_stream_with_cancellation", side_effect=[template, tokens]) as post:
+            self.assertEqual(llama_prompt_tokens(url, headers, payload, (1, 5)), 3)
+        first, second = post.call_args_list
+        self.assertEqual(first.args[0], "http://127.0.0.1:1234/apply-template")
+        self.assertEqual(first.kwargs["payload"], payload)
+        self.assertEqual(second.args[0], "http://127.0.0.1:1234/tokenize")
+        self.assertEqual(second.kwargs["payload"], {"content": "rendered", "add_special": True, "parse_special": True})
+        self.assertEqual(second.kwargs["headers"], headers)
+        template.close.assert_called_once()
+        tokens.close.assert_called_once()
+
+    def test_llama_removes_only_the_needed_old_turn_and_reserves_output(self):
+        messages = [{"role": "system", "content": "系统"}, {"role": "user", "content": "旧" * 7000},
+                    {"role": "assistant", "content": "旧回答"}, {"role": "user", "content": "题面"},
+                    {"role": "assistant", "content": "已收到"}, {"role": "user", "content": "给出代码"}]
+        def count(rows):
+            return 23500 + sum(len(m["content"]) for m in rows)
+        fitted = fit_llama_prompt(messages, 32768 - 8192 - 512, count)
+        self.assertEqual(fitted, [messages[0], *messages[3:]])
+        self.assertEqual(len(messages), 6)
+
+    def test_llama_keeps_tool_pairs_and_original_question_when_multiple_files_exceed_budget(self):
+        files = ["头" + "甲" * 7000 + "尾", "短文件", "头" + "乙" * 9000 + "尾"]
+        messages = [{"role": "system", "content": "系统"}, {"role": "user", "content": "保留完整题目"},
+                    {"role": "assistant", "content": "", "tool_calls": [dict(native_call("file_read", {"path":str(i)})[0]) for i in range(3)]},
+                    *[{"role": "tool", "tool_name": "file_read", "content": value} for value in files],
+                    {"role": "user", "content": "直接输出代码"}]
+        wire = llama_chat_messages(messages)
+        def count(rows):
+            return 300 + sum(len(m["content"]) for m in rows)
+        fitted = fit_llama_prompt(wire, 2400, count)
+        self.assertLessEqual(count(fitted), 2400)
+        self.assertEqual(fitted[:3], wire[:3])
+        self.assertEqual(fitted[-1], wire[-1])
+        for i, item in enumerate(fitted[3:6]):
+            self.assertEqual(item["tool_call_id"], wire[2]["tool_calls"][i]["id"])
+            self.assertEqual(wire[i + 3]["content"], files[i])
+            if i == 1:
+                self.assertEqual(item["content"], files[i])
+            else:
+                self.assertTrue(item["content"].startswith("头") and item["content"].endswith("尾"))
+                self.assertIn(CONTEXT_TRIM_NOTICE, item["content"])
+        with self.assertRaises(ModelRouterError) as error:
+            fit_llama_prompt(wire, 200, count)
+        self.assertEqual(error.exception.code, "provider_context_overflow")
+
     def test_inkling_wire_pairs_parallel_tool_results_without_changing_the_shared_transcript(self):
         calls = [
             {"function": {"name": "file_read", "arguments": {"path": "甲.txt"}}},
@@ -102,7 +171,7 @@ class ModelStreamingTests(unittest.TestCase):
             seen = {}
 
             def record(cfg, messages, *args):
-                seen[cfg.provider] = [dict(item) for item in messages]
+                seen[cfg.tier] = [dict(item) for item in messages]
                 if len(seen) == 1:
                     raise ConnectionError("first provider unavailable")
                 return ProviderStreamResult(content="答复")
@@ -115,8 +184,8 @@ class ModelStreamingTests(unittest.TestCase):
             ):
                 result = router.generate(original, str.strip, mode=mode, structured=False)
                 self.assertEqual(result.text, "答复")
-                self.assertEqual(seen["ollama"], original)
-                self.assertEqual(seen["llamacpp"][0]["content"], "共享规则和用户记忆\n\n" + instructions)
+                self.assertEqual(seen["large"], original)
+                self.assertEqual(seen["medium"][0]["content"], "共享规则和用户记忆\n\n" + instructions)
                 self.assertEqual(original[0]["content"], "共享规则和用户记忆")
 
     def test_inkling_reply_rules_do_not_enter_memory_summarization(self):
@@ -263,6 +332,7 @@ class ModelStreamingTests(unittest.TestCase):
             output = router.generate(
                 [{"role": "user", "content": "自然回答"}],
                 str.strip,
+                mode="casual",
                 structured=False,
                 tools=tools,
                 event_callback=events.append,
@@ -305,6 +375,7 @@ class ModelStreamingTests(unittest.TestCase):
             output = router.generate(
                 [{"role": "user", "content": "看屏幕"}],
                 str.strip,
+                mode="casual",
                 structured=False,
                 tools=OLLAMA_CHAT_TOOLS,
                 event_callback=events.append,
@@ -542,6 +613,7 @@ class ModelStreamingTests(unittest.TestCase):
             output = router.generate(
                 [{"role": "user", "content": "写 demo.py"}],
                 str.strip,
+                mode="casual",
                 response_schema=WORKSPACE_RESPONSE_SCHEMA,
                 event_callback=events.append,
             )
@@ -616,30 +688,18 @@ class ModelStreamingTests(unittest.TestCase):
 
         self.assertTrue(post.call_args.kwargs["json"]["think"])
 
-    def test_ollama_modes_send_the_selected_weights_and_effort(self):
+    def test_configured_modes_select_their_weights_and_context(self):
         router = ModelRouter()
         shared = "huihui_ai/Qwen3.8-abliterated:27b-q3_K"
-        official = "qwen3.8:27b-q4_K_M"
-        for mode, model, effort in (
-            ("serious", official, "xhigh"),
-            ("casual", shared, "medium"),
-        ):
-            with self.subTest(mode=mode):
-                response = FakeResponse([{"message": {"content": "42"}, "done": True}])
-                with patch("model_router.requests.post", return_value=response) as post:
-                    result = router.generate([{"role": "user", "content": "17+25?"}], str.strip,
-                                             mode=mode, structured=False)
-                payload = post.call_args.kwargs["json"]
-                self.assertEqual((payload["model"], payload["think"]), (model, effort))
-                self.assertEqual(result.mode, mode)
-                self.assertEqual(router.mode_summary()[mode]["thinking"], effort)
+        serious = router.config_for_mode("serious")
+        self.assertEqual((serious.provider, serious.model_name, serious.context_length, serious.thinking),
+                         ("llamacpp", "Qwen4-35B-A3B-UD-IQ4_XS", 16384, "xhigh"))
+        self.assertGreater(serious.context_length, serious.max_tokens)
+        self.assertEqual(router.config_for_mode("casual").model_name, shared)
         self.assertEqual(router.configs["vision"].model_name, shared)
         self.assertFalse(router.configs["vision"].thinking)
-        # One num_ctx for every tier, otherwise Ollama reloads the shared weights
-        # whenever Glossa switches mode or reads the screen.
         self.assertEqual(
-            {cfg.context_length for cfg in router.configs.values()},
-            {router.configs["medium"].context_length},
+            router.config_for_mode("casual").context_length, router.configs["vision"].context_length,
         )
         self.assertTrue(router.vision_shares_chat_weights())
 
@@ -692,6 +752,25 @@ class ModelStreamingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_thinking_setting(bad, "large")
 
+    def test_strata_fallback_and_image_requests_keep_the_native_serious_model(self):
+        router = ModelRouter()
+        good = ProviderStreamResult(content="回答")
+        events = []
+        prompt = {"role": "user", "content": "请回答"}
+        token = _STRATA_REQUESTED.set(True)
+        self.addCleanup(_STRATA_REQUESTED.reset, token)
+        with patch.object(router, "call_provider", side_effect=[ModelRouterError("Strata 断开"), good]) as call:
+            result = router.generate([prompt], str.strip, mode="serious", structured=False, event_callback=events.append)
+        attempts = [attempt.args[0] for attempt in call.call_args_list]
+        self.assertEqual([a.provider for a in attempts], ["strata", "llamacpp"])
+        self.assertEqual(attempts[0].model_name, attempts[1].model_name)
+        self.assertEqual(result.provider, "llamacpp")
+        self.assertIn("第三档默认引擎", next(e["message"] for e in events if e.get("phase") == "fallback"))
+        with patch.object(router, "call_provider", return_value=good) as call:
+            router.generate([{**prompt, "images": ["test-image"]}], str.strip, mode="serious", structured=False)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[0].provider, "llamacpp")
+
     def test_same_weight_fallback_says_reasoning_changed_not_model(self):
         router = ModelRouter()
         router.configs["medium"] = replace(router.configs["large"], tier="medium", thinking="medium")
@@ -716,7 +795,7 @@ class ModelStreamingTests(unittest.TestCase):
 
     def test_shared_vision_model_keeps_chat_keep_alive(self):
         router = ModelRouter()
-        router.configs["medium"] = router.configs["large"]  # Single-provider deployment.
+        router.configs["medium"] = router.configs["large"] = router.configs["casual"]  # Single-provider deployment.
         vision_response = FakeResponse(
             [{"message": {"content": "description"}, "done": True, "done_reason": "stop"}]
         )
@@ -749,7 +828,7 @@ class ModelStreamingTests(unittest.TestCase):
         response = Mock()
         response.iter_lines.return_value = [("data: " + json.dumps(item)).encode() for item in frames] + [b"data: [DONE]"]
         for effort in router.mode_info("normal")["thinking_levels"]:
-            with self.subTest(effort=effort), patch("model_router.local_inference.start", return_value=("http://localhost/test", "secret")), patch("model_router.requests.post", return_value=response) as post:
+            with self.subTest(effort=effort), patch("model_router.local_inference.start", return_value=("http://localhost/test", "secret")), patch("model_router.llama_prompt_tokens", return_value=90), patch("model_router.requests.post", return_value=response) as post:
                 result = router.generate([{"role":"user", "content":"read notes"}], str.strip, mode="normal",
                                          structured=False, tools=[native_tool("file_read")], reasoning_effort=effort)
                 body = post.call_args.kwargs["json"]
@@ -759,17 +838,37 @@ class ModelStreamingTests(unittest.TestCase):
                 self.assertEqual(result.tool_args["path"], "notes.txt")
                 self.assertEqual(cfg.thinking, "medium")
 
-    def test_ollama_overrides_apply_per_request_and_release_vram_in_mixed_setup(self):
+    def test_ollama_effort_overrides_leave_external_server_retention_alone_in_mixed_setup(self):
         router = ModelRouter()
         response = FakeResponse([{"message": {"content": "ok"}, "done": True}])
-        for mode in ("casual", "serious"):
-            for effort in router.mode_info(mode)["thinking_levels"]:
-                with self.subTest(mode=mode, effort=effort), patch("model_router.requests.post", return_value=response) as post:
-                    router.generate([{"role": "user", "content": "hello"}], str.strip, mode=mode,
-                                    structured=False, reasoning_effort=effort)
-                    payload = post.call_args.kwargs["json"]
-                    self.assertEqual(payload["think"], effort)
-                    self.assertEqual(payload["keep_alive"], 0)
+        for effort in router.mode_info("casual")["thinking_levels"]:
+            with self.subTest(effort=effort), patch("model_router.requests.post", return_value=response) as post:
+                router.generate([{"role": "user", "content": "hello"}], str.strip, mode="casual",
+                                structured=False, reasoning_effort=effort)
+                payload = post.call_args.kwargs["json"]
+                self.assertEqual((payload["model"], payload["think"]), (router.configs["casual"].model_name, effort))
+                self.assertNotIn("keep_alive", payload)
+
+    def test_serious_mode_sends_qwen4_template_levels_and_native_images(self):
+        router = ModelRouter()
+        response = Mock()
+        response.iter_lines.return_value = [
+            b'data: {"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}]}',
+            b'data: [DONE]',
+        ]
+        messages = [{"role": "user", "content": "read this", "images": ["iVBORw0KGgo="]}]
+        for position, level in (("low", "low"), ("medium", "high"), ("xhigh", "xhigh")):
+            with self.subTest(position=position), patch("model_router.local_inference.start", return_value=(
+                    "http://localhost:1234/v1/chat/completions", "key")), patch(
+                    "model_router.llama_prompt_tokens", return_value=20) as count, patch(
+                    "model_router.requests.post", return_value=response) as post:
+                out = router.generate(messages, str.strip, mode="serious", structured=False, reasoning_effort=position)
+                payload = post.call_args.kwargs["json"]
+                self.assertEqual(out.text, "42")
+                self.assertEqual(payload["model"], "Qwen4-35B-A3B-UD-IQ4_XS")
+                self.assertEqual(payload["chat_template_kwargs"]["reasoning_effort"], level)
+                self.assertEqual(count.call_args.args[2]["messages"], payload["messages"])
+                self.assertEqual(payload["messages"][0]["content"][0]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo=")
 
     def test_incomplete_inkling_tool_stream_cannot_publish_a_call(self):
         response = Mock()
@@ -789,7 +888,7 @@ class ModelStreamingTests(unittest.TestCase):
         plain_response.json.return_value = {"message": {"content": "summary"}}
 
         with patch("model_router.requests.post", return_value=plain_response) as post:
-            self.assertEqual(router.plain_chat("summarize", tier="large"), "summary")
+            self.assertEqual(router.plain_chat("summarize", tier="casual"), "summary")
 
         self.assertTrue(post.call_args.kwargs["json"]["think"])
 

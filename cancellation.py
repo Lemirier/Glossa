@@ -410,7 +410,7 @@ def finish_request(
 
 
 @contextmanager
-def bind_cancellation(token: CancellationToken) -> Iterator[CancellationToken]:
+def bind_cancellation(token: CancellationToken, *, registry: CancellationRegistry | None = None) -> Iterator[CancellationToken]:
     """Bind a pre-registered token to this thread's ContextVar.
 
     Binding deliberately does not unregister the token. The owner that called
@@ -419,7 +419,8 @@ def bind_cancellation(token: CancellationToken) -> Iterator[CancellationToken]:
 
     if not isinstance(token, CancellationToken):
         raise TypeError("token must be a CancellationToken")
-    if not REQUEST_CANCELLATIONS.contains_token(token):
+    owner = REQUEST_CANCELLATIONS if registry is None else registry
+    if not owner.contains_token(token):
         raise RuntimeError(f"Request {token.request_id!r} is not registered")
 
     existing = _CURRENT_CANCELLATION.get()

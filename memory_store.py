@@ -4,7 +4,7 @@ import json
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
 from data_paths import DEFAULT_DATA_DIR, resolve_data_dir
 from privacy import redact_sensitive_text
@@ -18,6 +18,8 @@ HISTORY_NAME = "chat_history.jsonl"
 PENDING_NAME = "memory_pending.jsonl"
 MEMORY_NAME = "long_term_memory.json"
 CORE_MEMORY_NAME = "core_memory.md"
+CORE_MEMORY_TAKEOVER_NAME = "takeover_core_memory.md"
+CoreMemoryScope = Literal["local", "takeover"]
 
 MAX_SUMMARY_CHARS = 1600
 MAX_CORE_MEMORY_CHARS = 6000
@@ -222,7 +224,12 @@ class MemoryStore:
 
     # ---------- stable core memory ----------
 
-    def get_core_memory(self) -> str:
+    def _core_path(self, scope: CoreMemoryScope) -> Path:
+        if scope == "takeover":
+            return self.data_dir / CORE_MEMORY_TAKEOVER_NAME
+        return self.core_memory_path
+
+    def get_core_memory(self, scope: CoreMemoryScope = "local") -> str:
         """Return owner-maintained self-knowledge without mixing in chat summaries.
 
         The file is deliberately plain Markdown so the owner can edit it with any
@@ -232,13 +239,16 @@ class MemoryStore:
 
         with self._lock:
             try:
-                text = self.core_memory_path.read_text(encoding="utf-8-sig")
+                path = self._core_path(scope)
+                if scope == "takeover" and not path.exists():
+                    path = BASE_DIR / "config" / "takeover_core.md"
+                text = path.read_text(encoding="utf-8-sig")
             except OSError:
                 return ""
         cleaned, _ = redact_sensitive_text(text)
         return cleaned.strip()[:MAX_CORE_MEMORY_CHARS]
 
-    def set_core_memory(self, content: str) -> None:
+    def set_core_memory(self, content: str, scope: CoreMemoryScope = "local") -> None:
         """Atomically replace the stable core memory.
 
         This layer is intentionally not touched by history reset, pending-memory
@@ -249,12 +259,13 @@ class MemoryStore:
         cleaned = cleaned.strip()[:MAX_CORE_MEMORY_CHARS]
         text = cleaned + ("\n" if cleaned else "")
         with self._lock:
-            self._atomic_write(self.core_memory_path, text)
+            self._atomic_write(self._core_path(scope), text)
 
-    def core_memory_status(self) -> dict[str, Any]:
-        content = self.get_core_memory()
+    def core_memory_status(self, scope: CoreMemoryScope = "local") -> dict[str, Any]:
+        path = self._core_path(scope)
+        content = self.get_core_memory(scope)
         try:
-            stat = self.core_memory_path.stat()
+            stat = path.stat()
             updated_at = datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(
                 timespec="seconds"
             )
@@ -263,7 +274,8 @@ class MemoryStore:
         return {
             "chars": len(content),
             "updated_at": updated_at,
-            "path": str(self.core_memory_path),
+            "path": str(path),
+            "scope": scope,
             "max_chars": MAX_CORE_MEMORY_CHARS,
         }
 

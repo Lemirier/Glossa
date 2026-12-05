@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import main
+from chat_modes import TAKEOVER_EFFORTS, TAKEOVER_VARIANTS
+from memory_store import MemoryStore
 from model_router import ModelOutput
 
 
@@ -24,6 +26,38 @@ def prompt_template(label: str) -> str:
 
 
 class PromptConfigurationTests(unittest.TestCase):
+    def test_takeover_binds_actual_preset_and_uses_only_its_own_core(self):
+        with tempfile.TemporaryDirectory() as raw:
+            store = MemoryStore(Path(raw))
+            store.set_core_memory("LOCAL_SENTINEL")
+            store.set_core_memory("TAKEOVER_SENTINEL", "takeover")
+            store.set_summary("GLOBAL_SUMMARY_SENTINEL")
+            with (
+                patch.object(main, "memory_store", store),
+                patch.object(main, "read_persona", side_effect=AssertionError("local persona requested")),
+            ):
+                for variant in TAKEOVER_VARIANTS:
+                    for effort in TAKEOVER_EFFORTS:
+                        req = main.ChatRequest(mode="takeover", model_variant=variant, reasoning_effort=effort)
+                        with self.subTest(variant=variant, effort=effort), main.request_preset_scope(req):
+                            snapshot = main.create_prompt_snapshot()
+                            status = main.mode_response()
+                            self.assertEqual(status["model_variant"], variant)
+                            self.assertEqual(status["reasoning_effort"], effort)
+                            self.assertEqual(status["current_model"], status["model_variants"][variant])
+                            for prompt in (snapshot.content, snapshot.answer_content):
+                                self.assertIn(status["current_model"], prompt)
+                                self.assertIn(f"（{effort}）", prompt)
+                                self.assertIn("Windows", prompt)
+                                self.assertIn("TAKEOVER_SENTINEL", prompt)
+                                self.assertNotIn("LOCAL_SENTINEL", prompt)
+                                self.assertNotIn("GLOBAL_SUMMARY_SENTINEL", prompt)
+                            with patch("main.request_session_id", return_value="private"):
+                                private = main.create_prompt_snapshot()
+                                for prompt in (private.content, private.answer_content):
+                                    self.assertIn(status["current_model"], prompt)
+                                    self.assertNotIn("TAKEOVER_SENTINEL", prompt)
+
     def setUp(self):
         main._prompt_template_cache.clear()
         main._answer_prompt_template_cache.clear()

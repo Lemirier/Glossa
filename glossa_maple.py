@@ -9,6 +9,8 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen
 
+from glossa_rime import RimeWreath
+
 
 FALL_END = 1.24
 CYCLE_END = 4.85
@@ -22,8 +24,10 @@ def eased(value: float) -> float:
     return t * t * (3 - 2 * t)
 
 
-def ink(color, width):
-    return QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+def ink(color, width, alpha=255):
+    color = QColor(color)
+    color.setAlpha(alpha)
+    return QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
 
 
 def sprig_path():
@@ -138,6 +142,7 @@ def leaf_image(shade, muted):
 class MapleCompanion:
     def __init__(self):
         self.branch = sprig_path()
+        self.rime = RimeWreath(self.branch)
         self.length = self.branch.length()
         self.nodes = [self.point(leaf.along) for leaf in LEAVES]
         self.blades = {}
@@ -201,7 +206,7 @@ class MapleCompanion:
             ribbons.append(path)
         return ribbons
 
-    def wood(self, p, growth, phase, thinking, muted, quiver):
+    def wood(self, p, growth, phase, thinking, muted, quiver, frost=None):
         if growth <= 0:
             return
         dark, ridge = ("#78695d", "#b7a695") if muted else ("#674536", "#c18c65")
@@ -236,7 +241,15 @@ class MapleCompanion:
             p.rotate(spec.angle + breeze + light * 8 + quiver * (5 + i % 3) - 20 * (1-opening))
             size = spec.scale * opening
             p.scale(size * (.50 + .50 * opening), size)
+            # Frost briefly picks out the veins of each actual maple leaf.
+            # As the front overtakes it, its silhouette gives way to feather ice.
+            freeze = 0 if frost is None else eased((frost * 1.2 - spec.along) / .17)
+            p.setOpacity(p.opacity() * (1 - freeze))
             p.drawImage(self.blade_rect, self.blades[(spec.shade, muted)])
+            if 0 < freeze < 1:
+                p.setPen(ink("#e8f5ff", 1.25))
+                for x, y in ((0, -29), (-15, -20), (14, -19)):
+                    p.drawLine(QPointF(), QPointF(x, y) * min(1, freeze * 2))
             if light > 0:
                 p.setPen(QPen(QColor(255, 225, 155, round(215 * light)), 1.05))
                 p.drawLine(QPointF(0, -1), QPointF(.45, -25))
@@ -327,6 +340,45 @@ class MapleCompanion:
         p.translate(-ROOT)
         swing = 12 + 3.5 * math.sin(phase * 1.48 + .4)
         glint = .5 + .5 * math.sin(phase * 2.1) if state.companion_signal == "unread" else 0
+        entering = state.mode == "takeover"
+        leaving = state.previous_mode == "takeover" and state.transition_progress < 1
+        if entering or (leaving and not state.reduced_motion):
+            frost = 1.0 if entering else 0.0
+            if state.previous_mode != state.mode and not state.reduced_motion:
+                frost = state.transition_progress if entering else 1 - state.transition_progress
+                if entering:
+                    # The frost front reaches the left-hand branches as the
+                    # gate's elliptical wave passes through this side of the wreath.
+                    raw = state.transition_raw_progress
+                    frost = eased(((state.transition_progress if raw is None else raw) - .10) / .72)
+            if frost < 1:
+                p.setOpacity(1 - eased((frost - .70) / .30))
+                self.wood(p, 1, phase, False, muted, quiver, frost=frost)
+                p.setOpacity(1 - eased(frost / .55))
+                self.fruit(p, TIP, swing, 1, 1, muted, 0)
+            p.setOpacity(.62 if muted else 1)
+            self.rime.paint(p, frost)
+            if frost >= 1:
+                # A narrow reflection runs through the stem during generation.
+                # Reduced motion and unread replies instead light the tip once.
+                if thinking and not state.reduced_motion:
+                    head = (phase / 2.8) % 1.18
+                    start, end = max(0, head - .14), min(1, head)
+                    if start < end:
+                        p.setPen(ink(QColor(200, 43, 58, 96), 3.4))
+                        p.setBrush(Qt.NoBrush)
+                        p.drawPath(self.branch.trimmed(start, end))
+                        p.setPen(ink("#ffffff", 2.2))
+                        p.drawPath(self.branch.trimmed(start, end))
+                if thinking or state.companion_signal == "unread" or state.companion_hover:
+                    p.setPen(ink("#7d8fa8", .85))
+                    p.setBrush(QColor("#f5f9ff"))
+                    p.drawEllipse(TIP, 2.6, 2.6)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor("#c82b3a"))
+                    p.drawEllipse(TIP, 1.15, 1.15)
+            p.restore()
+            return
         if not cycling:
             self.wood(p, 1, phase, thinking and not state.reduced_motion, muted, quiver)
             if thinking or (state.reduced_motion and 0 <= age < CYCLE_END):

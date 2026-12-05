@@ -9,11 +9,6 @@
   <script defer src="/console/assets/app.js"></script>
 </head>
 <body>
-  <!--
-  THESIS: 余烬手账（Ember Ledger）——把不同话题保留在独立手账卷宗中，明确区分浏览档案与切换桌面 Glossa 当前会话。
-  OWN-WORLD: 继承 Glossa 魔女帽李紫、火精余烬橙、温润羊皮纸与朱砂批注线，零外部字体与网络依赖。
-  STORY: 翻阅手账卡片、继续炉边交谈、对照修订共享记忆、直观查看炉温用量与本机拓扑。
-  -->
   <header class="topbar">
     <a class="brand" href="/console">
       <svg class="brand-crest" viewBox="0 0 28 28" aria-hidden="true">
@@ -28,9 +23,9 @@
         <span>速查手账…</span>
         <kbd>Ctrl+K</kbd>
       </button>
-      <div class="companion-StatusBadge" title="桌面伙伴与火精状态">
+      <div class="companion-StatusBadge" title="Glossa 档案馆">
         <img id="topbar-avatar" src="/console/assets/img/glossa_idle.webp" alt="Glossa" width="28" height="28">
-        <img id="topbar-spirit" src="/console/assets/img/fire_spirit.webp" alt="火精" width="20" height="20">
+        <img id="topbar-spirit" src="/console/assets/img/fire_spirit.webp" alt="" width="20" height="20">
       </div>
       <div class="connection">
         <span id="connection" role="status">正在连接…</span>
@@ -117,14 +112,30 @@
           </div>
           <div class="composer">
             <form id="chat-form">
-              <label class="sr-only" for="chat-input">发送给 Glossa 的消息</label>
-              <textarea id="chat-input" rows="3" maxlength="120000" placeholder="在手账上继续书写…" disabled></textarea>
+              <div class="composer-entry">
+                <button id="strata-switch" type="button" aria-label="Strata 高速处理" aria-pressed="false" title="启动 Strata 高速处理" hidden></button>
+                <label class="sr-only" for="chat-input">发送给 Glossa 的消息</label>
+                <textarea id="chat-input" rows="3" maxlength="120000" placeholder="在手账上继续书写…" disabled></textarea>
+              </div>
               <div class="composer-tools">
                 <label for="chat-mode">回答模式</label>
                 <select id="chat-mode">
                   <option value="normal">默认</option>
                   <option value="serious">认真思考</option>
                   <option value="casual">闲的没事</option>
+                  <option value="takeover">第四态</option>
+                </select>
+                <select id="takeover-preset" aria-label="远端模型与思考强度" hidden>
+                  <optgroup label="6.2 Sol">
+                    <option value="sol:medium">6.2 Sol · 中</option>
+                    <option value="sol:high">6.2 Sol · 高</option>
+                    <option value="sol:xhigh">6.2 Sol · 极高</option>
+                  </optgroup>
+                  <optgroup label="6.2 Astra">
+                    <option value="astra:medium">6.2 Astra · 中</option>
+                    <option value="astra:high">6.2 Astra · 高</option>
+                    <option value="astra:xhigh">6.2 Astra · 极高</option>
+                  </optgroup>
                 </select>
                 <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
                 <button id="stop-chat" type="button" class="secondary" hidden>停止生成</button>
@@ -139,11 +150,12 @@
         <header class="page-heading">
           <span class="eyebrow">SHARED LEDGER MEMORY</span>
           <h1>记忆手账</h1>
-          <p>查看与修订 Glossa 在所有普通对话间共享的长期摘要与核心人设。右侧实时对照本次批改差异。</p>
+          <p>查看对话摘要，分别维护本地与远端模型的核心记忆。</p>
         </header>
         <div class="tabs" role="group" aria-label="记忆类型">
-          <button data-memory="long" class="selected">长期记忆（自动提炼）</button>
-          <button data-memory="core">核心记忆（稳定人设）</button>
+          <button data-memory="long" class="selected">长期记忆</button>
+          <button data-memory="core">本地核心记忆</button>
+          <button data-memory="takeover">第四态核心记忆</button>
         </div>
         <p id="memory-description" class="muted"></p>
         <div class="memory-split">
@@ -168,7 +180,7 @@
           <button id="reload-memory" class="secondary">重新载入</button>
           <button id="save-memory" class="primary">保存记忆</button>
         </div>
-        <p class="footnote">修改只影响之后发起的对话。临时会话（复写纸模式）既不读取也不写入这些记忆。</p>
+        <p class="footnote">修改从下一次发送起生效。临时会话使用独立上下文。</p>
       </section>
 
       <section id="view-history" class="view page" hidden>
@@ -190,7 +202,7 @@
         <div id="history-results" class="search-results">
           <div class="empty-card">
             <img class="empty-illustration" src="/console/assets/img/fire_spirit.webp" alt="" width="68" height="68">
-            <p class="empty-text">输入关键词，火精会替你翻阅过往的每一页手账。</p>
+            <p class="empty-text">输入关键词，查找过往的手账记录。</p>
           </div>
         </div>
         <button id="more-history" class="secondary" hidden>加载更多结果</button>
@@ -200,7 +212,7 @@
         <header class="page-heading">
           <span class="eyebrow">HEARTH TELEMETRY</span>
           <h1>炉温与用量统计</h1>
-          <p>按模型调用计数，包含对话重试、屏幕识图与后台记忆总结。</p>
+          <p>按模型统计聊天与重试、识图、长期记忆整理和本对话滚动摘要。</p>
         </header>
         <div class="toolbar">
           <label for="usage-period">时间</label>
@@ -228,23 +240,23 @@
         <h2>最近调用明细</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>时间</th><th>用途</th><th>输入</th><th>输出</th><th>生成速度</th><th>统计状态</th></tr></thead>
+            <thead><tr><th>时间</th><th>用途</th><th>输入</th><th>输出</th><th>速度</th><th>统计状态</th></tr></thead>
             <tbody id="usage-recent"></tbody>
           </table>
         </div>
-        <p class="footnote">旧记录没有 token 统计。中断且未收到最终计数的调用显示为不完整；累计输入包含重复发送的历史，不等于上下文占用。临时会话不保存用量。</p>
+        <p class="footnote">速度优先使用引擎的生成耗时。「整次」按输出 token 数除以整次调用时长估算，包含输入处理。破折号表示没有可用计数。累计输入包含重复发送的历史，临时会话不保存用量。</p>
       </section>
 
       <section id="view-status" class="view page" hidden>
         <header class="page-heading">
           <span class="eyebrow">HEARTH TOPOLOGY</span>
           <h1>炉台运行状态</h1>
-          <p>检查桌面端、本地核心服务（127.0.0.1:8765）与 Ollama 推理引擎的实时连通拓扑。</p>
+          <p>查看本地核心服务、当前推理引擎和对话模型的状态。</p>
         </header>
         <button id="refresh-status" class="secondary">刷新状态</button>
         <div id="status-topology" class="status-topology" aria-label="本机服务连接拓扑图"></div>
         <dl id="status-details" class="status-details"></dl>
-        <p class="footnote">关闭这个浏览器页面不会退出 Glossa。退出桌面 Glossa 时，本机后端和 Ollama 会一起关闭。</p>
+        <p class="footnote">关闭这个浏览器页面不会退出 Glossa。退出桌面 Glossa 时，启动器会关闭本机后端和由它启动的推理服务。</p>
       </section>
     </main>
   </div>
@@ -253,7 +265,7 @@
     <div class="palette-modal">
       <div class="palette-input-row">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.2"/><path d="m12.5 12.5 4.2 4.2"/></svg>
-        <input id="palette-input" type="search" placeholder="输入对话标题或命令（如：新建、记忆、状态、灯下纸面）…" autocomplete="off">
+        <input id="palette-input" type="search" placeholder="输入对话标题或命令（如：新建、记忆、状态、暮金暖釉）…" autocomplete="off">
         <button id="close-palette" type="button" class="quiet compact">Esc</button>
       </div>
       <div id="palette-list" class="palette-list" role="listbox"></div>

@@ -12,6 +12,7 @@ const state = {
   listSeq: 0,
   drafts: new Map(),
   modes: new Map(),
+  strata: new Map(),
   turns: new Map(),
   get pending() {
     const turn = this.turns.get(this.selected?.id);
@@ -32,7 +33,7 @@ const state = {
   paletteIndex: 0,
   paletteItems: []
 };
-const names = { chat: '聊天与重试', memory: '记忆总结', vision: '识图' };
+const names = { chat: '聊天与重试', memory: '长期记忆整理', conversation_summary: '本对话滚动摘要', vision: '识图' };
 const fmt = value => value == null ? '未知' : Number(value).toLocaleString('zh-CN');
 const date = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '';
 const shortDay = value => {
@@ -58,13 +59,19 @@ function svgNode(tag, attrs = {}) {
 }
 
 function syncConsoleMaterial(mode, temporary = false) {
-  const mat = temporary ? 'carbon' : mode === 'serious' ? 'lamplit' : 'daylight';
+  const mat = temporary ? 'carbon' : ({ serious: 'lamplit', takeover: 'rime' }[mode] || 'daylight');
   document.documentElement?.setAttribute?.('data-material', mat);
   const avatar = $('topbar-avatar');
   if (avatar && 'src' in avatar) {
-    avatar.src = (mode === 'serious' || state.pending)
-      ? '/console/assets/img/glossa_thinking.webp'
-      : '/console/assets/img/glossa_idle.webp';
+    let src;
+    if (mode === 'takeover') {
+      src = '/console/assets/img/glossa_takeover_' + (state.pending ? 'thinking' : 'idle') + '.png';
+    } else {
+      src = (mode === 'serious' || state.pending)
+        ? '/console/assets/img/glossa_thinking.webp'
+        : '/console/assets/img/glossa_idle.webp';
+    }
+    if (avatar.getAttribute('src') !== src) avatar.src = src;
   }
 }
 
@@ -470,7 +477,9 @@ async function selectConversation(cid, focus = null) {
   if (changed) {
     if (state.selected) state.drafts.set(state.selected.id, $('chat-input').value);
     $('chat-input').value = state.drafts.get(cid) || '';
-    $('chat-mode').value = state.modes.get(cid) || 'normal';
+    const select = $('chat-mode');
+    select.value = state.modes.get(cid) || 'normal';
+    if (!select.value) select.value = 'normal';
     state.messages = [];
     state.hasMore = false;
     showSelection({ title: '正在载入…', ...state.rows.find(row => row.id === cid), id: cid, loading: true });
@@ -516,7 +525,15 @@ function updateComposer() {
   $('chat-input').disabled = disabled;
   $('send-chat').disabled = disabled || !!state.selected?.loading;
   $('stop-chat').hidden = !state.pending;
-  $('chat-mode').disabled = !!state.pending;
+  $('chat-mode').disabled = !state.selected || !!state.selected.archived;
+  $('takeover-preset').hidden = $('chat-mode').value !== 'takeover';
+  $('takeover-preset').disabled = $('chat-mode').disabled;
+  const fast = $('strata-switch');
+  const preference = state.strata.get(state.selected?.id);
+  fast.hidden = !state.selected || $('chat-mode').value !== 'serious';
+  fast.disabled = disabled || !!state.selected?.loading;
+  fast.setAttribute('aria-pressed', String(!!preference));
+  fast.title = preference ? (preference.ready ? 'Strata 高速处理已开启，点击恢复默认引擎' : '正在启动 Strata，可继续输入或发送') : '启动 Strata 高速处理';
   const turn = state.pending;
   $('stop-chat').disabled = !!turn?.stop;
   $('stop-chat').textContent = turn?.stop || '停止生成';
@@ -764,8 +781,9 @@ async function sendChat(event) {
   const text = $('chat-input').value.trim();
   if (!text || $('send-chat').disabled) return;
   const cid = state.selected.id, id = crypto.randomUUID(), mode = $('chat-mode').value;
+  const [modelVariant, effort] = $('takeover-preset').value.split(':');
   const turn = {
-    cid, id, question: $('chat-input').value, body: '', status: '正在生成…', stop: '',
+    cid, id, question: $('chat-input').value, body: '', status: '正在准备本轮请求…', stop: '',
     created: new Date().toISOString(), running: true, controller: new AbortController()
   };
   state.turns.set(cid, turn);
@@ -780,7 +798,9 @@ async function sendChat(event) {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation_id: cid, request_id: id, message: text, mode })
+      body: JSON.stringify({ conversation_id: cid, request_id: id, message: text, mode,
+        ...(mode === 'takeover' ? { model_variant: modelVariant, reasoning_effort: effort } : {}),
+        ...(mode === 'serious' && state.strata.has(cid) ? { strata: true } : {}) })
     });
     if (!response.ok) {
       const error = await response.json();
@@ -803,7 +823,7 @@ async function sendChat(event) {
         turn.body = '';
         turn.status = '正在重新生成…';
       } else if (event.type === 'status' && !turn.body) {
-        turn.status = event.message || '正在生成…';
+        turn.status = event.phase === 'attempt_started' ? '正在准备本轮请求…' : event.message || '正在生成…';
       } else return;
       if (turn.frame || state.selected?.id !== cid) return;
       turn.frame = requestAnimationFrame(() => {
@@ -940,8 +960,14 @@ function renderMemoryDiff() {
   }
 }
 
+const memoryLayers = {
+  long: { path: '/memory', field: 'summary', label: '长期记忆', description: '从普通对话自动整理的长期摘要。' },
+  core: { path: '/core-memory', field: 'content', label: '本地核心记忆', description: '本地 Glossa 的身份与交互原则，由你维护。' },
+  takeover: { path: '/core-memory?scope=takeover', field: 'content', label: '第四态核心记忆', description: '随普通会话请求发给所选的远端模型。Sol 和 Astra 共用这份用户资料。' }
+};
+
 async function loadMemory() {
-  const type = state.memoryType, seq = ++state.memorySeq, core = type === 'core';
+  const type = state.memoryType, seq = ++state.memorySeq, layer = memoryLayers[type];
   state.loadedMemoryType = null;
   state.memoryDirty = false;
   $('memory-editor').disabled = true;
@@ -949,7 +975,8 @@ async function loadMemory() {
   $('memory-state').textContent = '正在载入…';
   document.querySelectorAll('[data-memory]').forEach(n => n.classList.toggle('selected', n.dataset.memory === type));
   $('memory-editor').value = '';
-  $('memory-label').textContent = core ? '核心记忆内容' : '长期记忆内容';
+  $('memory-label').textContent = layer.label;
+  $('memory-description').textContent = layer.description;
   state.memoryOriginal = '';
   memoryCount();
   const write = state.memorySaving;
@@ -960,7 +987,7 @@ async function loadMemory() {
   }
   let data;
   try {
-    data = await api(core ? '/core-memory' : '/memory');
+    data = await api(layer.path);
   } catch (error) {
     if (seq !== state.memorySeq) return;
     $('memory-state').textContent = '读取失败，可重新载入';
@@ -973,13 +1000,10 @@ async function loadMemory() {
   }
   state.loadedMemoryType = type;
   $('memory-editor').disabled = false;
-  state.memoryOriginal = (core ? data.content : data.summary) || '';
+  state.memoryOriginal = data[layer.field] || '';
   state.memoryDirty = false;
   $('memory-editor').value = state.memoryOriginal || '';
-  $('memory-editor').maxLength = core ? state.limits.core : state.limits.memory;
-  $('memory-description').textContent = core
-    ? '人工维护的稳定身份与交互原则，自动记忆总结不会覆盖。'
-    : '从普通对话整理的长期摘要，与所有普通对话共享。支持直接编辑整份摘要并在右侧实时对照改动。';
+  $('memory-editor').maxLength = type === 'long' ? state.limits.memory : state.limits.core;
   $('memory-state').textContent = '已载入';
   memoryCount();
 }
@@ -995,17 +1019,18 @@ function memoryCount() {
 async function saveMemory() {
   if (state.memorySaving || !state.loadedMemoryType) return;
   const seq = state.memorySeq;
-  const submittedType = state.loadedMemoryType, submittedValue = $('memory-editor').value, core = submittedType === 'core';
-  const response = api(core ? '/core-memory' : '/memory', {
+  const submittedType = state.loadedMemoryType, submittedValue = $('memory-editor').value;
+  const layer = memoryLayers[submittedType];
+  const response = api(layer.path, {
     method: 'PUT',
-    body: JSON.stringify(core ? { content: submittedValue } : { summary: submittedValue })
+    body: JSON.stringify({ [layer.field]: submittedValue })
   });
   state.memorySaving = { type: submittedType, response };
   memoryCount();
   try {
     const saved = await response;
     if (state.loadedMemoryType === submittedType && seq === state.memorySeq) {
-      state.memoryOriginal = (core ? saved.content : saved.summary) || '';
+      state.memoryOriginal = saved[layer.field] || '';
       if ($('memory-editor').value === submittedValue) $('memory-editor').value = state.memoryOriginal;
       memoryCount();
       $('memory-state').textContent = state.memoryDirty ? '尚未保存' : '已保存';
@@ -1188,7 +1213,7 @@ async function loadUsage() {
   if (current) params.set('conversation_id', state.selected.id);
   const data = await api(`/console/api/usage?${params}`), summary = $('usage-summary');
   summary.replaceChildren();
-  for (const [label, key] of [['调用次数', 'calls'], ['输入 token', 'input_tokens'], ['输出 token', 'output_tokens'], ['不完整调用', 'incomplete_calls']]) {
+  for (const [label, key] of [['调用次数', 'calls'], ['输入 token', 'input_tokens'], ['输出 token', 'output_tokens'], ['缺少 token 计数', 'incomplete_calls']]) {
     const n = node('span', label);
     n.append(node('strong', fmt(data.total[key] || 0)));
     summary.append(n);
@@ -1205,16 +1230,44 @@ async function loadUsage() {
   }
   $('usage-recent').replaceChildren();
   for (const row of data.recent) {
-    const speed = row.output_tokens != null && row.eval_duration > 0 ? `${((row.output_tokens * 1e9) / row.eval_duration).toFixed(1)} token/s` : '未知';
-    $('usage-recent').append(tableRow([date(row.created_at), names[row.purpose] || row.purpose, fmt(row.input_tokens), fmt(row.output_tokens), speed, row.status === 'measured' ? '已计数' : '不完整']));
+    const counted = row.input_tokens != null && row.output_tokens != null;
+    const status = { failed: '调用失败', cancelled: '已取消', measured: '已计数',
+      measured_log_elapsed: '已计数', incomplete: '未收到完整计数' }[row.status] || '未收到完整计数';
+    let speed = counted ? '未记录生成耗时' : '—';
+    if (row.output_tokens != null && row.eval_duration > 0) {
+      speed = `${((row.output_tokens * 1e9) / row.eval_duration).toFixed(1)} token/s`;
+    } else if (counted && row.total_duration > 0 && ['measured', 'measured_log_elapsed'].includes(row.status)) {
+      speed = `≈ ${((row.output_tokens * 1e9) / row.total_duration).toFixed(1)} token/s（整次）`;
+    }
+    $('usage-recent').append(tableRow([date(row.created_at), names[row.purpose] || row.purpose,
+      row.input_tokens == null ? '—' : fmt(row.input_tokens), row.output_tokens == null ? '—' : fmt(row.output_tokens), speed, status]));
   }
 }
 
-function renderStatusTopology(data) {
+function currentEngineStatus(data) {
+  if (data.mode === 'takeover') {
+    const config = data.ollama.remote_models?.['takeover_' + (data.model_variant || 'sol')];
+    return {
+      label: 'OpenAI API',
+      ready: !!config?.configured,
+      detail: !config ? '配置状态未知' : config.configured ? '已配置远端连接' : '未配置 API 密钥'
+    };
+  }
+  const model = data.ollama.required_models?.[data.mode];
+  const provider = model?.provider || data.available_modes?.[data.mode]?.provider;
+  const label = { llamacpp: 'llama.cpp', ollama: 'Ollama' }[provider] || provider || '本地推理';
+  if (!model) return { label, ready: false, detail: '状态未知' };
+  if (provider === 'llamacpp') {
+    return { label, ready: model.installed, detail: model.installed ? '本地运行文件已就绪' : '缺少运行文件或权重' };
+  }
+  const detail = !model.reachable ? '服务未连通' : model.installed ? '服务与模型已就绪' : '缺少模型';
+  return { label, ready: model.reachable && model.installed, detail };
+}
+
+function renderStatusTopology(data, engine) {
   const host = $('status-topology');
   if (!host || typeof host.replaceChildren !== 'function' || typeof document.createElementNS !== 'function') return;
   host.replaceChildren();
-  const okOllama = !!data.ollama?.reachable;
   const svg = svgNode('svg', { viewBox: '0 0 680 120', class: 'chart-svg', role: 'img', 'aria-label': 'Glossa 本机连接拓扑图' });
 
   // Connecting lines
@@ -1225,23 +1278,23 @@ function renderStatusTopology(data) {
       y1: 60,
       x2: 505,
       y2: 60,
-      stroke: okOllama ? '#1f6b47' : '#a82e1e',
+      stroke: engine.ready ? '#1f6b47' : '#a82e1e',
       'stroke-width': 2.5,
-      ...(okOllama ? {} : { 'stroke-dasharray': '5,4' })
+      ...(engine.ready ? {} : { 'stroke-dasharray': '5,4' })
     })
   );
 
   // Latency & request badges on links
   const link1 = svgNode('text', { x: 220, y: 48, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 10 });
   link1.textContent = `活跃请求: ${fmt(data.active_requests)}`;
-  const link2 = svgNode('text', { x: 460, y: 48, 'text-anchor': 'middle', fill: okOllama ? '#1f6b47' : '#a82e1e', 'font-size': 10 });
-  link2.textContent = okOllama ? `${data.ollama_latency_ms || 1} ms 连通` : '未连通';
+  const link2 = svgNode('text', { x: 460, y: 48, 'text-anchor': 'middle', fill: engine.ready ? '#1f6b47' : '#a82e1e', 'font-size': 10 });
+  link2.textContent = engine.detail;
   svg.append(link1, link2);
 
   const boxes = [
     { x: 25, title: '桌面端与档案馆', sub: state.rows.find(n => n.id === state.active)?.title || '本机手账会话', color: '#7a2e4d' },
     { x: 265, title: 'Glossa 本地核心', sub: '127.0.0.1:8765 · 在线', color: '#d96b27' },
-    { x: 505, title: 'Ollama 推理引擎', sub: okOllama ? (data.model || '已就绪') : '请检查 Ollama 服务', color: okOllama ? '#1f6b47' : '#a82e1e' }
+    { x: 505, title: engine.label + ' 推理引擎', sub: data.model || engine.detail, color: engine.ready ? '#1f6b47' : '#a82e1e' }
   ];
   for (const b of boxes) {
     svg.append(svgNode('rect', { x: b.x, y: 26, width: 150, height: 68, rx: 12, fill: '#fffdf9', stroke: b.color, 'stroke-width': 1.8 }));
@@ -1264,15 +1317,17 @@ async function loadStatus() {
     return;
   }
   state.active = data.active_conversation_id;
-  renderStatusTopology(data);
+  const engine = currentEngineStatus(data);
+  renderStatusTopology(data, engine);
   const details = $('status-details');
   details.replaceChildren();
   const rows = [
     ['Glossa 后端', '已连接'],
-    ['Ollama', data.ollama.reachable ? `可连接（探测耗时 ${data.ollama_latency_ms || 1} ms）` : '无法连接，请检查 Ollama'],
+    [engine.label, engine.detail + (data.mode !== 'takeover' && data.ollama_latency_ms != null ? '（健康检查 ' + data.ollama_latency_ms + ' ms）' : '')],
     ['对话模型', data.model],
+    ...(data.mode === 'takeover' ? [['思考强度', { medium: '中', high: '高', xhigh: '极高' }[data.reasoning_effort] || '未知']] : []),
     ['正在执行的请求', fmt(data.active_requests)],
-    ['所需模型', data.ollama.missing_required.length ? '缺少：' + data.ollama.missing_required.join('、') : '已安装'],
+    ['本地模型', data.ollama.missing_required.length ? '缺少：' + data.ollama.missing_required.join('、') : '已安装'],
     ['桌面会话', state.rows.find(n => n.id === state.active)?.title || '已选择']
   ];
   for (const [label, value] of rows) {
@@ -1312,8 +1367,8 @@ function renderPaletteItems(query) {
     { label: '🔍 切换到：历史检索柜', hint: '视图', run: () => showView('history') },
     { label: '📊 切换到：炉温与用量统计', hint: '视图', run: () => showView('usage') },
     { label: '🕯 切换到：炉台运行状态', hint: '视图', run: () => showView('status') },
-    { label: '☀️ 纸面材质：日间纸面 (Daylight)', hint: '外观', run: () => syncConsoleMaterial('normal', false) },
-    { label: '🏮 纸面材质：灯下纸面 (Lamplit)', hint: '外观', run: () => syncConsoleMaterial('serious', false) }
+    { label: '☀️ 纸面材质：暖阳瓷金 (Daylight)', hint: '外观', run: () => syncConsoleMaterial('normal', false) },
+    { label: '🏮 纸面材质：暮金暖釉 (Lamplit)', hint: '外观', run: () => syncConsoleMaterial('serious', false) }
   ];
   const convItems = state.rows.map(r => ({
     label: `${r.pinned ? '🌺 ' : ''}${r.title}`,
@@ -1339,6 +1394,14 @@ async function boot() {
   const data = await api('/console/api/bootstrap');
   state.active = data.active_conversation_id;
   state.limits = data.limits;
+  try {
+    const saved = localStorage.getItem('glossa.takeoverPreset');
+    if (saved && /^(sol|astra):(medium|high|xhigh)$/.test(saved)) $('takeover-preset').value = saved;
+  } catch { /* Preferences remain available for the duration of the page. */ }
+  if (data.mode_labels) {
+    const options = Object.entries(data.mode_labels).map(([value, label]) => new Option(label, value));
+    $('chat-mode').replaceChildren(...options);
+  }
   state.rows = data.conversations;
   connection(true);
   renderList();
@@ -1375,8 +1438,36 @@ $('activate-conversation').addEventListener('click', run(async () => {
   await loadList();
   await selectConversation(state.selected.id);
 }));
+async function setStrata(enabled) {
+  const cid = state.selected?.id;
+  if (!cid) return;
+  const preference = enabled ? { id: 'strata-' + crypto.randomUUID(), ready: false } : state.strata.get(cid);
+  if (!preference) return;
+  if (enabled) state.strata.set(cid, preference);
+  else state.strata.delete(cid);
+  updateComposer();
+  try {
+    const data = await api('/runtime/strata', { method: 'POST', body: JSON.stringify({ enabled, request_id: preference.id }) });
+    if (enabled && state.strata.get(cid) === preference) {
+      if (!data.ok) throw new Error('Strata 启动未完成');
+      preference.ready = true;
+    }
+  } catch (error) {
+    if (enabled && state.strata.get(cid) === preference) {
+      state.strata.delete(cid);
+      if (state.selected?.id === cid) notice(error.message);
+    }
+  }
+  updateComposer();
+}
+$('strata-switch').addEventListener('click', () => setStrata(!state.strata.has(state.selected?.id)));
+$('takeover-preset').addEventListener('change', () => {
+  try { localStorage.setItem('glossa.takeoverPreset', $('takeover-preset').value); } catch {}
+});
 $('chat-mode').addEventListener('change', () => {
   if (state.selected) state.modes.set(state.selected.id, $('chat-mode').value);
+  if ($('chat-mode').value !== 'serious' && state.strata.has(state.selected?.id)) setStrata(false);
+  updateComposer();
   syncConsoleMaterial($('chat-mode').value, false);
 });
 $('chat-form').addEventListener('submit', sendChat);

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 import main
 from api_auth import api_headers
+from cancellation import RequestCancelled
 from console_store import ConsoleStore
 from conversation_context import ConversationContext
 from memory_store import MemoryStore
@@ -304,6 +305,20 @@ class ConsoleApiTests(unittest.TestCase):
 
 
 class UsageStreamTests(unittest.TestCase):
+    def test_exception_classification_preserves_partial_counts_and_wall_time(self):
+        rows = []
+        with patch("usage_tracking._sink", rows.append):
+            for exc in (RequestCancelled("r"), OSError("local HTTP error")):
+                with self.assertRaises(type(exc)), usage_call("qwen"):
+                    report_metrics({"prompt_eval_count": 29})
+                    raise exc
+        self.assertEqual([row["status"] for row in rows], ["cancelled", "failed"])
+        for row in rows:
+            self.assertEqual(row["input_tokens"], 29)
+            self.assertIsNone(row["output_tokens"])
+            self.assertIsNone(row["eval_duration"])
+            self.assertGreater(row["total_duration"], 0)
+
     def test_final_stream_counts_are_captured_without_retaining_thinking(self):
         rows = []
         configure_sink(rows.append)

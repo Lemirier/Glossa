@@ -53,6 +53,10 @@ class ConsoleStore:
                 CREATE INDEX IF NOT EXISTS usage_conversation ON usage(conversation_id,created_at);
                 CREATE INDEX IF NOT EXISTS usage_date ON usage(created_at);
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS conversation_checkpoints (
+                    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+                    state_json TEXT NOT NULL
+                );
             """)
         self._migrate()
         self._repair_legacy_dates()
@@ -148,12 +152,12 @@ class ConsoleStore:
             db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?,?,?,?)", (conversation_id, safe[:100], stamp, stamp))
         return self.get(conversation_id)
 
-    def create_successor(self, previous_id, context, title, *, activate):
+    def create_successor(self, previous_id, context, title, *, activate, checkpoint=None):
         """Preserve the old context and create its successor in one transaction."""
         self.get(previous_id)
         cid, stamp = uuid.uuid4().hex, now()
         with self.connect() as db:
-            db.execute("UPDATE conversations SET context_json=? WHERE id=?", (json.dumps(list(context), ensure_ascii=False), previous_id))
+            self._write_context(db, previous_id, context, checkpoint)
             db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?,?,?,?)", (cid, title, stamp, stamp))
             if activate:
                 db.execute("UPDATE metadata SET value=? WHERE key='active_conversation'", (cid,))
@@ -191,9 +195,26 @@ class ConsoleStore:
                 db.execute("UPDATE conversations SET " + ",".join(key + "=?" for key in fields) + ",updated_at=? WHERE id=?", (*fields.values(), now(), conversation_id))
         return self.get(conversation_id)
 
-    def save_context(self, conversation_id, context):
+    def load_checkpoint(self, conversation_id):
         with self.connect() as db:
-            db.execute("UPDATE conversations SET context_json=? WHERE id=?", (json.dumps(list(context), ensure_ascii=False), conversation_id))
+            row = db.execute("SELECT state_json FROM conversation_checkpoints WHERE conversation_id=?",
+                             (conversation_id,)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def save_context(self, conversation_id, context, checkpoint=None):
+        with self.connect() as db:
+            self._write_context(db, conversation_id, context, checkpoint)
+
+    @staticmethod
+    def _write_context(db, conversation_id, context, checkpoint):
+        encoded = json.dumps(list(context), ensure_ascii=False)
+        updated = db.execute("UPDATE conversations SET context_json=? WHERE id=? AND context_json<>?",
+                             (encoded, conversation_id, encoded))
+        if checkpoint is not None and (checkpoint.note or checkpoint.deferred):
+            db.execute("INSERT OR REPLACE INTO conversation_checkpoints VALUES(?,?)",
+                       (conversation_id, json.dumps(checkpoint.dump(), ensure_ascii=False)))
+        elif checkpoint is not None or updated.rowcount:
+            db.execute("DELETE FROM conversation_checkpoints WHERE conversation_id=?", (conversation_id,))
 
     def append_turn(self, conversation_id, request_id, user, assistant, model=""):
         stamp = now()

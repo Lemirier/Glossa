@@ -6,11 +6,18 @@ from pathlib import Path
 
 from fastapi.responses import FileResponse, JSONResponse
 
+from chat_modes import MODE_LABELS
+from identity import API_HOST, API_PORT
+
 
 ASSET_DIR = Path(__file__).resolve().parent / "console"
+TAKEOVER_SPRITES = {
+    f"/console/assets/img/glossa_takeover_{pose}.png": ASSET_DIR.parent / "assets" / "glossa" / f"glossa_takeover_{pose}.png"
+    for pose in ("idle", "thinking")
+}
 COOKIE_NAME = "glossa_console"
 SESSION_SECRET = secrets.token_urlsafe(32)
-BROWSER_ROUTES = {"/chat/stream", "/chat/cancel", "/memory", "/core-memory", "/health"}
+BROWSER_ROUTES = {"/chat/stream", "/chat/cancel", "/runtime/strata", "/memory", "/core-memory", "/health"}
 PUBLIC_ASSETS = {
     "/console/assets/katex.min.js": ("vendor/katex.min.js", "application/javascript"),
     "/console/assets/app.js": ("app.js", "application/javascript"),
@@ -23,11 +30,11 @@ PUBLIC_ASSETS = {
 
 
 def is_local(request):
-    return request.url.hostname in {"127.0.0.1", "localhost"} and request.url.port == 8765 and request.client is not None and request.client.host in {"127.0.0.1", "::1", "testclient"}
+    return request.url.hostname in {API_HOST, "localhost"} and request.url.port == API_PORT and request.client is not None and request.client.host in {"127.0.0.1", "::1", "testclient"}
 
 
 def public_path(path):
-    return path in {"/console", "/console/"} or path in PUBLIC_ASSETS
+    return path in {"/console", "/console/"} or path in PUBLIC_ASSETS or path in TAKEOVER_SPRITES
 
 
 def browser_authenticated(request):
@@ -84,6 +91,9 @@ def attach(app, backend):
     @app.get("/console/assets/{name:path}")
     def console_asset(name: str):
         route_key = "/console/assets/" + name.lstrip("/")
+        sprite = TAKEOVER_SPRITES.get(route_key)
+        if sprite and sprite.is_file():
+            return FileResponse(sprite, media_type="image/png")
         entry = PUBLIC_ASSETS.get(route_key)
         if not entry:
             return JSONResponse({"ok": False, "message": "Asset not found"}, status_code=404)
@@ -97,7 +107,14 @@ def attach(app, backend):
     def bootstrap():
         private_guard()
         store = backend.console_runtime.store()
-        return {"active_conversation_id": store.active_id(), "conversations": store.list(), "limits": {"memory": backend.MAX_SUMMARY_CHARS, "core": backend.MAX_CORE_MEMORY_CHARS}, "model": backend.model_router.configs[backend.model_router.default_mode].model_name}
+        router = backend.model_router
+        return {
+            "active_conversation_id": store.active_id(),
+            "conversations": store.list(),
+            "limits": {"memory": backend.MAX_SUMMARY_CHARS, "core": backend.MAX_CORE_MEMORY_CHARS},
+            "model": router.configs[router.default_mode].model_name,
+            "mode_labels": {mode: MODE_LABELS[mode] for mode in router.mode_summary()},
+        }
 
     @app.get("/console/api/conversations")
     def conversations(q: str = Query(default="", max_length=200), archived: bool = False, offset: int = Query(default=0, ge=0)):
@@ -162,7 +179,8 @@ def attach(app, backend):
         t0 = time.perf_counter()
         report = backend.health()
         probe_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
-        mode = backend.current_mode
+        selection = report["mode"]
+        mode = selection["mode"]
         modes = backend.model_router.mode_summary()
         return {
             "backend": True,
@@ -172,7 +190,9 @@ def attach(app, backend):
             "active_requests": backend.REQUEST_CANCELLATIONS.active_count,
             "active_conversation_id": backend.console_runtime.store().active_id(),
             "mode": mode,
-            "model": modes[mode]["model_name"],
+            "model": selection["current_model"],
+            "model_variant": selection.get("model_variant"),
+            "reasoning_effort": selection.get("reasoning_effort"),
             "normal_model": modes["normal"]["model_name"],
             "serious_model": modes["serious"]["model_name"],
             "available_modes": modes,

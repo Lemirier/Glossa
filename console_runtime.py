@@ -7,6 +7,7 @@ from datetime import datetime
 
 from console_store import ConsoleStore, ConversationError
 from conversation_context import ConversationContext
+from rolling_context import Checkpoint
 from usage_tracking import configure_sink, usage_scope
 
 
@@ -17,6 +18,7 @@ class ConsoleRuntime:
         self._stores = {}
         self._locks = {}
         self._contexts = {}
+        self._temporary_chat = threading.Lock()
         store = self.store()
         backend.history.clear()
         backend.history.extend(store.get(store.active_id())["context"])
@@ -32,6 +34,11 @@ class ConsoleRuntime:
     def _key(self, cid):
         return (self.backend.memory_store.data_dir.resolve(), cid)
 
+    @staticmethod
+    def _checkpoint(store, conversation, retained):
+        saved = Checkpoint(**store.load_checkpoint(conversation["id"]))
+        return saved.for_history(conversation["context"], retained)
+
     def busy(self, cid):
         with self._guard:
             lock = self._locks.get(self._key(cid))
@@ -41,8 +48,13 @@ class ConsoleRuntime:
     def request_scope(self, req):
         b = self.backend
         if req.session_id:
-            with usage_scope(private=True):
-                yield
+            if not self._temporary_chat.acquire(blocking=False):
+                raise ConversationError("这段临时对话正在生成回复，请稍后再试。")
+            try:
+                with usage_scope(private=True):
+                    yield
+            finally:
+                self._temporary_chat.release()
             return
         store = self.store()
         with self._guard:
@@ -67,15 +79,18 @@ class ConsoleRuntime:
             (b._CONSOLE_REQUEST, b._CONSOLE_REQUEST.set({"id": cid, "request_id": req.request_id, "memory_enabled": bool(conversation["memory_enabled"]), "store": store})),
         ]
         try:
-            with usage_scope(cid, req.request_id):
-                yield
-        finally:
+            retained = list(chat_history)
+            context.sync(retained)
+            context.checkpoint = self._checkpoint(store, conversation, retained)
             try:
-                store.save_context(cid, chat_history)
+                with usage_scope(cid, req.request_id):
+                    yield
             finally:
-                for variable, token in reversed(bindings):
-                    variable.reset(token)
-                lock.release()
+                store.save_context(cid, chat_history, context.checkpoint)
+        finally:
+            for variable, token in reversed(bindings):
+                variable.reset(token)
+            lock.release()
 
     def activate(self, cid, *, save_previous=True):
         b = self.backend
@@ -87,7 +102,9 @@ class ConsoleRuntime:
             old = store.active_id()
             self._contexts[self._key(old)] = b.conversation_context
             if save_previous:
-                store.save_context(old, b.history)
+                # The first action after restarting can be a conversation switch.
+                retained = list(b.history)
+                store.save_context(old, retained, self._checkpoint(store, store.get(old), retained))
             store.activate(cid)
             b.history = deque(conversation["context"], maxlen=b.HISTORY_TURN_LIMIT * 2 or None)
             b.conversation_context = self._contexts.setdefault(self._key(cid), ConversationContext())
@@ -115,10 +132,12 @@ class ConsoleRuntime:
             ):
                 raise ConversationError("请先结束当前生成，再另开对话。")
             old_history = list(b._current_history())
-            contribute_memory = bool(store.get(old)["memory_enabled"])
+            previous = store.get(old)
+            contribute_memory = bool(previous["memory_enabled"])
             switch_desktop = old == store.active_id()
             with b.request_commit_gate():
-                created = store.create_successor(old, old_history, "新对话 " + datetime.now().strftime("%m-%d %H:%M:%S"), activate=switch_desktop)
+                created = store.create_successor(old, old_history, "新对话 " + datetime.now().strftime("%m-%d %H:%M:%S"),
+                                                 activate=switch_desktop, checkpoint=self._checkpoint(store, previous, old_history))
                 self._contexts[self._key(old)] = b._current_context()
                 if switch_desktop:
                     b.history = deque(maxlen=b.HISTORY_TURN_LIMIT * 2 or None)

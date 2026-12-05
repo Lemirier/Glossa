@@ -88,18 +88,60 @@ class FrontendV2Tests(unittest.TestCase):
             reopened = glossa_desktop.ReasoningControl(w)
         self.assertEqual(reopened.effort, "xhigh")
 
+    def test_strata_switch_preloads_on_click_and_only_marks_serious_requests(self):
+        w = self.window
+        w.show_input()
+        button = w.conversation.strata_button
+        self.assertTrue(button.isHidden())
+        w.set_mode_visual("serious")
+        self.settle()
+        self.assertTrue(button.isVisible())
+        self.assertFalse(button.isChecked())
+        plus = w.conversation.attachment_button
+        for draft in ("单行", "一\n二\n三"):
+            w.entry.setText(draft)
+            self.settle()
+            self.assertEqual(button.geometry().center().y(), plus.geometry().center().y())
+            self.assertLess(button.geometry().right(), plus.x())
+            self.assertLess(plus.geometry().right(), w.entry.x())
+        with patch.object(w, "_start_worker") as worker, patch("glossa_desktop.requests.post") as post:
+            post.return_value.json.return_value = {"ok": True}
+            QTest.mouseClick(button, Qt.LeftButton)
+            worker.call_args.args[0]()
+            token = post.call_args.kwargs["json"]["request_id"]
+            self.assertEqual(post.call_args.kwargs["json"], {"request_id": token, "enabled": True})
+            self.assertIn("已开启", button.toolTip())
+            w.send_payload({"message": "你好"})
+            post.side_effect = ConnectionError
+            worker.call_args.args[0]()
+            self.assertTrue(post.call_args.kwargs["json"]["strata"])
+            post.side_effect = None
+            w.set_mode_visual("normal")
+            worker.call_args.args[0]()
+            self.assertEqual(post.call_args.kwargs["json"], {"request_id": token, "enabled": False})
+            w._strata_prepared(token, True)
+            self.assertTrue(button.isHidden())
+            w.set_mode_visual("serious")
+            self.assertFalse(button.isChecked())
+            self.assertEqual(button.toolTip(), "启动 Strata 高速处理")
+
     def test_reasoning_bar_selects_each_drawn_stop_by_mouse_and_keyboard(self):
         from chat_modes import EFFORT_LABELS, MODE_EFFORTS
 
+        self.enterContext(patch.object(self.window, "_post_mode_preference"))
         control = self.window.reasoning_control
         slider = control.slider
         self.assertEqual(slider.size(), control.size())
         for mode, levels in MODE_EFFORTS.items():
             self.window.set_mode_visual(mode)
+            if mode == "takeover":
+                levels = levels * 2
             for i, effort in enumerate(levels):
                 x = round(slider.INSET + i * (slider.width() - 2 * slider.INSET) / (len(levels) - 1))
                 QTest.mouseClick(slider, Qt.LeftButton, pos=QPoint(x, slider.height()//2))
                 self.assertEqual(control.effort, effort)
+                if mode == "takeover":
+                    self.assertEqual(control.model_variant, "sol" if i < 3 else "astra")
                 self.assertIn(EFFORT_LABELS[effort], slider.toolTip())
             QTest.keyClick(slider, Qt.Key_Home)
             QTest.keyClick(slider, Qt.Key_Right)
@@ -111,6 +153,27 @@ class FrontendV2Tests(unittest.TestCase):
             control.apply_material("carbon")
             self.assertTrue(slider.carbon)
             self.assertEqual(control.effort, levels[-1])
+
+    def test_takeover_choice_is_remembered_and_snapshotted_when_sending(self):
+        w = self.window
+        w.takeover_models.update(sol="model-a", astra="model-b")
+        w.set_mode_visual("takeover")
+        control = w.reasoning_control
+        with patch.object(w, "_post_mode_preference"), patch.object(w, "_start_worker") as worker:
+            control.slider.setValue(4)
+            w.set_mode_visual("normal")
+            w.set_mode_visual("takeover")
+            self.assertEqual((control.model_variant, control.effort), ("astra", "high"))
+            self.assertEqual(w.current_model_name, "model-b")
+            w.send_payload({"message": "接着第三步"})
+            control.slider.setValue(0)
+            self.assertEqual(w.turn.model, "model-b")
+            self.assertEqual(w.current_model_name, "model-a")
+            with patch("glossa_desktop.requests.post", side_effect=ConnectionError) as post:
+                worker.call_args.args[0]()
+        sent = post.call_args.kwargs["json"]
+        self.assertEqual((sent["mode"], sent["model_variant"], sent["reasoning_effort"]),
+                         ("takeover", "astra", "high"))
 
     def mouse_event(
         self,
@@ -697,14 +760,15 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.show_input()
         self.settle()
         button = self.window.conversation.status_strip.body_toggle_button
+        star = self.window.conversation.status_strip.expand_button
         self.assertFalse(button.isVisible())
 
         self.window.set_bubble("这段回答可以单独收起，输入框仍然留在原位。")
         self.settle()
         self.assertTrue(self.window.bubble.isVisible())
         self.assertTrue(button.isVisible())
-        self.assertEqual(button.text(), "收起回答")
-        self.assertEqual(button.accessibleName(), "收起回答")
+        self.assertEqual(button.text(), "收起气泡")
+        self.assertEqual(button.accessibleName(), "收起气泡")
         self.assertIs(button.parentWidget(), self.window.bubble)
         self.assertGreater(button.x(), self.window.bubble.width() // 2)
         self.assertLessEqual(button.geometry().bottom(), self.window.bubble.text_edit.y())
@@ -715,6 +779,7 @@ class FrontendV2Tests(unittest.TestCase):
             self.window.entry.rect().bottomLeft()
         ).y()
 
+        # First click on gear collapses the bubble only; gear becomes '收起对话框', star becomes '展开气泡'
         button.click()
         self.settle(0.05)
         self.assertEqual(self.window.ui_state, UiState.CONVERSATION)
@@ -722,8 +787,11 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertTrue(self.window.conversation.status_strip.isVisible())
         self.assertTrue(self.window.entry.isVisible())
         self.assertEqual(self.window.bubble_text, "这段回答可以单独收起，输入框仍然留在原位。")
-        self.assertEqual(button.text(), "展开回答")
-        self.assertEqual(button.accessibleName(), "展开回答")
+        self.assertEqual(button.text(), "收起对话框")
+        self.assertEqual(button.accessibleName(), "收起对话框")
+        self.assertTrue(star.isVisible())
+        self.assertEqual(star.text(), "展开气泡")
+        self.assertEqual(star.accessibleName(), "展开气泡")
         self.assertLess(self.window.conversation.height(), before_height)
         self.assertEqual(self.window.conversation.geometry().bottom(), before_bottom)
         self.assertEqual(self.window.overlay_side, before_side)
@@ -743,12 +811,15 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.ui_state, UiState.CONVERSATION)
         self.assertFalse(self.window.bubble.isVisible())
         self.assertTrue(button.isVisible())
-        self.assertEqual(button.text(), "展开回答")
+        self.assertEqual(button.text(), "收起对话框")
+        self.assertTrue(star.isVisible())
+        self.assertEqual(star.text(), "展开气泡")
 
-        button.click()
+        # Clicking star expands the collapsed bubble back
+        star.click()
         self.settle(0.05)
         self.assertTrue(self.window.bubble.isVisible())
-        self.assertEqual(button.text(), "收起回答")
+        self.assertEqual(button.text(), "收起气泡")
         self.assertEqual(self.window.bubble.text_edit.toPlainText(), self.window.bubble_text)
 
         self.window.show_focus("history")
@@ -756,10 +827,16 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.step_back_ui()
         self.settle()
         self.assertTrue(self.window.bubble.isVisible())
-        self.assertEqual(button.text(), "收起回答")
+        self.assertEqual(button.text(), "收起气泡")
 
+        # Clicking gear once collapses bubble; clicking gear a second time collapses the whole dialog to SILENT
         button.click()
-        self.window.set_ui_state(UiState.SILENT, animate=False)
+        self.settle(0.05)
+        self.assertEqual(self.window.ui_state, UiState.CONVERSATION)
+        self.assertTrue(self.window.answer_collapsed)
+        button.click()
+        self.settle()
+        self.assertEqual(self.window.ui_state, UiState.SILENT)
         self.window.unread_message = "静默期间收到的新回答"
         self.window.set_ui_state(UiState.CONVERSATION, animate=False)
         self.assertFalse(self.window.answer_collapsed)
@@ -774,6 +851,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.conversation.set_busy(True)
         self.window.apply_stream_event({"type": "text_delta", "delta": "第一段"})
         button = self.window.conversation.status_strip.body_toggle_button
+        star = self.window.conversation.status_strip.expand_button
         self.assertTrue(self.window.bubble.isVisible())
 
         button.click()
@@ -781,7 +859,9 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.bubble_text, "第一段第二段")
         self.assertEqual(self.window.bubble.text_edit.toPlainText(), "第一段第二段")
         self.assertFalse(self.window.bubble.isVisible())
-        self.assertEqual(button.text(), "展开回答")
+        self.assertEqual(button.text(), "收起对话框")
+        self.assertTrue(star.isVisible())
+        self.assertEqual(star.text(), "展开气泡")
         self.assertTrue(self.window.busy)
         self.assertEqual(self.window.active_request_id, "current-request")
         self.assertTrue(self.window.conversation.status_strip.stop_button.isVisible())
@@ -802,7 +882,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.apply_stream_event({"type": "text_delta", "delta": "新回答"})
         self.assertTrue(self.window.bubble.isVisible())
         self.assertTrue(button.isVisible())
-        self.assertEqual(button.text(), "收起回答")
+        self.assertEqual(button.text(), "收起气泡")
 
     def test_long_body_is_bounded_and_expand_opens_current_turn(self):
         self.window.show_input()
@@ -813,18 +893,26 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertIsNotNone(area)
         self.assertLessEqual(self.window.bubble.height(), int(area.height() * 0.40) + 1)
         self.assertTrue(self.window.bubble.overflow)
-        self.assertTrue(self.window.conversation.status_strip.expand_button.isVisible())
+        star = self.window.conversation.status_strip.expand_button
+        self.assertTrue(star.isVisible())
+        self.assertEqual(star.text(), "展开全文")
 
+        # Collapse bubble with gear -> star stays visible as '展开气泡'
         self.window.conversation.status_strip.body_toggle_button.click()
         self.settle(0.05)
         self.assertFalse(self.window.bubble.isVisible())
-        self.assertFalse(self.window.conversation.status_strip.expand_button.isVisible())
-        self.window.conversation.status_strip.body_toggle_button.click()
+        self.assertTrue(star.isVisible())
+        self.assertEqual(star.text(), "展开气泡")
+
+        # First click on star expands bubble -> star switches back to '展开全文'
+        star.click()
         self.settle(0.05)
         self.assertTrue(self.window.bubble.isVisible())
-        self.assertTrue(self.window.conversation.status_strip.expand_button.isVisible())
+        self.assertTrue(star.isVisible())
+        self.assertEqual(star.text(), "展开全文")
 
-        self.window.conversation.status_strip.expand_button.click()
+        # Second click on star (bubble already open) opens full AnswerReader
+        star.click()
         self.settle()
         self.assertEqual(self.window.ui_state, UiState.CONVERSATION)
         self.assertTrue(self.window.reader.isVisible())
@@ -1243,6 +1331,25 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.focus_panel.core_memory_editor.toPlainText(), "写回核心")
         self.assertEqual(self.window.focus_panel.core_memory_status.text(), "核心记忆已保存")
 
+    def test_takeover_editor_writes_the_scope_it_loaded(self):
+        w = self.window
+        w.set_mode_visual("takeover")
+        payload = Mock()
+        payload.json.return_value = {"content": "用户的重要记忆"}
+        with (
+            patch.object(w, "_start_worker", side_effect=lambda worker, name: worker()),
+            patch.object(glossa_desktop.requests, "get", return_value=payload) as get,
+            patch.object(glossa_desktop.requests, "put", return_value=payload) as put,
+        ):
+            w.refresh_core_memory_async()
+            self.assertEqual(get.call_args.kwargs["params"], {"scope": "takeover"})
+            self.assertEqual(w.focus_panel.core_memory_scope, "takeover")
+            w.set_mode_visual("normal")
+            w.save_core_memory_async("用户的重要记忆")
+            self.assertEqual(put.call_args.kwargs["params"], {"scope": "takeover"})
+            w.refresh_core_memory_async()
+            self.assertEqual(get.call_args.kwargs["params"], {"scope": "local"})
+
     def test_stale_async_generations_cannot_overwrite_newer_ui_state(self):
         old_mode = self.window._next_async_generation("mode")
         new_mode = self.window._next_async_generation("mode")
@@ -1534,11 +1641,15 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertFalse(self.window.bubble.isVisible())
         self.assertEqual(
             self.window.conversation.status_strip.body_toggle_button.text(),
-            "展开回答",
+            "收起对话框",
+        )
+        self.assertEqual(
+            self.window.conversation.status_strip.expand_button.text(),
+            "展开气泡",
         )
         self.assertIn("未写入记忆", self.window.conversation.status_strip.stage_label.text())
 
-    def test_fire_spirit_signal_priority(self):
+    def test_maple_companion_signal_priority(self):
         self.window.mode = "serious"
         self.window.backend_available = False
         self.window.unread_message = "有提醒"
@@ -1561,6 +1672,12 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.conversation._material, "lamplit")
         self.assertEqual(self.window.focus_panel._material, "lamplit")
 
+        self.window.set_mode_visual("takeover")
+        self.assertEqual(self.window.current_material(), "sovereign")
+        self.assertEqual(self.window.bubble.material, "sovereign")
+        self.assertEqual(self.window.conversation._material, "sovereign")
+        self.assertEqual(self.window.focus_panel._material, "sovereign")
+
         self.window._activate_temporary_ui("temp-session-id")
         self.assertEqual(self.window.current_material(), "carbon")
         self.assertEqual(self.window.bubble.material, "carbon")
@@ -1568,7 +1685,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.focus_panel._material, "carbon")
 
         self.window._restore_normal_ui()
-        self.assertEqual(self.window.current_material(), "lamplit")
+        self.assertEqual(self.window.current_material(), "sovereign")
         self.window.set_mode_visual("normal")
         self.assertEqual(self.window.current_material(), "daylight")
 
@@ -1629,7 +1746,7 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.focus_panel.set_active_tab("history")
         self.window.focus_panel.set_turns(
             [
-                {"request_id": "t1", "user_text": "火灵在哪里", "assistant_text": "在手账旁边"},
+                {"request_id": "t1", "user_text": "枫枝在哪里", "assistant_text": "在手账旁边"},
                 {"request_id": "t2", "user_text": "写一段 Python", "assistant_text": "print(42)"},
             ]
         )
@@ -1773,6 +1890,127 @@ class FrontendV2Tests(unittest.TestCase):
         for step in range(1, 30):
             conv.tick_time_light(t_end + step * 0.04, busy=False)
         self.assertEqual(conv._light_intensity, 0.0)
+
+    def test_gear_toggle_stays_visible_while_generating_with_open_bubble(self):
+        w = self.window
+        w.show_input()
+        gear = w.conversation.status_strip.body_toggle_button
+        with patch.object(w, "_start_worker"):
+            w.send_payload({"message": "第一问"})
+            w.apply_reply({"ok": True, "request_id": w.active_request_id, "reply": "上一轮回答内容"})
+            self.app.processEvents()
+            self.assertTrue(w.bubble.isVisible())
+            self.assertTrue(gear.isVisible())
+
+            # Sending a follow-up keeps the previous reply bubble open while thinking;
+            # the top-right gear toggle must remain visible during thinking AND streaming!
+            w.send_payload({"message": "第二问"})
+            self.app.processEvents()
+            self.assertTrue(w.busy)
+            self.assertTrue(w.bubble.isVisible())
+            self.assertTrue(gear.isVisible())
+            self.assertIs(gear.parentWidget(), w.bubble)
+
+            # Elapsed/token status refreshes during thinking must not hide the gear
+            w.conversation.status_strip.set_elapsed(6)
+            w.conversation.status_strip.set_output_tokens(42, False)
+            self.app.processEvents()
+            self.assertTrue(gear.isVisible())
+
+            # Streaming deltas arrive -> gear stays visible and on top-right of bubble
+            w.apply_stream_event({"type": "text_delta", "request_id": w.active_request_id, "delta": "正在流式输出新的回答。"})
+            self.app.processEvents()
+            self.assertTrue(w.bubble.isVisible())
+            self.assertTrue(gear.isVisible())
+            self.assertGreater(gear.x(), w.bubble.width() // 2)
+
+            # Clicking the gear while generating collapses the bubble and moves mini-gear beside star
+            star = w.conversation.status_strip.expand_button
+            gear.click()
+            self.app.processEvents()
+            self.assertFalse(w.bubble.isVisible())
+            self.assertTrue(gear.isVisible())
+            self.assertEqual(gear.text(), "收起对话框")
+            self.assertIs(gear.parentWidget(), w.conversation.status_strip)
+            self.assertTrue(star.isVisible())
+            self.assertEqual(star.text(), "展开气泡")
+            # Clicking star expands the bubble back
+            star.click()
+            self.app.processEvents()
+            self.assertTrue(w.bubble.isVisible())
+            self.assertTrue(gear.isVisible())
+            self.assertEqual(gear.text(), "收起气泡")
+            # Collapsing bubble then clicking gear again collapses the whole dialog to SILENT
+            gear.click()
+            self.app.processEvents()
+            self.assertEqual(w.ui_state, UiState.CONVERSATION)
+            self.assertFalse(w.bubble.isVisible())
+            gear.click()
+            self.app.processEvents()
+            self.assertEqual(w.ui_state, UiState.SILENT)
+
+    def test_sovereign_takeover_opaque_surfaces_causality_light_and_selector(self):
+        from PySide6.QtCore import QPoint, QSize, Qt
+        from PySide6.QtGui import QImage
+        from glossa_frontend import compute_solar_state
+
+        w = self.window
+        w.set_mode_visual("takeover")
+        self.assertEqual(w.current_material(), "sovereign")
+        self.assertEqual(w.reasoning_control.size(), QSize(174, 46))
+
+        # Sovereign bubble & deck stay 100% opaque (alpha == 255) with cool frost-alabaster tones
+        w.show_input()
+        w.set_bubble("## 因果收束\n\n`conv_out(5, 2, 2) == 2`")
+        w.conversation.set_body_visible(True)
+        w.bubble.resize(420, 200)
+        w.conversation.resize(500, 320)
+        w.conversation.layout().activate()
+        self.app.processEvents()
+
+        bubble_img = QImage(w.bubble.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        bubble_img.fill(Qt.GlobalColor.transparent)
+        w.bubble.render(bubble_img, QPoint(0, 0))
+        b_col = bubble_img.pixelColor(w.bubble.width() // 2, w.bubble.height() // 2)
+        self.assertEqual(b_col.alpha(), 255)
+        self.assertGreaterEqual(b_col.blue(), b_col.red())
+
+        # Sovereign generating light varies smoothly across phases & stays opaque
+        s_dawn = compute_solar_state(0.08, sovereign=True)
+        s_crimson = compute_solar_state(0.64, sovereign=True)
+        s_dusk = compute_solar_state(0.89, sovereign=True)
+        self.assertNotEqual(s_dawn.glow_rgb, s_crimson.glow_rgb)
+        self.assertNotEqual(s_crimson.light_rgb, s_dusk.light_rgb)
+
+        conv = w.conversation
+        conv.set_body_visible(False)
+        conv.resize(500, 128)
+        conv.layout().activate()
+        self.app.processEvents()
+        samples = []
+        for ph in (0.10, 0.64, 0.89):
+            conv._time_phase = ph
+            conv._light_intensity = 1.0
+            conv.composer.set_time_light(ph, 1.0)
+            deck_img = QImage(conv.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            deck_img.fill(Qt.GlobalColor.transparent)
+            conv.render(deck_img, QPoint(0, 0))
+            d_col = deck_img.pixelColor(conv.composer.geometry().center())
+            self.assertEqual(d_col.alpha(), 255)
+            samples.append((d_col.red(), d_col.green(), d_col.blue()))
+        self.assertNotEqual(samples[0], samples[2])
+
+        # Floating twin-wing Sol/Astra selector renders cleanly for every stop (both sovereign & carbon)
+        slider = w.reasoning_control.slider
+        for is_carbon in (False, True):
+            slider.carbon = is_carbon
+            for stop in range(6):
+                slider.setValue(stop)
+                slider.sync_mode("takeover")
+                s_img = QImage(slider.size(), QImage.Format.Format_ARGB32_Premultiplied)
+                s_img.fill(Qt.GlobalColor.transparent)
+                slider.render(s_img, QPoint(0, 0))
+                self.assertGreater(s_img.width(), 150)
 
 
 if __name__ == "__main__":

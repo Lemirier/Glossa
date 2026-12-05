@@ -9,16 +9,15 @@ from pathlib import Path
 
 from app_logging import CHILD_STREAM_ENV, LOG_PATH, configure_logging, get_logger
 from api_auth import api_headers, ensure_api_token
-from identity import INSTANCE_MUTEX_NAME, WINDOW_TITLE
+from identity import API_BASE_URL, API_HOST, API_PORT, INSTANCE_MUTEX_NAME, SHUTDOWN_EVENT_NAME, WINDOW_TITLE
 from ollama_lifecycle import OllamaLifecycle
 from temporary_session import clear_marker
 
 
 BASE_DIR = Path(__file__).resolve().parent
-LIVE_URL = "http://127.0.0.1:8765/live"
+LIVE_URL = f"{API_BASE_URL}/live"
 SW_HIDE = 0
 MUTEX_NAME = INSTANCE_MUTEX_NAME
-SHUTDOWN_EVENT_NAME = "Local\\GlossaShutdownRequested"
 DESKTOP_WINDOW_TITLE = WINDOW_TITLE
 SW_RESTORE = 9
 WAIT_OBJECT_0 = 0
@@ -273,7 +272,7 @@ def main() -> int:
     try:
         clear_marker()
         shutdown_event = create_shutdown_event()
-        ollama = OllamaLifecycle(BASE_DIR / "config" / "models.json")
+        ollama = OllamaLifecycle(BASE_DIR / "config" / "models.json", private=os.name == "nt")
         ollama.start(start_process, cancelled=lambda: shutdown_requested(shutdown_event))
         backend = start_process(
             [
@@ -282,13 +281,14 @@ def main() -> int:
                 "uvicorn",
                 "main:app",
                 "--host",
-                "127.0.0.1",
+                API_HOST,
                 "--port",
-                "8765",
+                str(API_PORT),
                 "--log-level",
                 "warning",
             ],
             "backend",
+            extra_env=ollama.backend_env,
         )
 
         if not wait_for_backend():

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -97,7 +98,7 @@ def _serve_in_job(name: str, command: list[str]) -> int:
     )
 
 
-def _stop_job(job) -> None:
+def _stop_job(job, *, require_empty=False) -> None:
     import pywintypes
     import win32job
 
@@ -109,17 +110,46 @@ def _stop_job(job) -> None:
         while win32job.QueryInformationJobObject(job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]:
             if time.monotonic() >= deadline:
                 LOGGER.warning("owned_ollama_job_exit_timeout")
+                if require_empty:
+                    raise RuntimeError("旧模型的进程还在退出。")
                 break
             time.sleep(0.05)
     except pywintypes.error:
         LOGGER.exception("owned_ollama_job_shutdown_failed")
-    finally:
-        job.Close()
+        if require_empty:
+            raise
+    job.Close()
+
+
+def listener_pid(port: int) -> int | None:
+    """Identify the IPv4 loopback listener without starting a console helper."""
+    import ctypes
+    from ctypes import wintypes
+
+    size = wintypes.DWORD()
+    get_table = ctypes.windll.iphlpapi.GetExtendedTcpTable
+    for _ in range(3):
+        table = ctypes.create_string_buffer(size.value) if size.value else None
+        error = get_table(table, ctypes.byref(size), False, socket.AF_INET, 3, 0)  # OWNER_PID_LISTENER
+        if error == 122:
+            continue
+        if error or not table:
+            break
+        import struct
+        rows = struct.unpack_from("<I", table)[0]
+        for index in range(rows):
+            _, addr, local_port, _, _, pid = struct.unpack_from("<6I", table, 4 + 24 * index)
+            if addr == 0x0100007f and socket.ntohs(local_port & 0xffff) == port:
+                return pid
+        break
+    return None
 
 
 class OllamaLifecycle:
-    def __init__(self, config_path: Path):
+    def __init__(self, config_path: Path, *, private=False):
         self.base_url = local_ollama_url(config_path)
+        self.private = private
+        self.backend_env = {}
         self.process: subprocess.Popen | None = None
         self._job = None
 
@@ -135,7 +165,12 @@ class OllamaLifecycle:
             return
         if self.process is not None:
             return
-        if ollama_ready(self.base_url):
+        if self.private:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            self.base_url = f"http://127.0.0.1:{port}"
+        elif ollama_ready(self.base_url):
             LOGGER.info("ollama_existing_service_reused")
             return
         command = [str(find_ollama_executable()), "serve"]
@@ -144,14 +179,29 @@ class OllamaLifecycle:
                 name = "Local\\GlossaOllama-" + uuid4().hex
                 self._job = _create_job(name)
                 command = [sys.executable, str(Path(__file__).resolve()), name, *command]
-            self.process = start_process(
-                command, "ollama", extra_env={"OLLAMA_HOST": self.base_url.removeprefix("http://")},
-            )
+            env = {"OLLAMA_HOST": self.base_url.removeprefix("http://")}
+            if self.private:
+                env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+            self.process = start_process(command, "ollama", extra_env=env)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if cancelled():
                     raise RuntimeError("Glossa startup was cancelled")
                 if ollama_ready(self.base_url):
+                    if self.private:
+                        import win32api
+                        import win32job
+                        pid = listener_pid(port)
+                        if not pid:
+                            raise RuntimeError("Cannot verify the private Ollama listener")
+                        handle = win32api.OpenProcess(0x1000, False, pid)
+                        try:
+                            if not win32job.IsProcessInJob(handle, self._job):
+                                raise RuntimeError("Ollama listener does not belong to Glossa")
+                        finally:
+                            handle.Close()
+                        self.backend_env = {"GLOSSA_PRIVATE_OLLAMA_URL": self.base_url,
+                                            "GLOSSA_PRIVATE_OLLAMA_PID": str(pid)}
                     LOGGER.info("ollama_service_ready supervisor_pid=%d", self.process.pid)
                     return
                 if self.process.poll() is not None:

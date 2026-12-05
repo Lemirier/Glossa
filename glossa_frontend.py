@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QTextBrowser,
     QTextEdit,
@@ -50,9 +51,9 @@ from PySide6.QtWidgets import (
 )
 
 from attachments import ClipboardImage
-from chat_modes import DEFAULT_EFFORT, EFFORT_LABELS, MODE_EFFORTS, MODE_LABELS, normalize_mode
+from chat_modes import DEFAULT_EFFORT, MODE_EFFORTS, MODE_LABELS, normalize_mode
 from data_paths import resolve_data_dir
-from glossa_effort import EffortSlider
+from glossa_effort import EffortSlider, TAKEOVER_PRESETS
 from glossa_motion import animations_enabled
 from glossa_paint import build_gear_path
 from glossa_theme import (
@@ -86,10 +87,11 @@ def model_size_label(model_name: str) -> str:
 
 
 class ReasoningControl(QFrame):
+    preset_changed = Signal()
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("reasoningControl")
-        self.setFixedSize(158, 40)
         self.settings = QSettings(str(resolve_data_dir() / "desktop.ini"), QSettings.IniFormat)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -101,31 +103,49 @@ class ReasoningControl(QFrame):
 
     def set_mode(self, mode):
         self.mode = normalize_mode(mode)
+        size = (174, 46) if self.mode == "takeover" else (158, 40)
+        self.setFixedSize(*size)
         levels = MODE_EFFORTS[self.mode]
         default = DEFAULT_EFFORT[self.mode]
         value = self.settings.value("effort/" + self.mode, default)
+        index = levels.index(value if value in levels else default)
+        count = len(levels)
+        if self.mode == "takeover":
+            variant = self.settings.value("takeover/model_variant", "sol")
+            preset = (variant, levels[index])
+            index = TAKEOVER_PRESETS.index(preset) if preset in TAKEOVER_PRESETS else 0
+            count = len(TAKEOVER_PRESETS)
         with QSignalBlocker(self.slider):
-            self.slider.setRange(0, len(levels) - 1)
-            self.slider.setValue(levels.index(value if value in levels else default))
+            self.slider.setRange(0, count - 1)
+            self.slider.setValue(index)
         self.slider.sync_mode(self.mode)
         self._update_description()
 
     @property
     def effort(self):
+        if self.mode == "takeover":
+            return TAKEOVER_PRESETS[self.slider.value()][1]
         return MODE_EFFORTS[self.mode][self.slider.value()]
 
+    @property
+    def model_variant(self):
+        return TAKEOVER_PRESETS[self.slider.value()][0] if self.mode == "takeover" else None
+
     def _changed(self):
+        if self.mode == "takeover":
+            self.settings.setValue("takeover/model_variant", self.model_variant)
         self.settings.setValue("effort/" + self.mode, self.effort)
         self.settings.sync()
         self._update_description()
+        self.preset_changed.emit()
 
     def _update_description(self):
-        label = EFFORT_LABELS[self.effort]
-        levels = MODE_EFFORTS[self.mode]
+        labels = [self.slider.stop_label(i) for i in range(self.slider.maximum() + 1)]
         position = self.slider.value() + 1
-        self.slider.setToolTip(f"{MODE_LABELS[self.mode]} · {label}（{position}/{len(levels)}）")
+        self.slider.setAccessibleName("模型与思考强度" if self.mode == "takeover" else "思考强度")
+        self.slider.setToolTip(f"{MODE_LABELS[self.mode]} · {labels[position - 1]}（{position}/{len(labels)}）")
         self.slider.setAccessibleDescription(
-            f"{self.slider.toolTip()}。从左到右为{'、'.join(EFFORT_LABELS[key] for key in levels)}。"
+            f"{self.slider.toolTip()}。从左到右为{'、'.join(labels)}。"
             "使用左右方向键调节，下次发送生效。")
 
     def apply_material(self, material):
@@ -166,7 +186,11 @@ class AttachIconButton(QPushButton):
 
         if hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            wash = QColor(255, 255, 255, 115) if self._material == "carbon" else QColor(255, 248, 232, 128)
+            wash = (
+                QColor(255, 255, 255, 150)
+                if self._material == "sovereign"
+                else (QColor(255, 255, 255, 115) if self._material == "carbon" else QColor(255, 248, 232, 128))
+            )
             painter.setBrush(wash)
             painter.drawEllipse(rect)
 
@@ -181,7 +205,39 @@ class AttachIconButton(QPushButton):
         painter.end()
 
 
-class WaxSealSendButton(QPushButton):
+class StrataButton(QPushButton):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._material = "daylight"
+        self.setObjectName("strataButton")
+        self.setAccessibleName("Strata 高速处理")
+        self.setToolTip("启动 Strata 高速处理")
+        self.setCheckable(True)
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide()
+
+    def set_material(self, material: str) -> None:
+        self._material = material or "daylight"
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = get_palette(self._material)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(0.5, 0.5)
+        active = self.isChecked()
+        painter.setPen(QPen(parse_qcolor(p.brass if self.hasFocus() else p.ink_muted), 1)
+                       if self.hasFocus() or self.underMouse() else Qt.PenStyle.NoPen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(1, 1, 23, 23), 7, 7)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(parse_qcolor("#ab6b19" if active else p.ink_muted))
+        painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in
+                            ((15, 3.5), (6, 14), (11.5, 14), (10, 21.5), (19, 10.5), (13.5, 10.5))]))
+
+
+class ClockHandSendButton(QPushButton):
     """Quiet ink-charcoal chronometer send circle with champagne rim and watch-hand arrow."""
 
     def __init__(self, text: str = "↑", parent: QWidget | None = None):
@@ -201,12 +257,22 @@ class WaxSealSendButton(QPushButton):
         enabled = self.isEnabled()
         hovered = self.underMouse() and enabled
         carbon = self._material == "carbon"
+        sovereign = self._material == "sovereign"
 
         if enabled:
-            base_col = parse_qcolor(p.ember_hover if hovered else p.ember)
-            ring_col = parse_qcolor(p.brass_light if hovered else p.brass)
-            ring_col.setAlpha(225 if hovered else 190)
-            arrow_col = parse_qcolor(p.on_ember)
+            if sovereign:
+                base_col = QColor("#10131A" if hovered else "#1A1E28")
+                ring_col = QColor("#DF384A" if hovered else "#C02535")
+                arrow_col = QColor("#F7FAFD")
+            else:
+                base_col = parse_qcolor(p.ember_hover if hovered else p.ember)
+                ring_col = parse_qcolor(p.brass_light if hovered else p.brass)
+                ring_col.setAlpha(225 if hovered else 190)
+                arrow_col = parse_qcolor(p.on_ember)
+        elif sovereign:
+            base_col = QColor(210, 219, 230, 255)
+            ring_col = QColor(122, 136, 156, 218)
+            arrow_col = QColor(62, 72, 88, 215)
         elif carbon:
             base_col = QColor(198, 210, 222, 255)
             ring_col = QColor(138, 156, 174, 210)
@@ -216,7 +282,7 @@ class WaxSealSendButton(QPushButton):
             ring_col = QColor(168, 138, 102, 208)
             arrow_col = QColor(102, 80, 60, 215)
 
-        painter.setPen(QPen(ring_col, 1.15))
+        painter.setPen(QPen(ring_col, 1.25 if (sovereign and enabled) else 1.15))
         painter.setBrush(base_col)
         painter.drawEllipse(rect)
 
@@ -268,7 +334,11 @@ class LedgerPillButton(QPushButton):
 
         if hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            wash = QColor(255, 255, 255, 118) if self._material == "carbon" else QColor(255, 248, 232, 132)
+            wash = (
+                QColor(255, 255, 255, 152)
+                if self._material == "sovereign"
+                else (QColor(255, 255, 255, 118) if self._material == "carbon" else QColor(255, 248, 232, 132))
+            )
             painter.setBrush(wash)
             painter.drawRoundedRect(rect, 6.0, 6.0)
 
@@ -304,6 +374,7 @@ class PaperPlaneButton(QPushButton):
     def paintEvent(self, _event):
         palette = get_palette(self._material)
         carbon = self._material == "carbon"
+        sovereign = self._material == "sovereign"
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor(0, 0, 0, 1))
@@ -312,10 +383,18 @@ class PaperPlaneButton(QPushButton):
             p.translate(0, 1)
 
         pill = QRectF(2.0, 1.5, self.width() - 4.0, self.height() - 3.0)
-        fill = QColor(232, 238, 244, 255) if carbon else QColor(246, 236, 218, 255)
+        fill = (
+            QColor(243, 246, 251, 255)
+            if sovereign
+            else (QColor(232, 238, 244, 255) if carbon else QColor(246, 236, 218, 255))
+        )
         if lit:
             fill = fill.lighter(103)
-        rim = QColor(136, 154, 172, 225) if carbon else QColor(178, 144, 102, 225)
+        rim = (
+            (QColor(184, 37, 52, 235) if lit else QColor(90, 104, 126, 225))
+            if sovereign
+            else (QColor(136, 154, 172, 225) if carbon else QColor(178, 144, 102, 225))
+        )
         p.setBrush(fill)
         p.setPen(QPen(rim, 1.0))
         p.drawRoundedRect(pill, 8.5, 8.5)
@@ -329,23 +408,23 @@ class PaperPlaneButton(QPushButton):
         p.end()
 
 
-class PlumBranchButton(LedgerPillButton):
-    """Pure precision brass gear toggle button (zero drawn UI text) to collapse/expand the answer."""
+class AnswerGearButton(LedgerPillButton):
+    """Pure precision brass gear collapse button: collapses bubble, then collapses dialog."""
 
     def __init__(self, parent):
-        super().__init__("收起回答", parent)
+        super().__init__("收起气泡", parent)
         self.collapsed = False
         self._gear_open = build_gear_path(0.0, 0.0, 10, 9.6, 7.4, r_hub=3.6)
         self._gear_mini = build_gear_path(0.0, 0.0, 10, 7.8, 6.0, r_hub=2.9)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setToolTip("收起回答")
-        self.setAccessibleName("收起回答")
+        self.setToolTip("收起气泡")
+        self.setAccessibleName("收起气泡")
 
     def set_collapsed(self, collapsed):
         if self.collapsed == collapsed:
             return
         self.collapsed = collapsed
-        label = "展开回答" if collapsed else "收起回答"
+        label = "收起对话框" if collapsed else "收起气泡"
         self.setText(label)
         self.setAccessibleName(label)
         self.setToolTip(label)
@@ -357,6 +436,7 @@ class PlumBranchButton(LedgerPillButton):
 
     def paintEvent(self, event):
         carbon = self._material == "carbon"
+        sovereign = self._material == "sovereign"
         lit = self.underMouse() or self.hasFocus()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -366,20 +446,28 @@ class PlumBranchButton(LedgerPillButton):
         cy = self.height() / 2.0 + (0.8 if self.isDown() else 0.0)
         halo_r = 9.5 if self.collapsed else 11.4
 
-        # Solid opaque warm glazed porcelain halo disk with antique bronze bezel
-        halo_fill = (
-            QColor(238, 244, 250, 255) if lit else QColor(230, 237, 244, 255)
-        ) if carbon else (
-            QColor(251, 243, 229, 255) if lit else QColor(245, 234, 216, 255)
-        )
-        halo_rim = QColor(136, 154, 172, 232) if carbon else QColor(178, 144, 102, 235)
+        # Solid opaque glazed porcelain halo disk
+        if sovereign:
+            halo_fill = QColor(248, 250, 254, 255) if lit else QColor(242, 246, 251, 255)
+            halo_rim = QColor(184, 37, 52, 238) if lit else QColor(88, 100, 122, 232)
+        elif carbon:
+            halo_fill = QColor(238, 244, 250, 255) if lit else QColor(230, 237, 244, 255)
+            halo_rim = QColor(136, 154, 172, 232)
+        else:
+            halo_fill = QColor(251, 243, 229, 255) if lit else QColor(245, 234, 216, 255)
+            halo_rim = QColor(178, 144, 102, 235)
         p.setBrush(halo_fill)
         p.setPen(QPen(halo_rim, 1.0))
         p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
 
-        hi = QColor("#CFD9E3" if carbon else "#E5C68E")
-        mid = QColor("#97A8B8" if carbon else "#BA9154")
-        lo = QColor("#6C7E90" if carbon else "#825E31")
+        if sovereign:
+            hi = QColor("#E4ECF6")
+            mid = QColor("#7E8FA8")
+            lo = QColor("#2D3444")
+        else:
+            hi = QColor("#CFD9E3" if carbon else "#E5C68E")
+            mid = QColor("#97A8B8" if carbon else "#BA9154")
+            lo = QColor("#6C7E90" if carbon else "#825E31")
         if lit:
             hi = hi.lighter(108)
             mid = mid.lighter(106)
@@ -395,22 +483,34 @@ class PlumBranchButton(LedgerPillButton):
         p.setPen(QPen(lo.darker(114), 0.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(self._gear_mini if self.collapsed else self._gear_open)
 
-        hub_r = 1.3 if self.collapsed else 1.5
+        hub_r = 1.4 if self.collapsed else 1.65
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#3E4A56" if carbon else "#3B2E26"))
+        p.setBrush(QColor("#B82534" if sovereign else ("#3E4A56" if carbon else "#3B2E26")))
         p.drawEllipse(QPointF(0.0, 0.0), hub_r, hub_r)
         p.restore()
         p.end()
 
 
 class ExpandStarButton(LedgerPillButton):
-    """Pure geometric faceted 8-point astrolabe star button replacing '展开全文' text."""
+    """Pure geometric faceted 8-point astrolabe star: expands collapsed bubble, then opens full reader."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__("展开全文", parent)
+        self.expand_bubble_mode = False
         self.setFocusPolicy(Qt.StrongFocus)
         self.setToolTip("展开全文")
         self.setAccessibleName("展开全文")
+
+    def set_expand_bubble_mode(self, expand_bubble: bool) -> None:
+        target = bool(expand_bubble)
+        if self.expand_bubble_mode == target:
+            return
+        self.expand_bubble_mode = target
+        label = "展开气泡" if target else "展开全文"
+        self.setText(label)
+        self.setAccessibleName(label)
+        self.setToolTip(label)
+        self.update()
 
     def sizeHint(self) -> QSize:
         return QSize(24, 22)
@@ -420,6 +520,7 @@ class ExpandStarButton(LedgerPillButton):
 
     def paintEvent(self, _event) -> None:
         carbon = self._material == "carbon"
+        sovereign = self._material == "sovereign"
         enabled = self.isEnabled()
         lit = enabled and (self.underMouse() or self.hasFocus())
         p = QPainter(self)
@@ -433,7 +534,11 @@ class ExpandStarButton(LedgerPillButton):
 
         if lit:
             p.setPen(Qt.NoPen)
-            halo = QColor(246, 250, 254, 195) if carbon else QColor(253, 247, 236, 210)
+            halo = (
+                QColor(250, 253, 255, 220)
+                if sovereign
+                else (QColor(246, 250, 254, 195) if carbon else QColor(253, 247, 236, 210))
+            )
             p.setBrush(halo)
             p.drawEllipse(QPointF(cx, cy), 10.2, 10.2)
 
@@ -442,14 +547,24 @@ class ExpandStarButton(LedgerPillButton):
         if lit:
             p.scale(1.06, 1.06)
 
-        ring_col = QColor("#7E92A6" if carbon else "#AA8450")
-        diag_col = QColor("#8296AA" if carbon else "#9D7744")
-        facet_hi = QColor("#E4EDF5" if carbon else "#EED39C")
-        facet_lo = QColor("#788EA4" if carbon else "#9E743D")
-        outline = QColor("#445566" if carbon else "#594027")
-        core_fill = QColor("#EEF3F8" if carbon else "#F7EFE1")
+        if sovereign:
+            ring_col = QColor("#B82534")
+            diag_col = QColor("#4C586E")
+            facet_hi = QColor("#F4F8FD")
+            facet_lo = QColor("#3A4458")
+            outline = QColor("#171B24")
+            core_fill = QColor("#FFF7F8")
+            core_outline = QColor("#B82534")
+        else:
+            ring_col = QColor("#7E92A6" if carbon else "#AA8450")
+            diag_col = QColor("#8296AA" if carbon else "#9D7744")
+            facet_hi = QColor("#E4EDF5" if carbon else "#EED39C")
+            facet_lo = QColor("#788EA4" if carbon else "#9E743D")
+            outline = QColor("#445566" if carbon else "#594027")
+            core_fill = QColor("#EEF3F8" if carbon else "#F7EFE1")
+            core_outline = outline
         if lit:
-            ring_col = ring_col.lighter(110)
+            ring_col = ring_col.lighter(112)
             diag_col = diag_col.lighter(110)
             facet_hi = facet_hi.lighter(107)
             facet_lo = facet_lo.lighter(108)
@@ -522,7 +637,7 @@ class ExpandStarButton(LedgerPillButton):
             QPointF(0.0, r_c),
             QPointF(-r_c, 0.0),
         ])
-        core_pen = QPen(outline, 0.55, Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin)
+        core_pen = QPen(core_outline, 0.62 if sovereign else 0.55, Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin)
         core_pen.setMiterLimit(4.0)
         p.setBrush(core_fill)
         p.setPen(core_pen)
@@ -567,74 +682,81 @@ class SolarLightState:
     veil_rgb: tuple[int, int, int]
 
 
-def compute_solar_state(phase: float, *, carbon: bool = False) -> SolarLightState:
-    """Map continuous cycle phase [0, 1) to C1-continuous Dawn -> Noon -> Sunset -> Twilight lighting."""
+def compute_solar_state(phase: float, *, carbon: bool = False, sovereign: bool = False) -> SolarLightState:
+    """Map continuous cycle phase [0, 1) to C1-continuous sky atmosphere (or Sovereign Rime-Causality sweep)."""
     p = float(phase) % 1.0
-    day_end = 0.78
+    day_end = 0.76
 
-    if carbon:
-        # Cool silver-blueprint diurnal cycle for temporary sessions
-        dawn_l, dawn_g, dawn_s = (242, 248, 255), (192, 214, 238), (74, 92, 114)
-        noon_l, noon_g, noon_s = (255, 255, 255), (222, 236, 250), (96, 112, 128)
-        gold_l, gold_g, gold_s = (232, 242, 252), (168, 196, 224), (58, 74, 96)
-        dusk_l, dusk_g, dusk_s = (210, 226, 242), (144, 172, 204), (44, 58, 78)
-        veil_rgb = (40, 54, 72)
+    if sovereign:
+        # Serene Sovereign Prismatic Rime Refraction -> Zenith Clarity -> Crimson-Frost Convergence -> Obsidian Calm
+        dawn_l, dawn_g, dawn_s = (255, 255, 255), (218, 235, 255), (42, 50, 70)
+        noon_l, noon_g, noon_s = (255, 255, 255), (236, 245, 255), (56, 66, 86)
+        gold_l, gold_g, gold_s = (255, 246, 248), (236, 186, 198), (44, 38, 58)
+        dusk_l, dusk_g, dusk_s = (242, 246, 255), (196, 168, 184), (28, 34, 50)
+        veil_rgb = (24, 29, 44)
+        twi_l, twi_g = (244, 248, 255), (192, 206, 226)
+    elif carbon:
+        dawn_l, dawn_g, dawn_s = (242, 249, 255), (186, 212, 240), (76, 94, 118)
+        noon_l, noon_g, noon_s = (255, 255, 255), (222, 238, 252), (104, 118, 134)
+        gold_l, gold_g, gold_s = (228, 239, 252), (160, 192, 226), (56, 72, 96)
+        dusk_l, dusk_g, dusk_s = (206, 224, 244), (138, 168, 204), (42, 56, 78)
+        veil_rgb = (44, 58, 78)
+        twi_l, twi_g = (222, 236, 250), (168, 194, 222)
     else:
-        # Warm sunlit champagne-porcelain diurnal cycle harmonizing with forest & Glossa
-        dawn_l, dawn_g, dawn_s = (255, 232, 206), (248, 198, 158), (112, 74, 72)
-        noon_l, noon_g, noon_s = (255, 252, 240), (255, 239, 198), (118, 92, 66)
-        gold_l, gold_g, gold_s = (255, 222, 156), (242, 170, 88), (88, 52, 64)
-        dusk_l, dusk_g, dusk_s = (246, 184, 132), (214, 130, 92), (64, 38, 58)
-        veil_rgb = (58, 34, 54)
+        # Expressive, painterly Dawn (rose-apricot) -> Noon (pure ivory) -> Golden Hour (honey-amber) -> Twilight (velvet plum)
+        dawn_l, dawn_g, dawn_s = (255, 226, 198), (246, 186, 148), (118, 78, 86)
+        noon_l, noon_g, noon_s = (255, 253, 244), (255, 242, 206), (130, 106, 80)
+        gold_l, gold_g, gold_s = (255, 214, 142), (238, 156, 78), (90, 50, 68)
+        dusk_l, dusk_g, dusk_s = (244, 174, 122), (210, 120, 88), (64, 38, 62)
+        veil_rgb = (66, 40, 66)
+        twi_l, twi_g = (242, 234, 222), (198, 178, 162)
 
     if p < day_end:
         u = p / day_end
         sun_x = 0.06 + 0.88 * u
         altitude = math.sin(math.pi * u)
         slant = (0.5 - u) * 1.45
-        # Soft sunrise/sunset fade envelope so transition into twilight is C1-smooth
-        day_strength = min(_smoothstep(0.0, 0.08, u), 1.0 - _smoothstep(0.90, 1.0, u))
-        day_strength = 0.28 + 0.72 * day_strength
+        day_strength = min(_smoothstep(0.0, 0.10, u), 1.0 - _smoothstep(0.88, 1.0, u))
+        day_strength = 0.24 + 0.76 * day_strength
 
-        if u < 0.46:
-            t = _smoothstep(0.0, 0.46, u)
+        if u < 0.44:
+            t = _smoothstep(0.0, 0.44, u)
             light_rgb = _lerp_rgb(dawn_l, noon_l, t)
             glow_rgb = _lerp_rgb(dawn_g, noon_g, t)
             shadow_rgb = _lerp_rgb(dawn_s, noon_s, t)
-            dusk_strength = (1.0 - t) * 0.28
-        elif u < 0.84:
-            t = _smoothstep(0.46, 0.84, u)
+            dusk_strength = (1.0 - t) * 0.30
+        elif u < 0.82:
+            t = _smoothstep(0.44, 0.82, u)
             light_rgb = _lerp_rgb(noon_l, gold_l, t)
             glow_rgb = _lerp_rgb(noon_g, gold_g, t)
             shadow_rgb = _lerp_rgb(noon_s, gold_s, t)
-            dusk_strength = t * 0.28
+            dusk_strength = t * 0.26
         else:
-            t = _smoothstep(0.84, 1.0, u)
+            t = _smoothstep(0.82, 1.0, u)
             light_rgb = _lerp_rgb(gold_l, dusk_l, t)
             glow_rgb = _lerp_rgb(gold_g, dusk_g, t)
             shadow_rgb = _lerp_rgb(gold_s, dusk_s, t)
-            dusk_strength = 0.28 + 0.42 * t
+            dusk_strength = 0.26 + 0.48 * t
     else:
-        # Twilight nocturne passage: sunset fades on right -> hushed starlit dusk -> dawn rises on left
         w = (p - day_end) / (1.0 - day_end)
         altitude = 0.0
         if w < 0.5:
             t = _smoothstep(0.0, 0.5, w)
             sun_x = 0.94
             slant = -0.72
-            day_strength = 0.28 * (1.0 - t)
-            dusk_strength = 0.70 + 0.30 * t
-            light_rgb = _lerp_rgb(dusk_l, (238, 228, 214) if not carbon else (220, 234, 248), t)
-            glow_rgb = _lerp_rgb(dusk_g, (196, 174, 152) if not carbon else (166, 192, 218), t)
+            day_strength = 0.24 * (1.0 - t)
+            dusk_strength = 0.74 + 0.26 * t
+            light_rgb = _lerp_rgb(dusk_l, twi_l, t)
+            glow_rgb = _lerp_rgb(dusk_g, twi_g, t)
             shadow_rgb = dusk_s
         else:
             t = _smoothstep(0.5, 1.0, w)
             sun_x = 0.06
             slant = 0.72
-            day_strength = 0.28 * t
-            dusk_strength = 1.0 - 0.72 * t
-            light_rgb = _lerp_rgb((238, 228, 214) if not carbon else (220, 234, 248), dawn_l, t)
-            glow_rgb = _lerp_rgb((196, 174, 152) if not carbon else (166, 192, 218), dawn_g, t)
+            day_strength = 0.24 * t
+            dusk_strength = 1.0 - 0.70 * t
+            light_rgb = _lerp_rgb(twi_l, dawn_l, t)
+            glow_rgb = _lerp_rgb(twi_g, dawn_g, t)
             shadow_rgb = _lerp_rgb(dusk_s, dawn_s, t)
 
     return SolarLightState(
@@ -651,7 +773,7 @@ def compute_solar_state(phase: float, *, carbon: bool = False) -> SolarLightStat
 
 
 class ComposerWellFrame(QFrame):
-    """Solid opaque recessed warm glazed champagne writing well with solar passage lighting."""
+    """Solid opaque recessed warm glazed champagne writing well with broad atmospheric sky-light."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -674,8 +796,13 @@ class ComposerWellFrame(QFrame):
         rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
         radius = 11.0
         carbon = self._material == "carbon"
+        sovereign = self._material == "sovereign"
 
-        if carbon:
+        if sovereign:
+            fill = QColor(245, 248, 252, 255)
+            outer_rim = QColor(80, 92, 114, 168)
+            inner_shade = QColor(26, 32, 46, 32)
+        elif carbon:
             fill = QColor(238, 243, 248, 255)
             outer_rim = QColor(142, 158, 174, 170)
             inner_shade = QColor(78, 94, 110, 36)
@@ -695,167 +822,91 @@ class ComposerWellFrame(QFrame):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPath(clip)
 
-        # Time-passing diurnal light & recess shadow while generating
+        # Wide, seamless full-canvas diurnal horizon atmosphere while generating (zero sharp stripes)
         inten = self._light_intensity
+        solar: SolarLightState | None = None
         if inten > 0.005:
-            solar = compute_solar_state(self._time_phase, carbon=carbon)
+            solar = compute_solar_state(self._time_phase, carbon=carbon, sovereign=sovereign)
             painter.save()
             painter.setClipPath(clip)
 
             sun_px = rect.left() + solar.sun_x * rect.width()
+            lr, lg, lb = solar.light_rgb
+            gr, gg, gb = solar.glow_rgb
+            sr, sg, sb = solar.shadow_rgb
 
-            # 1. Soft sunlit floor pool gliding horizontally with the sun
             if solar.day_strength > 0.01:
-                pool = QRadialGradient(
-                    QPointF(sun_px, rect.top() + rect.height() * 0.25),
-                    max(rect.width() * 0.44, 120.0),
-                )
-                lr, lg, lb = solar.light_rgb
-                gr, gg, gb = solar.glow_rgb
-                pool.setColorAt(0.0, QColor(lr, lg, lb, int(round(122 * inten * solar.day_strength))))
-                pool.setColorAt(0.45, QColor(gr, gg, gb, int(round(52 * inten * solar.day_strength))))
-                pool.setColorAt(1.0, QColor(gr, gg, gb, 0))
-                painter.fillRect(rect, pool)
-
-                # 2. Physical recess wall shadow: light from left casts shadow off left inner wall (and vice versa)
-                sr, sg, sb = solar.shadow_rgb
-                horizon_factor = 1.0 - 0.65 * solar.altitude
+                # 1. Broad, soft full-width horizon gradient from sunlit side -> serene ambient shade side
+                horizon_weight = 0.28 + 0.72 * (1.0 - solar.altitude)
                 if solar.sun_x < 0.5:
-                    wall_shadow = QLinearGradient(rect.left(), rect.top(), rect.left() + rect.width() * 0.34, rect.top())
-                    wall_shadow.setColorAt(0.0, QColor(sr, sg, sb, int(round(58 * inten * solar.day_strength * horizon_factor))))
-                    wall_shadow.setColorAt(1.0, QColor(sr, sg, sb, 0))
-                    painter.fillRect(rect, wall_shadow)
+                    wash = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
                 else:
-                    wall_shadow = QLinearGradient(rect.right(), rect.top(), rect.right() - rect.width() * 0.34, rect.top())
-                    wall_shadow.setColorAt(0.0, QColor(sr, sg, sb, int(round(58 * inten * solar.day_strength * horizon_factor))))
-                    wall_shadow.setColorAt(1.0, QColor(sr, sg, sb, 0))
-                    painter.fillRect(rect, wall_shadow)
+                    wash = QLinearGradient(rect.right(), rect.top(), rect.left(), rect.bottom())
+                wash.setColorAt(0.0, QColor(gr, gg, gb, int(round(88 * inten * solar.day_strength))))
+                wash.setColorAt(0.42, QColor(lr, lg, lb, int(round(32 * inten * solar.day_strength))))
+                wash.setColorAt(0.76, QColor(sr, sg, sb, int(round(18 * inten * solar.day_strength * horizon_weight))))
+                wash.setColorAt(1.0, QColor(sr, sg, sb, int(round(48 * inten * solar.day_strength * horizon_weight))))
+                painter.fillRect(rect, wash)
 
-                # 2b. Unified pivoting slanted window-light shaft & soft mullion shadow (sub-pixel aligned to deck)
-                slope = solar.slant * 0.45
-                dir_sign = 1.0 if solar.slant >= 0 else -1.0
-                parent = self.parentWidget()
-                deck_rect = parent._deck_rect() if parent is not None and hasattr(parent, "_deck_rect") else None
-                if deck_rect is not None:
-                    deck_sun_local = (deck_rect.left() + solar.sun_x * deck_rect.width()) - float(self.x())
-                    y_anchor = deck_rect.top() - float(self.y())
-                else:
-                    deck_sun_local = sun_px
-                    y_anchor = rect.top()
+                # 2. Wide soft elliptical skylight pool drifting slowly along the upper horizon
+                painter.save()
+                painter.translate(sun_px, rect.top() + 4.0)
+                painter.scale(1.65, 0.72)
+                pool = QRadialGradient(QPointF(0.0, 0.0), max(rect.width() * 0.36, 150.0))
+                pool.setColorAt(0.0, QColor(lr, lg, lb, int(round(115 * inten * solar.day_strength))))
+                pool.setColorAt(0.50, QColor(gr, gg, gb, int(round(46 * inten * solar.day_strength))))
+                pool.setColorAt(1.0, QColor(gr, gg, gb, 0))
+                painter.fillRect(QRectF(-420.0, -140.0, 840.0, 280.0), pool)
+                painter.restore()
 
-                y0 = rect.top() - 6.0
-                y1 = rect.bottom() + 6.0
-                x_top = deck_sun_local + slope * (y0 - y_anchor)
-                x_bot = deck_sun_local + slope * (y1 - y_anchor)
-                x_mid = 0.5 * (x_top + x_bot)
-                shaft = QPolygonF([
-                    QPointF(x_top - 42.0, y0),
-                    QPointF(x_top + 42.0, y0),
-                    QPointF(x_bot + 42.0, y1),
-                    QPointF(x_bot - 42.0, y1),
-                ])
-                b_grad = QLinearGradient(QPointF(x_mid - 42.0, rect.center().y()), QPointF(x_mid + 42.0, rect.center().y()))
-                pk = int(round(56 * inten * solar.day_strength))
-                b_grad.setColorAt(0.0, QColor(lr, lg, lb, 0))
-                b_grad.setColorAt(0.28, QColor(lr, lg, lb, int(round(pk * 0.55))))
-                b_grad.setColorAt(0.50, QColor(lr, lg, lb, pk))
-                b_grad.setColorAt(0.72, QColor(lr, lg, lb, int(round(pk * 0.55))))
-                b_grad.setColorAt(1.0, QColor(lr, lg, lb, 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(b_grad)
-                painter.drawPolygon(shaft)
-
-                # Soft mullion shadow bar trailing the shaft (continuous across deck -> well step)
-                m_top = x_top + dir_sign * 44.0
-                m_bot = x_bot + dir_sign * 44.0
-                m_mid = 0.5 * (m_top + m_bot)
-                mullion = QPolygonF([
-                    QPointF(m_top - 13.0, y0),
-                    QPointF(m_top + 13.0, y0),
-                    QPointF(m_bot + 13.0, y1),
-                    QPointF(m_bot - 13.0, y1),
-                ])
-                m_grad = QLinearGradient(QPointF(m_mid - 13.0, rect.center().y()), QPointF(m_mid + 13.0, rect.center().y()))
-                mpk = int(round(22 * inten * solar.day_strength))
-                m_grad.setColorAt(0.0, QColor(sr, sg, sb, 0))
-                m_grad.setColorAt(0.30, QColor(sr, sg, sb, int(round(mpk * 0.6))))
-                m_grad.setColorAt(0.50, QColor(sr, sg, sb, mpk))
-                m_grad.setColorAt(0.70, QColor(sr, sg, sb, int(round(mpk * 0.6))))
-                m_grad.setColorAt(1.0, QColor(sr, sg, sb, 0))
-                painter.setBrush(m_grad)
-                painter.drawPolygon(mullion)
-
-            # 3. Gentle twilight dusk veil during evening/pre-dawn breath
+            # 3. Gentle velvety twilight dusk veil during evening/pre-dawn breath
             if solar.dusk_strength > 0.01:
                 vr, vg, vb = solar.veil_rgb
-                painter.fillRect(rect, QColor(vr, vg, vb, int(round(36 * inten * solar.dusk_strength))))
-
-            # 4. Whisper-fine sundial meridian & gliding solar light bead along bottom inner rim
-            track_left = rect.left() + 14.0
-            track_right = rect.right() - 14.0
-            track_y = rect.bottom() - 2.3
-            if track_right > track_left + 40.0:
-                tick_col = QColor(126, 146, 168) if carbon else QColor(164, 128, 86)
-                tick_col.setAlpha(int(round(62 * inten)))
-                painter.setPen(QPen(tick_col, 0.7))
-                painter.drawLine(QPointF(track_left, track_y), QPointF(track_right, track_y))
-                for i in range(9):
-                    tx = track_left + (track_right - track_left) * (i / 8.0)
-                    h = 2.9 if i == 4 else (2.1 if i % 2 == 0 else 1.4)
-                    painter.drawLine(QPointF(tx, track_y - h), QPointF(tx, track_y))
-
-                # Gliding solar bead (or hushed twilight starlight glint) on the meridian
-                bead_x = track_left + (track_right - track_left) * solar.sun_x
-                if solar.day_strength > 0.05:
-                    # Soft opposite gnomon shadow wedge along the meridian
-                    sr, sg, sb = solar.shadow_rgb
-                    shadow_len = max(6.0, (1.0 - solar.altitude * 0.72) * 32.0)
-                    shadow_dir = 1.0 if solar.sun_x < 0.5 else -1.0
-                    s_end_x = max(track_left, min(track_right, bead_x + shadow_dir * shadow_len))
-                    s_grad = QLinearGradient(bead_x, track_y, s_end_x, track_y)
-                    s_grad.setColorAt(0.0, QColor(sr, sg, sb, int(round(105 * inten * solar.day_strength))))
-                    s_grad.setColorAt(1.0, QColor(sr, sg, sb, 0))
-                    painter.setPen(QPen(s_grad, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                    painter.drawLine(QPointF(bead_x, track_y - 0.3), QPointF(s_end_x, track_y - 0.3))
-
-                    # Warm glowing solar pearl
-                    gr, gg, gb = solar.glow_rgb
-                    lr, lg, lb = solar.light_rgb
-                    halo = QRadialGradient(QPointF(bead_x, track_y - 0.5), 11.0)
-                    halo.setColorAt(0.0, QColor(lr, lg, lb, int(round(235 * inten * solar.day_strength))))
-                    halo.setColorAt(0.38, QColor(gr, gg, gb, int(round(145 * inten * solar.day_strength))))
-                    halo.setColorAt(1.0, QColor(gr, gg, gb, 0))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(halo)
-                    painter.drawEllipse(QPointF(bead_x, track_y - 0.5), 11.0, 4.2)
-                    painter.setBrush(QColor(lr, lg, lb, int(round(245 * inten * solar.day_strength))))
-                    painter.drawEllipse(QPointF(bead_x, track_y - 0.5), 1.9, 1.9)
-                else:
-                    # Hushed starlight shimmer at zenith during twilight
-                    mid_x = (track_left + track_right) * 0.5
-                    twi_halo = QRadialGradient(QPointF(mid_x, track_y - 0.5), 18.0)
-                    twi_col = (224, 236, 248) if carbon else (248, 236, 214)
-                    twi_halo.setColorAt(0.0, QColor(*twi_col, int(round(150 * inten * solar.dusk_strength))))
-                    twi_halo.setColorAt(1.0, QColor(*twi_col, 0))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(twi_halo)
-                    painter.drawEllipse(QPointF(mid_x, track_y - 0.5), 18.0, 3.8)
+                painter.fillRect(rect, QColor(vr, vg, vb, int(round(52 * inten * solar.dusk_strength))))
+                if solar.day_strength < 0.25:
+                    # Whisper-soft moonlight sheen along top-center during deepest twilight
+                    twi_k = 1.0 - solar.day_strength / 0.25
+                    moon = QRadialGradient(QPointF(rect.center().x(), rect.top() - 4.0), rect.width() * 0.44)
+                    mc = (242, 248, 255) if sovereign else ((224, 238, 252) if carbon else (252, 244, 228))
+                    moon.setColorAt(0.0, QColor(*mc, int(round(66 * inten * solar.dusk_strength * twi_k))))
+                    moon.setColorAt(1.0, QColor(*mc, 0))
+                    painter.fillRect(rect, moon)
 
             painter.restore()
 
-        # Outer bezel hairline (catches moving solar glow while generating)
-        if inten > 0.005:
-            solar = compute_solar_state(self._time_phase, carbon=carbon)
+        # Outer bezel hairline (softly illuminated on the sunlit edge while generating)
+        if solar is not None and inten > 0.005:
             sun_px = rect.left() + solar.sun_x * rect.width()
+            gx_center = _lerp(rect.center().x(), sun_px, _smoothstep(0.0, 0.24, solar.day_strength))
             lr, lg, lb = solar.light_rgb
             gr, gg, gb = solar.glow_rgb
-            rim_grad = QRadialGradient(QPointF(sun_px, rect.top()), max(rect.width() * 0.36, 95.0))
-            rim_grad.setColorAt(0.0, QColor(lr, lg, lb, int(round(235 * inten * max(0.35, solar.day_strength)))))
-            rim_grad.setColorAt(0.45, QColor(gr, gg, gb, int(round(195 * inten * max(0.35, solar.day_strength)))))
+            rim_grad = QRadialGradient(QPointF(gx_center, rect.top()), max(rect.width() * 0.50, 160.0))
+            rim_grad.setColorAt(0.0, QColor(lr, lg, lb, int(round(230 * inten * max(0.35, solar.day_strength)))))
+            rim_grad.setColorAt(0.50, QColor(gr, gg, gb, int(round(190 * inten * max(0.35, solar.day_strength)))))
             rim_grad.setColorAt(1.0, outer_rim)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(rim_grad, 1.15))
+            painter.setPen(QPen(rim_grad, 1.1))
             painter.drawRoundedRect(rect, radius, radius)
+
+            # Soft top-inner horizon highlight gliding along the upper edge of the input well
+            span = max(86.0, rect.width() * 0.28) if sovereign else max(108.0, rect.width() * 0.38)
+            x1 = max(rect.left() + radius, gx_center - span)
+            x2 = min(rect.right() - radius, gx_center + span)
+            if x2 > x1 + 12.0:
+                hi_line = QLinearGradient(x1, rect.top(), x2, rect.top())
+                peak_a = int(round(190 * inten * max(0.42, solar.day_strength)))
+                if sovereign:
+                    hi_line.setColorAt(0.0, QColor(184, 37, 52, 0))
+                    hi_line.setColorAt(0.32, QColor(192, 38, 54, int(round(peak_a * 0.72))))
+                    hi_line.setColorAt(0.50, QColor(255, 246, 248, peak_a))
+                    hi_line.setColorAt(0.68, QColor(192, 38, 54, int(round(peak_a * 0.72))))
+                    hi_line.setColorAt(1.0, QColor(184, 37, 52, 0))
+                else:
+                    hi_line.setColorAt(0.0, QColor(gr, gg, gb, 0))
+                    hi_line.setColorAt(0.5, QColor(lr, lg, lb, peak_a))
+                    hi_line.setColorAt(1.0, QColor(gr, gg, gb, 0))
+                painter.setPen(QPen(hi_line, 1.3 if sovereign else 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(QPointF(x1, rect.top() + 0.9), QPointF(x2, rect.top() + 0.9))
         else:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(outer_rim, 1.0))
@@ -866,7 +917,8 @@ class ComposerWellFrame(QFrame):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(rect.adjusted(0.8, 0.8, -0.8, -0.8), radius - 0.6, radius - 0.6)
         if not carbon:
-            painter.setPen(QPen(QColor(255, 251, 242, 195), 0.9))
+            glaze_bottom = QColor(255, 255, 255, 224) if sovereign else QColor(255, 251, 242, 195)
+            painter.setPen(QPen(glaze_bottom, 0.9))
             painter.drawLine(
                 QPointF(rect.left() + radius, rect.bottom() - 0.4),
                 QPointF(rect.right() - radius, rect.bottom() - 0.4),
@@ -899,18 +951,24 @@ class ReplyBladeButton(QPushButton):
         enabled = self.isEnabled()
         lit = enabled and (self.underMouse() or self.hasFocus())
         carbon = self.material == "carbon"
+        sovereign = self.material == "sovereign"
 
-        ink = QColor("#3E4A56" if carbon else "#44362C")
-        if not enabled:
-            ink = QColor("#8D8880" if carbon else "#8A7765")
-        elif lit:
-            ink = QColor("#22201E" if carbon else "#241B15")
-        accent = QColor("#92A4B5" if carbon else "#B89056")
-        glass = (
-            QColor(242, 247, 252, 255) if lit else QColor(235, 241, 247, 255)
-        ) if carbon else (
-            QColor(252, 245, 232, 255) if lit else QColor(247, 238, 223, 255)
-        )
+        if sovereign:
+            ink = QColor("#12151C" if lit else ("#202634" if enabled else "#7C8698"))
+            accent = QColor("#B82534")
+            glass = QColor(248, 251, 255, 255) if lit else QColor(240, 245, 251, 255)
+        else:
+            ink = QColor("#3E4A56" if carbon else "#44362C")
+            if not enabled:
+                ink = QColor("#8D8880" if carbon else "#8A7765")
+            elif lit:
+                ink = QColor("#22201E" if carbon else "#241B15")
+            accent = QColor("#92A4B5" if carbon else "#B89056")
+            glass = (
+                QColor(242, 247, 252, 255) if lit else QColor(235, 241, 247, 255)
+            ) if carbon else (
+                QColor(252, 245, 232, 255) if lit else QColor(247, 238, 223, 255)
+            )
 
         p.setOpacity(1.0 if enabled else 0.48)
         dy = 1.2 if self.isDown() else (-1.4 if lit else 0.0)
@@ -953,7 +1011,12 @@ class ReplyBladeButton(QPushButton):
             fold = QPainterPath(QPointF(1.8, -9.2))
             fold.lineTo(1.8, -4.6)
             fold.lineTo(6.4, -4.6)
-            p.setBrush(QColor(214, 192, 160, 155) if not carbon else QColor(196, 208, 220, 145))
+            fold_fill = (
+                QColor(196, 206, 222, 165)
+                if sovereign
+                else (QColor(196, 208, 220, 145) if carbon else QColor(214, 192, 160, 155))
+            )
+            p.setBrush(fold_fill)
             p.setPen(QPen(ink, 0.95, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.drawPath(fold)
             # Subtle ruled ink strokes
@@ -1172,15 +1235,21 @@ class TurnStatusStrip(QFrame):
         self.mode_label.setWordWrap(True)
         layout.addWidget(self.mode_label, 1)
 
-        self.body_toggle_button = PlumBranchButton(self)
-        self.body_toggle_button.setObjectName("statusAction")
-        self.body_toggle_button.clicked.connect(self.body_toggle_requested)
-        layout.addWidget(self.body_toggle_button)
+        self.right_push_spacer = QWidget(self)
+        self.right_push_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.right_push_spacer.setFixedHeight(0)
+        self.right_push_spacer.hide()
+        layout.addWidget(self.right_push_spacer, 1)
 
         self.expand_button = ExpandStarButton(self)
         self.expand_button.setObjectName("statusAction")
         self.expand_button.clicked.connect(self.expand_requested)
         layout.addWidget(self.expand_button, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.body_toggle_button = AnswerGearButton(self)
+        self.body_toggle_button.setObjectName("statusAction")
+        self.body_toggle_button.clicked.connect(self.body_toggle_requested)
+        layout.addWidget(self.body_toggle_button)
 
         self.draft_button = LedgerPillButton("切换草稿", self)
         self.draft_button.setToolTip("切换上条消息和新草稿，各自保留文字与附件")
@@ -1203,10 +1272,12 @@ class TurnStatusStrip(QFrame):
         self.draft_button.set_material(self._material)
         self.update()
 
+    def _is_mode_stage(self) -> bool:
+        # Older status events used these two prefixes for mode-only updates.
+        return self._stage.startswith(("普通模式", "认真模式"))
+
     def has_active_content(self) -> bool:
-        has_stage = bool(self._stage) and not (
-            self._stage.startswith("普通模式") or self._stage.startswith("认真模式")
-        )
+        has_stage = bool(self._stage) and not self._is_mode_stage()
         return bool(
             has_stage
             or self._evidence
@@ -1350,9 +1421,7 @@ class TurnStatusStrip(QFrame):
 
     def _refresh(self):
         has_stage = bool(self._stage)
-        is_redundant_mode_stage = has_stage and (
-            self._stage.startswith("普通模式") or self._stage.startswith("认真模式")
-        )
+        is_redundant_mode_stage = self._is_mode_stage()
         token_count = f"{'约 ' if self._estimated_tokens else ''}{self._output_tokens or 0} token"
         visible_stage = self._stage
         if self._busy and not visible_stage:
@@ -1384,10 +1453,13 @@ class TurnStatusStrip(QFrame):
         self.mode_label.setText(timing)
         self.mode_label.setVisible(not self._busy and not self._browsing_reply and bool(timing))
         self.mode_label.setToolTip(f"{mode_model} · 生成 {token_count}" if self._output_tokens is not None else mode_model)
+        has_left_stretch = (not self.stage_label.isHidden()) or (not self.mode_label.isHidden())
+        self.right_push_spacer.setVisible(not has_left_stretch)
         self.body_toggle_button.set_collapsed(self._body_collapsed)
         self.body_toggle_button.setVisible(self._body_available)
+        self.expand_button.set_expand_bubble_mode(self._body_collapsed)
         self.expand_button.setVisible(
-            (self._overflow or self._busy) and self._body_available and not self._body_collapsed
+            self._body_available and (self._body_collapsed or self._overflow or self._busy)
         )
         self.stop_button.setToolTip(self._stage if self._pause_pending else "保留当前回答、原问题和附件")
         self.stop_button.setEnabled(self.pause_available)
@@ -1707,16 +1779,18 @@ class ConversationChrome(QWidget):
         self.composer = ComposerWellFrame(self)
         self.composer.setObjectName("composerFrame")
         self.composer.setStyleSheet(qss("composer", self._material))
-        composer_layout = QHBoxLayout(self.composer)
-        composer_layout.setContentsMargins(6, 5, 6, 5)
-        composer_layout.setSpacing(7)
+        entry_row = QHBoxLayout(self.composer)
+        entry_row.setContentsMargins(6, 5, 6, 5)
+        entry_row.setSpacing(7)
 
+        self.strata_button = StrataButton(self.composer)
+        entry_row.addWidget(self.strata_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.attachment_button = AttachIconButton("＋", self.composer)
         self.attachment_button.setObjectName("attachmentButton")
         self.attachment_button.setFixedSize(30, 30)
         self.attachment_button.setToolTip("添加附件，也可拖入文件或在输入框按 Ctrl+V 粘贴截图")
         self.attachment_button.clicked.connect(self.attach_requested)
-        composer_layout.addWidget(self.attachment_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        entry_row.addWidget(self.attachment_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.entry = AutoGrowTextEdit(self.composer)
         self.entry.setObjectName("composerEntry")
@@ -1725,14 +1799,14 @@ class ConversationChrome(QWidget):
         self.entry.returnPressed.connect(self.send_requested)
         self.entry.escape_requested.connect(self.escape_requested)
         self.entry.height_changed.connect(lambda _height: self._content_geometry_changed())
-        composer_layout.addWidget(self.entry, 1, Qt.AlignmentFlag.AlignVCenter)
+        entry_row.addWidget(self.entry, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self.send_button = WaxSealSendButton("↑", self.composer)
+        self.send_button = ClockHandSendButton("↑", self.composer)
         self.send_button.setObjectName("sendButton")
         self.send_button.setFixedSize(32, 32)
         self.send_button.setToolTip("发送；Shift+Enter 换行")
         self.send_button.clicked.connect(self.send_requested)
-        composer_layout.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        entry_row.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addWidget(self.composer)
 
         self.bubble.hide()
@@ -1753,6 +1827,7 @@ class ConversationChrome(QWidget):
         self.attachment_bar.setStyleSheet(qss("attachment_bar", self._material))
         self.composer.setStyleSheet(qss("composer", self._material))
         self.composer.set_material(self._material)
+        self.strata_button.set_material(self._material)
         self.attachment_button.set_material(self._material)
         self.send_button.set_material(self._material)
         set_mat = getattr(self.bubble, "set_material", None)
@@ -1769,9 +1844,13 @@ class ConversationChrome(QWidget):
             button.adjustSize()
             button.move(self.bubble.width() - button.width() - 16, 2)
             button.show()
+            button.raise_()
         elif self.status_strip._body_collapsed and self.status_strip._body_available:
             if button.parentWidget() is not self.status_strip:
-                self.status_strip.status_row.insertWidget(2, button)
+                insert_at = self.status_strip.status_row.indexOf(self.status_strip.expand_button) + 1
+                if insert_at <= 0:
+                    insert_at = self.status_strip.status_row.count()
+                self.status_strip.status_row.insertWidget(insert_at, button)
             button.show()
         changed = (not self.bubble.isHidden()) != target
         if changed:
@@ -1810,6 +1889,7 @@ class ConversationChrome(QWidget):
             self.composer.set_time_light(self._time_phase, self._light_intensity)
         enabled = not self._session_switching
         self.entry.setEnabled(enabled)
+        self.strata_button.setEnabled(enabled and not busy)
         self.attachment_button.setEnabled(enabled)
         self.send_button.setEnabled(enabled and not busy and bool(self.entry.text().strip() or self.attachment_layout.count()))
         self.status_strip.set_busy(busy)
@@ -1930,22 +2010,32 @@ class ConversationChrome(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # L0: Soft warm twilight plum-umber crystal drop shadow
+        # L0: Soft crystal drop shadow
+        sovereign = p.name == "sovereign"
         for idx, (dy, spread, alpha) in enumerate(((5.5, 3.8, 18), (2.6, 1.6, 22), (1.0, 0.6, 26))):
             s_rect = deck.adjusted(-spread, dy - spread * 0.35, spread, dy + spread)
             painter.setPen(Qt.PenStyle.NoPen)
-            shadow_col = QColor(28, 38, 50, max(9, alpha - 4)) if p.name == "carbon" else QColor(34, 16, 24, alpha)
+            if sovereign:
+                shadow_col = QColor(14, 18, 28, alpha + 5)
+            elif p.name == "carbon":
+                shadow_col = QColor(28, 38, 50, max(9, alpha - 4))
+            else:
+                shadow_col = QColor(34, 16, 24, alpha)
             painter.setBrush(shadow_col)
             painter.drawRoundedRect(s_rect, 15.0 + idx, 15.0 + idx)
 
-        # L1: Unified Opaque Warm Sunlit Champagne-Porcelain Glazed Deck
+        # L1: Unified Opaque Glazed Porcelain Deck
         clip = QPainterPath()
         clip.addRoundedRect(deck, 14.0, 14.0)
         painter.save()
         painter.setClipPath(clip)
 
         grad = QLinearGradient(deck.topLeft(), deck.bottomRight())
-        if p.name == "carbon":
+        if sovereign:
+            grad.setColorAt(0.0, QColor(237, 241, 247, 255))
+            grad.setColorAt(0.54, QColor(227, 233, 242, 255))
+            grad.setColorAt(1.0, QColor(213, 221, 232, 255))
+        elif p.name == "carbon":
             grad.setColorAt(0.0, QColor(227, 234, 241, 255))
             grad.setColorAt(1.0, QColor(210, 220, 230, 255))
         elif p.name == "lamplit":
@@ -1956,9 +2046,16 @@ class ConversationChrome(QWidget):
             grad.setColorAt(1.0, QColor(223, 207, 188, 255))
         painter.fillPath(clip, grad)
 
-        # Subtle warm sunlit diagonal crystal-glaze reflection
+        # Subtle diagonal crystal-glaze reflection
         sheen = QLinearGradient(deck.topLeft(), QPointF(deck.left() + deck.width() * 0.74, deck.bottom()))
-        if p.name == "carbon":
+        if sovereign:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 118))
+            sheen.setColorAt(0.28, QColor(230, 242, 255, 34))
+            sheen.setColorAt(0.46, QColor(255, 255, 255, 0))
+            sheen.setColorAt(0.66, QColor(22, 28, 42, 12))
+            sheen.setColorAt(0.78, QColor(246, 250, 255, 48))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        elif p.name == "carbon":
             sheen.setColorAt(0.0, QColor(255, 255, 255, 92))
             sheen.setColorAt(0.28, QColor(255, 255, 255, 24))
             sheen.setColorAt(0.46, QColor(255, 255, 255, 0))
@@ -1973,101 +2070,60 @@ class ConversationChrome(QWidget):
             sheen.setColorAt(1.0, QColor(255, 250, 240, 0))
         painter.fillPath(clip, sheen)
 
-        # Time-passing diurnal light & shadow effect while Glossa is generating
+        # Time-passing full-canvas atmospheric horizon sky-light while Glossa is generating (zero vertical stripes!)
         inten = self._light_intensity
         solar: SolarLightState | None = None
         if inten > 0.005:
             carbon = p.name == "carbon"
-            solar = compute_solar_state(self._time_phase, carbon=carbon)
+            solar = compute_solar_state(self._time_phase, carbon=carbon, sovereign=sovereign)
             sun_px = deck.left() + solar.sun_x * deck.width()
             lr, lg, lb = solar.light_rgb
             gr, gg, gb = solar.glow_rgb
             sr, sg, sb = solar.shadow_rgb
 
-            # 1. Broad ambient diurnal sunlight bloom tracking the sun's arc
             if solar.day_strength > 0.01:
-                sun_y = deck.top() - 8.0 + (1.0 - solar.altitude) * 24.0
-                bloom = QRadialGradient(QPointF(sun_px, sun_y), max(deck.width() * 0.58, 210.0))
-                bloom.setColorAt(0.0, QColor(lr, lg, lb, int(round(142 * inten * solar.day_strength))))
-                bloom.setColorAt(0.44, QColor(gr, gg, gb, int(round(68 * inten * solar.day_strength))))
-                bloom.setColorAt(1.0, QColor(gr, gg, gb, 0))
-                painter.fillPath(clip, bloom)
-
-                # 2. Opposite raking sundial penumbra shadow (long at dawn/sunset, tight at noon)
-                horizon_weight = 0.35 + 0.65 * (1.0 - solar.altitude)
+                # 1. Smooth full-canvas directional sky-to-shadow wash across the entire porcelain deck
+                horizon_weight = 0.25 + 0.75 * (1.0 - solar.altitude)
                 if solar.sun_x < 0.5:
-                    s_grad = QLinearGradient(deck.right(), deck.bottom(), deck.left() + deck.width() * 0.25, deck.top())
+                    sky_wash = QLinearGradient(deck.left(), deck.top(), deck.right(), deck.bottom())
                 else:
-                    s_grad = QLinearGradient(deck.left(), deck.bottom(), deck.right() - deck.width() * 0.25, deck.top())
-                s_grad.setColorAt(0.0, QColor(sr, sg, sb, int(round(78 * inten * solar.day_strength * horizon_weight))))
-                s_grad.setColorAt(0.48, QColor(sr, sg, sb, int(round(26 * inten * solar.day_strength * horizon_weight))))
-                s_grad.setColorAt(1.0, QColor(sr, sg, sb, 0))
-                painter.fillPath(clip, s_grad)
+                    sky_wash = QLinearGradient(deck.right(), deck.top(), deck.left(), deck.bottom())
+                sky_wash.setColorAt(0.0, QColor(gr, gg, gb, int(round(108 * inten * solar.day_strength))))
+                sky_wash.setColorAt(0.38, QColor(lr, lg, lb, int(round(44 * inten * solar.day_strength))))
+                sky_wash.setColorAt(0.72, QColor(sr, sg, sb, int(round(28 * inten * solar.day_strength * horizon_weight))))
+                sky_wash.setColorAt(1.0, QColor(sr, sg, sb, int(round(86 * inten * solar.day_strength * horizon_weight))))
+                painter.fillPath(clip, sky_wash)
 
-                # 3. Pivoting slanted casement / sundial light shafts & whisper mullion shadow across the deck
-                slope = solar.slant * 0.45
-                dir_sign = 1.0 if solar.slant >= 0 else -1.0
-                y0 = deck.top() - 8.0
-                y1 = deck.bottom() + 8.0
-                for offset, half_w, alpha_peak in ((0.0, 44.0, 82), (68.0, 22.0, 46)):
-                    cx_top = sun_px + offset * dir_sign + slope * (y0 - deck.top())
-                    cx_bot = sun_px + offset * dir_sign + slope * (y1 - deck.top())
-                    cx_mid = 0.5 * (cx_top + cx_bot)
-                    shaft = QPolygonF([
-                        QPointF(cx_top - half_w, y0),
-                        QPointF(cx_top + half_w, y0),
-                        QPointF(cx_bot + half_w, y1),
-                        QPointF(cx_bot - half_w, y1),
-                    ])
-                    beam_grad = QLinearGradient(
-                        QPointF(cx_mid - half_w, deck.center().y()),
-                        QPointF(cx_mid + half_w, deck.center().y()),
-                    )
-                    pk = int(round(alpha_peak * inten * solar.day_strength))
-                    beam_grad.setColorAt(0.0, QColor(lr, lg, lb, 0))
-                    beam_grad.setColorAt(0.28, QColor(lr, lg, lb, int(round(pk * 0.55))))
-                    beam_grad.setColorAt(0.50, QColor(lr, lg, lb, pk))
-                    beam_grad.setColorAt(0.72, QColor(lr, lg, lb, int(round(pk * 0.55))))
-                    beam_grad.setColorAt(1.0, QColor(lr, lg, lb, 0))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(beam_grad)
-                    painter.drawPolygon(shaft)
+                # 2. Wide, ultra-soft elliptical horizon dome bloom (glides gently left -> zenith -> right)
+                painter.save()
+                sun_y = deck.top() - 6.0 + (1.0 - solar.altitude) * 18.0
+                painter.translate(sun_px, sun_y)
+                painter.scale(1.65, 0.78)
+                bloom = QRadialGradient(QPointF(0.0, 0.0), max(deck.width() * 0.42, 190.0))
+                bloom.setColorAt(0.0, QColor(lr, lg, lb, int(round(145 * inten * solar.day_strength))))
+                bloom.setColorAt(0.46, QColor(gr, gg, gb, int(round(68 * inten * solar.day_strength))))
+                bloom.setColorAt(1.0, QColor(gr, gg, gb, 0))
+                painter.fillRect(QRectF(-500.0, -240.0, 1000.0, 480.0), bloom)
+                painter.restore()
 
-                # Soft casement mullion shadow bar between primary & secondary light shafts
-                m_top = sun_px + 44.0 * dir_sign + slope * (y0 - deck.top())
-                m_bot = sun_px + 44.0 * dir_sign + slope * (y1 - deck.top())
-                m_mid = 0.5 * (m_top + m_bot)
-                mullion = QPolygonF([
-                    QPointF(m_top - 13.0, y0),
-                    QPointF(m_top + 13.0, y0),
-                    QPointF(m_bot + 13.0, y1),
-                    QPointF(m_bot - 13.0, y1),
-                ])
-                m_grad = QLinearGradient(
-                    QPointF(m_mid - 13.0, deck.center().y()),
-                    QPointF(m_mid + 13.0, deck.center().y()),
-                )
-                mpk = int(round(24 * inten * solar.day_strength))
-                m_grad.setColorAt(0.0, QColor(sr, sg, sb, 0))
-                m_grad.setColorAt(0.30, QColor(sr, sg, sb, int(round(mpk * 0.6))))
-                m_grad.setColorAt(0.50, QColor(sr, sg, sb, mpk))
-                m_grad.setColorAt(0.70, QColor(sr, sg, sb, int(round(mpk * 0.6))))
-                m_grad.setColorAt(1.0, QColor(sr, sg, sb, 0))
-                painter.setBrush(m_grad)
-                painter.drawPolygon(mullion)
-
-            # 4. Velvety twilight dusk veil as evening settles before dawn returns
+            # 3. Velvety twilight dusk veil as evening settles before dawn returns smoothly on the left
             if solar.dusk_strength > 0.01:
                 vr, vg, vb = solar.veil_rgb
-                painter.fillPath(clip, QColor(vr, vg, vb, int(round(46 * inten * solar.dusk_strength))))
-                # Soft starlight crescent bloom along top-center during deepest twilight
+                painter.fillPath(clip, QColor(vr, vg, vb, int(round(66 * inten * solar.dusk_strength))))
                 if solar.day_strength < 0.25:
-                    star_glow = QRadialGradient(QPointF(deck.center().x(), deck.top()), deck.width() * 0.36)
-                    sc = (224, 236, 248) if carbon else (252, 240, 218)
-                    twi_a = int(round(68 * inten * solar.dusk_strength * (1.0 - solar.day_strength / 0.25)))
+                    # Soft champagne-silver moonbeam resting along the upper-center arc during deepest twilight
+                    twi_k = 1.0 - solar.day_strength / 0.25
+                    painter.save()
+                    painter.translate(deck.center().x(), deck.top() - 4.0)
+                    painter.scale(1.8, 0.72)
+                    star_glow = QRadialGradient(QPointF(0.0, 0.0), deck.width() * 0.34)
+                    sc = (242, 248, 255) if sovereign else ((224, 238, 252) if carbon else (252, 244, 228))
+                    twi_a = int(round(92 * inten * solar.dusk_strength * twi_k))
                     star_glow.setColorAt(0.0, QColor(*sc, twi_a))
+                    star_glow.setColorAt(0.55, QColor(*sc, int(round(twi_a * 0.35))))
                     star_glow.setColorAt(1.0, QColor(*sc, 0))
-                    painter.fillPath(clip, star_glow)
+                    painter.fillRect(QRectF(-400.0, -180.0, 800.0, 360.0), star_glow)
+                    painter.restore()
 
         # Subtle divider in a temporary session with active status
         if (
@@ -2082,19 +2138,35 @@ class ConversationChrome(QWidget):
 
         painter.restore()
 
-        # L2: Warm sunlit-ivory to antique-bronze glazed bevel rim (catches moving sun while generating)
+        # L2: Glazed bevel rim (catches moving sun or sovereign crimson causality thread while generating)
         if p.name == "carbon":
             border_pen = QPen(QColor(130, 148, 166, 224), 1.25, Qt.PenStyle.DashLine)
             border_pen.setDashPattern([5.0, 3.0])
         elif solar is not None and inten > 0.005:
             sun_px = deck.left() + solar.sun_x * deck.width()
+            gx_center = _lerp(deck.center().x(), sun_px, _smoothstep(0.0, 0.24, solar.day_strength))
             lr, lg, lb = solar.light_rgb
             gr, gg, gb = solar.glow_rgb
-            rim_grad = QRadialGradient(QPointF(sun_px, deck.top()), max(deck.width() * 0.62, 220.0))
-            rim_grad.setColorAt(0.0, QColor(lr, lg, lb, 248))
-            rim_grad.setColorAt(0.45, QColor(gr, gg, gb, 238))
-            rim_grad.setColorAt(1.0, QColor(126, 94, 68, 242))
-            border_pen = QPen(rim_grad, 1.35)
+            if sovereign:
+                # Keep outer bevel architectural platinum-to-obsidian (never flooding sides red)
+                rim_grad = QRadialGradient(QPointF(gx_center, deck.top()), max(deck.width() * 0.36, 150.0))
+                rim_grad.setColorAt(0.0, QColor(255, 250, 251, 250))
+                rim_grad.setColorAt(0.24, QColor(194, 48, 64, 210))
+                rim_grad.setColorAt(0.58, QColor(142, 156, 178, 242))
+                rim_grad.setColorAt(1.0, QColor(42, 48, 62, 248))
+            else:
+                rim_grad = QRadialGradient(QPointF(gx_center, deck.top()), max(deck.width() * 0.66, 240.0))
+                rim_grad.setColorAt(0.0, QColor(lr, lg, lb, 248))
+                rim_grad.setColorAt(0.46, QColor(gr, gg, gb, 238))
+                rim_grad.setColorAt(1.0, QColor(126, 94, 68, 242))
+            border_pen = QPen(rim_grad, 1.32 if sovereign else 1.35)
+        elif sovereign:
+            rim_grad = QLinearGradient(deck.topLeft(), deck.bottomRight())
+            rim_grad.setColorAt(0.0, QColor(252, 254, 255, 248))
+            rim_grad.setColorAt(0.36, QColor(144, 158, 178, 240))
+            rim_grad.setColorAt(0.80, QColor(50, 58, 74, 244))
+            rim_grad.setColorAt(1.0, QColor(30, 35, 46, 248))
+            border_pen = QPen(rim_grad, 1.3)
         else:
             rim_grad = QLinearGradient(deck.topLeft(), deck.bottomRight())
             rim_grad.setColorAt(0.0, QColor(255, 247, 230, 242))
@@ -2105,22 +2177,51 @@ class ConversationChrome(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(deck, 14.0, 14.0)
 
-        # Top-edge delicate warm crystal highlight (travels smoothly with the sun while generating)
+        # Top-edge delicate highlight (travels smoothly while generating; subtle crimson seal bar in sovereign idle)
         if solar is not None and inten > 0.005:
             sun_px = deck.left() + solar.sun_x * deck.width()
+            gx_center = _lerp(deck.center().x(), sun_px, _smoothstep(0.0, 0.24, solar.day_strength))
             lr, lg, lb = solar.light_rgb
             gr, gg, gb = solar.glow_rgb
-            span = max(84.0, deck.width() * 0.28)
-            x1 = max(deck.left() + 14.0, sun_px - span)
-            x2 = min(deck.right() - 14.0, sun_px + span)
+            span = max(92.0, deck.width() * 0.28) if sovereign else max(120.0, deck.width() * 0.38)
+            x1 = max(deck.left() + 14.0, gx_center - span)
+            x2 = min(deck.right() - 14.0, gx_center + span)
             if x2 > x1 + 8.0:
                 glint = QLinearGradient(x1, deck.top(), x2, deck.top())
-                peak = int(round(248 * inten * max(0.32, solar.day_strength)))
-                glint.setColorAt(0.0, QColor(gr, gg, gb, 0))
-                glint.setColorAt(0.5, QColor(lr, lg, lb, peak))
-                glint.setColorAt(1.0, QColor(gr, gg, gb, 0))
-                painter.setPen(QPen(glint, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                peak = int(round(248 * inten * max(0.42, solar.day_strength)))
+                if sovereign:
+                    glint.setColorAt(0.0, QColor(196, 38, 54, 0))
+                    glint.setColorAt(0.28, QColor(196, 38, 54, int(round(peak * 0.88))))
+                    glint.setColorAt(0.50, QColor(255, 248, 249, peak))
+                    glint.setColorAt(0.72, QColor(196, 38, 54, int(round(peak * 0.88))))
+                    glint.setColorAt(1.0, QColor(196, 38, 54, 0))
+                else:
+                    glint.setColorAt(0.0, QColor(gr, gg, gb, 0))
+                    glint.setColorAt(0.5, QColor(lr, lg, lb, peak))
+                    glint.setColorAt(1.0, QColor(gr, gg, gb, 0))
+                painter.setPen(QPen(glint, 1.65 if sovereign else 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawLine(QPointF(x1, deck.top() + 0.8), QPointF(x2, deck.top() + 0.8))
+        elif sovereign:
+            # Quiet 24px surgical crimson arbiter seal + pure frost-white upper glint
+            seal_x1 = deck.left() + 18.0
+            seal_x2 = min(deck.right() - 36.0, seal_x1 + 24.0)
+            seal_grad = QLinearGradient(seal_x1, deck.top(), seal_x2, deck.top())
+            seal_grad.setColorAt(0.0, QColor(158, 30, 44, 195))
+            seal_grad.setColorAt(0.5, QColor(206, 42, 60, 240))
+            seal_grad.setColorAt(1.0, QColor(158, 30, 44, 0))
+            painter.setPen(QPen(seal_grad, 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(seal_x1, deck.top() + 0.75), QPointF(seal_x2, deck.top() + 0.75))
+
+            deck_glint = QLinearGradient(seal_x2 + 4.0, deck.top(), deck.right() - 16.0, deck.top())
+            deck_glint.setColorAt(0.0, QColor(255, 255, 255, 0))
+            deck_glint.setColorAt(0.30, QColor(255, 255, 255, 232))
+            deck_glint.setColorAt(0.78, QColor(226, 238, 252, 134))
+            deck_glint.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setPen(QPen(deck_glint, 1.25))
+            painter.drawLine(
+                QPointF(seal_x2 + 4.0, deck.top() + 0.7),
+                QPointF(deck.right() - 16.0, deck.top() + 0.7),
+            )
         elif p.name != "carbon":
             deck_glint = QLinearGradient(deck.left() + 16.0, deck.top(), deck.right() - 16.0, deck.top())
             deck_glint.setColorAt(0.0, QColor(255, 251, 240, 0))
@@ -2135,9 +2236,9 @@ class ConversationChrome(QWidget):
 
         # Drag-and-drop highlight overlay
         if self._drag_hover:
-            pen = QPen(parse_qcolor(p.brass), 1.6, Qt.PenStyle.DashLine)
+            pen = QPen(parse_qcolor(p.margin if sovereign else p.brass), 1.6, Qt.PenStyle.DashLine)
             painter.setPen(pen)
-            painter.setBrush(QColor(252, 244, 228, 175))
+            painter.setBrush(QColor(244, 248, 254, 185) if sovereign else QColor(252, 244, 228, 175))
             painter.drawRoundedRect(deck.adjusted(2, 2, -2, -2), 13.0, 13.0)
         painter.end()
 
@@ -2478,10 +2579,11 @@ class GlossaFocusPanel(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(7)
-        hint = QLabel("这是 Glossa 稳定的核心自我认识，不会被对话自动总结覆盖。", page)
-        hint.setObjectName("pageHint")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        self.core_memory_scope = "local"
+        self.core_memory_hint = QLabel("本地 Glossa 的核心记忆。", page)
+        self.core_memory_hint.setObjectName("pageHint")
+        self.core_memory_hint.setWordWrap(True)
+        layout.addWidget(self.core_memory_hint)
         self.core_memory_editor = QTextEdit(page)
         self.core_memory_editor.setObjectName("coreMemoryEditor")
         self.core_memory_editor.setAcceptRichText(False)
@@ -2497,6 +2599,7 @@ class GlossaFocusPanel(QWidget):
         footer.addWidget(refresh)
         save = QPushButton("保存", page)
         save.setObjectName("panelAction")
+        self.core_memory_save_button = save
         save.clicked.connect(
             lambda: self.core_memory_save_requested.emit(self.core_memory_editor.toPlainText())
         )
@@ -2620,7 +2723,20 @@ class GlossaFocusPanel(QWidget):
 
     def set_core_memory(self, content: str, status: str = "已读取") -> None:
         self.core_memory_editor.setPlainText(str(content or ""))
+        self.core_memory_editor.setReadOnly(False)
+        self.core_memory_save_button.setEnabled(True)
         self.core_memory_status.setText(status)
+
+    def select_core_memory_scope(self, scope: str) -> None:
+        if self.core_memory_scope == scope:
+            return
+        self.core_memory_scope = scope
+        self.core_memory_hint.setText(
+            f"{MODE_LABELS['takeover']}专属记忆，由 Sol 和 Astra 共用。" if scope == "takeover" else "本地 Glossa 的核心记忆。"
+        )
+        self.core_memory_editor.clear()
+        self.core_memory_editor.setReadOnly(True)
+        self.core_memory_save_button.setEnabled(False)
 
     def set_core_memory_status(self, status: str) -> None:
         self.core_memory_status.setText(str(status or ""))

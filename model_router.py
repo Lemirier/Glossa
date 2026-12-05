@@ -5,19 +5,20 @@ import math
 import os
 import re
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 import requests
 
 from app_logging import get_logger
-from chat_modes import MODE_CYCLE, MODE_EFFORTS, normalize_mode
-from llama_runtime import local_inference
+from chat_modes import MODE_EFFORTS, TAKEOVER_VARIANTS, configured_mode_tiers, normalize_mode
+from llama_runtime import QWEN4_MODEL, local_inference, local_json, private_ollama
 from cancellation import (
     CancellationToken,
     RequestCancelled,
@@ -26,6 +27,8 @@ from cancellation import (
     raise_if_cancelled,
 )
 from privacy import redact_sensitive_text
+from openai_credentials import read_openai_api_key
+from openai_responses import ResponsesError, responses_events, responses_payload, responses_http_error
 from usage_tracking import current_live_output, report_metrics, usage_call
 
 
@@ -412,6 +415,7 @@ class ProviderStreamResult:
     done_reason: str = "stop"
     truncated: bool = False
     tool_calls: tuple[dict[str, Any], ...] = ()
+    response_items: tuple[dict[str, Any], ...] = ()
 
 
 ModelEventCallback = Callable[[dict[str, Any]], None]
@@ -727,6 +731,13 @@ _PROVIDER_CONTENT_CALLBACK: ContextVar[ProviderContentCallback | None] = Context
     "glossa_provider_content_callback",
     default=None,
 )
+_PROVIDER_EVENTS = ContextVar("glossa_provider_events", default=None)
+
+
+def inference_phase(phase, message):
+    _safe_callback(_PROVIDER_EVENTS.get(), {"type": "status", "phase": phase, "message": message}, "model_event")
+
+
 _PROVIDER_RESPONSE_SCHEMA: ContextVar[dict[str, Any] | None] = ContextVar(
     "glossa_provider_response_schema",
     default=MODEL_RESPONSE_SCHEMA,
@@ -776,6 +787,7 @@ def post_stream_with_cancellation(
     timeout: tuple[float, float],
     cancellation_token: CancellationToken | None = None,
     headers: dict[str, str] | None = None,
+    allow_redirects: bool = True,
 ) -> requests.Response:
     """Open a streamed response without pinning the request worker on headers.
 
@@ -794,6 +806,8 @@ def post_stream_with_cancellation(
     token = cancellation_token or current_cancellation_token()
     count_tokens = current_live_output() is not None and headers is None
     request_options = {"headers": headers} if headers else {}
+    if not allow_redirects:
+        request_options["allow_redirects"] = False
 
     def open_stream():
         if count_tokens:
@@ -831,7 +845,16 @@ def post_stream_with_cancellation(
         if late_response is not None:
             _close_provider_response(late_response)
 
-    opener = Thread(target=open_response, daemon=True, name="glossa-provider-open")
+    private_open = private_ollama(url.partition("/api/")[0])
+    if private_open:
+        completed = Event()
+        local_inference.opening = completed
+        def open_private_response():
+            try:
+                open_response()
+            finally:
+                completed.set()
+    opener = Thread(target=open_private_response if private_open else open_response, daemon=True, name="glossa-provider-open")
     opener.start()
     claimed_response = None
     try:
@@ -892,6 +915,16 @@ def llama_chat_messages(messages: list[dict]) -> list[dict]:
     pending: dict[str, list[str]] = {}
     for index, message in enumerate(messages):
         item = dict(message)
+        if images := item.pop("images", None):
+            parts = []
+            for encoded in images:
+                mime = next((mime for prefix, mime in (("iVBOR", "png"), ("/9j/", "jpeg"),
+                            ("UklGR", "webp"), ("Qk", "bmp")) if encoded.startswith(prefix)), None)
+                if mime is None:
+                    raise ModelRouterError("不支持的附件图片格式")
+                parts.append({"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{encoded}"}})
+            parts.append({"type": "text", "text": item["content"]})
+            item["content"] = parts
         if item["role"] != "tool":
             pending.clear()
         if item["role"] == "assistant" and item.get("tool_calls"):
@@ -921,6 +954,23 @@ def llama_chat_messages(messages: list[dict]) -> list[dict]:
     return wire
 
 
+def llama_usage_metrics(frame):
+    """Normalize per-request OpenAI usage and llama.cpp/Strata decode timings."""
+    usage = frame.get("usage") or {}
+    timings = frame.get("timings") or {}
+    metrics = {}
+    for source, key, dest in ((timings, "predicted_n", "eval_count"),
+                              (usage, "completion_tokens", "eval_count"),
+                              (usage, "prompt_tokens", "prompt_eval_count")):
+        value = source.get(key)
+        if type(value) is int and value >= 0:
+            metrics[dest] = value
+    ms = timings.get("predicted_ms")
+    if type(ms) in (int, float) and math.isfinite(ms) and ms >= 0:
+        metrics["eval_duration"] = round(ms * 1_000_000)
+    return metrics
+
+
 def llama_chat_events(lines):
     """Merge OpenAI SSE tool argument fragments before any tool can execute."""
     calls = {}
@@ -945,12 +995,11 @@ def llama_chat_events(lines):
         if frame.get("error"):
             yield {"error": frame["error"]}
             return
-        usage = frame.get("usage") or {}
-        if usage:
-            metrics.update(prompt_eval_count=usage.get("prompt_tokens"), eval_count=usage.get("completion_tokens"))
+        frame_metrics = llama_usage_metrics(frame)
+        metrics.update(frame_metrics)
+        if frame_metrics:
+            report_metrics(frame_metrics, publish=False)
         timings = frame.get("timings") or {}
-        if "predicted_ms" in timings:
-            metrics["eval_duration"] = round(timings["predicted_ms"] * 1_000_000)
         for choice in frame.get("choices", ()):
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
@@ -963,7 +1012,7 @@ def llama_chat_events(lines):
                     call["id"] = fragment["id"]
                 for key in ("name", "arguments"):
                     call["function"][key] += (fragment.get("function") or {}).get(key) or ""
-            yield {"message": {"content": delta.get("content"),
+            yield {"eval_count": timings.get("predicted_n"), "message": {"content": delta.get("content"),
                                "thinking": bool(delta.get("reasoning_content") or delta.get("tool_calls"))}}
 
 
@@ -971,7 +1020,7 @@ def collect_ollama_stream(
     response: requests.Response,
     content_callback: ProviderContentCallback | None = None,
     cancellation_token: CancellationToken | None = None,
-    *, llama_cpp: bool = False,
+    *, llama_cpp: bool = False, openai_items: list[dict] | None = None,
 ) -> ProviderStreamResult:
     """Collect one Ollama NDJSON chat stream without discarding length-limited output."""
     token = cancellation_token or current_cancellation_token()
@@ -982,6 +1031,7 @@ def collect_ollama_stream(
     tool_calls: list[dict] = []
     thinking_filter = _InlineThinkingFilter()
     progress = current_live_output()
+    awaiting_output = True
     close_lock = Lock()
     response_closed = False
 
@@ -1007,7 +1057,12 @@ def collect_ollama_stream(
             token.raise_if_cancelled("provider_stream_start")
 
         lines = response.iter_lines(decode_unicode=False)
-        for raw_line in llama_chat_events(lines) if llama_cpp else lines:
+        if openai_items is not None:
+            lines = responses_events(lines, openai_items)
+        elif llama_cpp:
+            lines = llama_chat_events(lines)
+        decoded_events = llama_cpp or openai_items is not None
+        for raw_line in lines:
             if token is not None:
                 token.raise_if_cancelled("provider_stream_read")
             if not raw_line:
@@ -1015,7 +1070,7 @@ def collect_ollama_stream(
             if isinstance(raw_line, bytes):
                 raw_line = raw_line.decode("utf-8")
             try:
-                event = raw_line if llama_cpp else json.loads(raw_line)
+                event = raw_line if decoded_events else json.loads(raw_line)
             except (TypeError, ValueError) as exc:
                 raise ModelRouterError(
                     "Provider returned an invalid JSON stream",
@@ -1033,8 +1088,12 @@ def collect_ollama_stream(
                     f"Provider stream failed: {event['error']}",
                     code="provider_stream_error",
                 )
-
+            if not llama_cpp and not event.get("done"):
+                report_metrics(event, publish=False)
             message = event.get("message")
+            if awaiting_output and isinstance(message, dict) and any(message.get(k) for k in ("thinking", "content", "tool_calls")):
+                awaiting_output = False
+                inference_phase("generating", "正在生成…")
             if progress is not None:
                 count = event.get("eval_count")
                 if type(count) is int and count >= 0 and (event.get("done") or count > 0):
@@ -1085,6 +1144,7 @@ def collect_ollama_stream(
             done_reason=done_reason or "stop",
             truncated=done_reason == "length",
             tool_calls=tuple(tool_calls),
+            response_items=tuple(openai_items or ()),
         )
     except RequestCancelled:
         raise
@@ -1378,6 +1438,18 @@ class ModelConfig:
         return bool(self.thinking)
 
     @property
+    def uses_qwen4_runtime(self) -> bool:
+        return self.provider in ("llamacpp", "strata") and self.model_name == QWEN4_MODEL
+
+    def llama_template_kwargs(self, effort):
+        if self.uses_qwen4_runtime:
+            # Glossa's existing three slider positions map to the native template.
+            effort = {"medium": "high", "none": "off", False: "off", True: "high"}.get(effort, effort)
+            if effort == "off":
+                return {"enable_thinking": False, "reasoning_effort": "off"}
+        return {"reasoning_effort": effort or "none"}
+
+    @property
     def thinking_label(self) -> str:
         if not self.thinking:
             return "不思考"
@@ -1416,6 +1488,8 @@ def input_token_budget(cfg: ModelConfig) -> int:
 
 
 _OUTPUT_BUDGET: ContextVar[int | None] = ContextVar("glossa_output_budget", default=None)
+_ROLLING_TURN = ContextVar("glossa_rolling_turn", default=None)
+_STRATA_REQUESTED = ContextVar("glossa_strata_requested", default=False)
 
 
 def budgeted_config(cfg: ModelConfig) -> ModelConfig:
@@ -1490,6 +1564,91 @@ def fit_messages_to_context(messages: list[dict[str, Any]], cfg: ModelConfig) ->
         )
 
     return fitted
+
+
+def llama_prompt_tokens(url: str, headers: dict, payload: dict, timeout: tuple) -> int:
+    """Measure the same tool definitions, reasoning mode and chat template used for inference."""
+    root = url.rsplit("/", 3)[0]
+    token = current_cancellation_token()
+
+    def post(endpoint, data):
+        raise_if_cancelled("counting_prompt")
+        response = post_stream_with_cancellation(
+            root + endpoint, payload=data, headers=headers, timeout=timeout, cancellation_token=token,
+        )
+        unregister = token.add_cancel_callback(response.close) if token is not None else None
+        try:
+            response.raise_for_status()
+            return response.json()
+        finally:
+            if unregister is not None:
+                unregister()
+            response.close()
+
+    if payload.get("model") == QWEN4_MODEL:
+        endpoint = "/v1/chat/completions" if payload.get("glossa_count_only") else "/v1/chat/completions/input_tokens"
+        count = post(endpoint, payload).get("input_tokens")
+        if type(count) is not int or count < 0:
+            raise ModelRouterError("Invalid Qwen4 prompt token count", code="provider_invalid_stream")
+        return count
+    rendered = post("/apply-template", payload)
+    if not isinstance(rendered.get("prompt"), str):
+        raise ModelRouterError("Invalid rendered llama.cpp prompt", code="provider_invalid_stream")
+    result = post("/tokenize", {"content": rendered["prompt"], "add_special": True, "parse_special": True})
+    if not isinstance(result.get("tokens"), list):
+        raise ModelRouterError("Invalid llama.cpp token count", code="provider_invalid_stream")
+    return len(result["tokens"])
+
+
+def fit_llama_prompt(messages: list[dict], budget: int, count: Callable[[list[dict]], int]) -> list[dict]:
+    if count(messages) <= budget:
+        return messages
+
+    # Each cut begins at a user turn. An assistant tool call and its replies
+    # (including a retry after the replies) must travel together.
+    prefix = int(bool(messages) and messages[0]["role"] == "system")
+    current = _protected_tail_start(messages)
+    cuts = [i for i in range(prefix + 1, current + 1) if messages[i]["role"] == "user"]
+    low, high = 0, len(cuts)
+    best = None
+    while low < high:
+        mid = (low + high) // 2
+        candidate = messages[:prefix] + messages[cuts[mid]:]
+        if count(candidate) <= budget:
+            best = candidate
+            high = mid
+        else:
+            low = mid + 1
+    if best is not None:
+        return best
+    required = messages[:prefix] + messages[cuts[-1]:] if cuts else messages
+
+    # Keep the user's request, system instructions and tool arguments intact.
+    # Short tool replies survive while the longest file excerpts give up space.
+    tool_text = {i: m["content"] for i, m in enumerate(required)
+                 if m["role"] == "tool" and isinstance(m.get("content"), str) and m["content"]}
+
+    def excerpts(limit):
+        fitted = list(required)
+        for i, content in tool_text.items():
+            if len(content) > limit + len(CONTEXT_TRIM_NOTICE):
+                head = limit // 2
+                tail_start = len(content) - (limit - head)
+                fitted[i] = {**required[i], "content": content[:head] + CONTEXT_TRIM_NOTICE + content[tail_start:]}
+        return fitted
+
+    best = excerpts(0)
+    if not tool_text or count(best) > budget:
+        raise ModelRouterError("Required messages exceed the prompt budget", code="provider_context_overflow")
+    low, high = 0, max(map(len, tool_text.values()))
+    while high - low > 128:
+        mid = (low + high) // 2
+        candidate = excerpts(mid)
+        if count(candidate) <= budget:
+            low, best = mid, candidate
+        else:
+            high = mid
+    return best
 
 
 def empty_workspace() -> dict[str, str]:
@@ -1584,6 +1743,8 @@ class ModelOutput:
     workspace: dict[str, Any] | None = None
     truncated: bool = False
     truncation_reason: str | None = None
+    # In-flight Responses API function continuation only; excluded from to_response().
+    response_items: tuple[dict[str, Any], ...] = ()
 
     def to_response(self) -> dict[str, Any]:
         workspace = normalize_workspace(self.workspace)
@@ -1900,12 +2061,20 @@ def load_model_settings(path: Path = CONFIG_PATH) -> tuple[dict[str, ModelConfig
         thinking = parse_thinking_setting(cfg.get("thinking", False), tier)
         auto_thinking = parse_thinking_setting(cfg.get("auto_thinking", False), tier)
         presence_penalty = cfg.get("presence_penalty")
+        base_url = str(cfg["base_url"])
+        owned_url = os.getenv("GLOSSA_PRIVATE_OLLAMA_URL")
+        if (cfg["provider"] == "ollama" and private_ollama(owned_url)
+                and urlsplit(base_url).hostname in {"localhost", "127.0.0.1", "::1"}):
+            base_url = owned_url
+        model_name = str(cfg["model_name"])
+        if cfg["provider"] == "openai" and cfg.get("model_env"):
+            model_name = os.getenv(cfg["model_env"], "").strip() or model_name
         configs[tier] = ModelConfig(
             tier=tier,
             label=str(cfg.get("label", tier)),
             provider=str(cfg["provider"]),
-            model_name=str(cfg["model_name"]),
-            base_url=str(cfg["base_url"]),
+            model_name=model_name,
+            base_url=base_url,
             timeout=float(cfg["timeout"]),
             max_tokens=int(cfg["max_tokens"]),
             context_length=int(cfg["context_length"]),
@@ -1941,6 +2110,24 @@ def load_model_configs(path: Path = CONFIG_PATH) -> dict[str, ModelConfig]:
     return configs
 
 
+_MODEL_VARIANT: ContextVar[str | None] = ContextVar("glossa_model_variant", default=None)
+
+
+def current_model_variant() -> str | None:
+    return _MODEL_VARIANT.get()
+
+
+@contextmanager
+def use_model_variant(variant: str | None):
+    if variant is not None and variant not in TAKEOVER_VARIANTS:
+        raise ValueError("Unsupported remote model variant")
+    binding = _MODEL_VARIANT.set(variant)
+    try:
+        yield
+    finally:
+        _MODEL_VARIANT.reset(binding)
+
+
 class ModelRouter:
     def __init__(self, config_path: Path = CONFIG_PATH):
         self.config_path = config_path
@@ -1952,25 +2139,27 @@ class ModelRouter:
     def model_summary(self) -> dict[str, str]:
         return {tier: cfg.model_name for tier, cfg in self.configs.items()}
 
+    @property
+    def mode_tiers(self) -> dict[str, str]:
+        return configured_mode_tiers(self.default_mode, self.serious_mode, self.configs)
+
     def tier_for_mode(self, mode: str) -> str:
-        if mode == "casual" and mode in self.configs:
-            return mode
-        if mode == "serious":
-            return self.serious_mode
-        return self.default_mode
+        if mode == "takeover":
+            tier = f"takeover_{current_model_variant() or 'sol'}"
+            if tier not in self.configs or self.configs[tier].provider != "openai":
+                raise ModelRouterError("未配置所选远端模型", code="remote_model_unavailable")
+            return tier
+        return self.mode_tiers.get(mode, self.default_mode)
 
     def config_for_mode(self, mode: str) -> ModelConfig:
         return budgeted_config(self.configs[self.tier_for_mode(mode)])
 
     def mode_summary(self) -> dict[str, dict[str, object]]:
-        return {
-            mode: self.mode_info(mode) for mode in MODE_CYCLE
-            if mode != "casual" or mode in self.configs
-        }
+        return {mode: self.mode_info(mode) for mode in self.mode_tiers}
 
     def mode_info(self, mode: str) -> dict[str, object]:
         cfg = self.config_for_mode(mode)
-        return {
+        result = {
             "mode": mode,
             "model_tier": cfg.tier,
             "model_name": cfg.model_name,
@@ -1980,8 +2169,15 @@ class ModelRouter:
             "thinking_levels": list(MODE_EFFORTS[normalize_mode(mode)]),
             "thinking_label": cfg.thinking_label,
         }
+        if mode == "takeover":
+            result["model_variant"] = current_model_variant() or "sol"
+            result["models"] = {variant: self.configs[f"takeover_{variant}"].model_name
+                                for variant in TAKEOVER_VARIANTS if f"takeover_{variant}" in self.configs}
+        return result
 
     def fallback_chain(self, requested_tier: str) -> list[str]:
+        if requested_tier in self.configs and self.configs[requested_tier].provider == "openai":
+            return [requested_tier]
         if requested_tier == "casual" and requested_tier not in self.fallback_order:
             return [requested_tier]
         if requested_tier not in self.fallback_order:
@@ -1989,7 +2185,8 @@ class ModelRouter:
         # Always try the requested tier first, then every remaining configured
         # fallback.  This lets normal mode escalate from medium to large instead
         # of having a one-item "fallback" chain.
-        return [requested_tier] + [tier for tier in self.fallback_order if tier != requested_tier]
+        return [requested_tier] + [tier for tier in self.fallback_order
+                                   if tier != requested_tier and self.configs[tier].provider != "openai"]
 
     def generate(
         self,
@@ -2015,6 +2212,7 @@ class ModelRouter:
             tools_token = _PROVIDER_TOOLS.set(list(tools) if tools else None)
             plain_token = _PROVIDER_PLAIN_TEXT.set(not structured)
             hint_token = _PROVIDER_REASONING_HINT.set(bool(reasoning_hint))
+            events_token = _PROVIDER_EVENTS.set(event_callback)
             try:
                 raise_if_cancelled("generation_entry")
                 return self._generate(
@@ -2028,6 +2226,7 @@ class ModelRouter:
                     event_callback=event_callback,
                 )
             finally:
+                _PROVIDER_EVENTS.reset(events_token)
                 _PROVIDER_REASONING_HINT.reset(hint_token)
                 _PROVIDER_PLAIN_TEXT.reset(plain_token)
                 _PROVIDER_TOOLS.reset(tools_token)
@@ -2050,10 +2249,15 @@ class ModelRouter:
         requested_model = self.configs[requested_tier].model_name
         attempts: list[dict[str, str]] = []
 
-        fallback_chain = self.fallback_chain(requested_tier)
-        for tier_index, tier in enumerate(fallback_chain):
+        candidates = [budgeted_config(self.configs[tier]) for tier in self.fallback_chain(requested_tier)]
+        if _STRATA_REQUESTED.get() and requested_mode == "serious" and candidates[0].uses_qwen4_runtime:
+            if any(message.get("images") for message in messages):
+                inference_phase("model_load", "图片交给第三档的本地视觉引擎处理…")
+            else:
+                candidates.insert(0, replace(candidates[0], provider="strata"))
+        for tier_index, cfg in enumerate(candidates):
             raise_if_cancelled("fallback_boundary")
-            cfg = budgeted_config(self.configs[tier])
+            tier = cfg.tier
             if tier == requested_tier and reasoning_effort is not None:
                 if reasoning_effort not in MODE_EFFORTS[requested_mode]:
                     raise ValueError("Unsupported reasoning effort for mode")
@@ -2063,13 +2267,15 @@ class ModelRouter:
 
             if tier_index:
                 raise_if_cancelled("fallback_start")
-                previous_cfg = self.configs[fallback_chain[tier_index - 1]]
+                previous_cfg = candidates[tier_index - 1]
                 _safe_callback(
                     event_callback,
                     {"type": "reset", "reason": "fallback"},
                     "model_event",
                 )
-                if previous_cfg.model_name == cfg.model_name:
+                if previous_cfg.provider == "strata" and cfg.provider == "llamacpp":
+                    fallback_message = "Strata 未完成本轮，正在用第三档默认引擎重试…"
+                elif previous_cfg.model_name == cfg.model_name:
                     # Both modes may share one set of weights and differ only in
                     # reasoning effort; say what actually changes.
                     fallback_message = (
@@ -2101,7 +2307,7 @@ class ModelRouter:
                         "model": cfg.model_name,
                         "attempt": quality_attempt + 1,
                         "max_attempts": max_quality_attempts,
-                        "message": f"{cfg.model_name} 正在生成…",
+                        "message": f"{'Strata · ' if cfg.provider == 'strata' else ''}{cfg.model_name} 正在生成…",
                     },
                     "model_event",
                 )
@@ -2159,6 +2365,7 @@ class ModelRouter:
                         tool_name=parsed["tool_name"],
                         tool_args=parsed["tool_args"],
                         tool_calls=parsed.get("tool_calls") or None,
+                        response_items=provider_result.response_items,
                         workspace=parsed["workspace"],
                         mode=requested_mode,
                         model_tier=tier,
@@ -2332,6 +2539,8 @@ class ModelRouter:
                             "detail": str(exc)[:240],
                         }
                     )
+                    if error_code == "provider_context_overflow":
+                        raise ModelRouterError("The required input is too long", attempts, code=error_code) from exc
                     break
                 finally:
                     cancellation_token = current_cancellation_token()
@@ -2355,16 +2564,17 @@ class ModelRouter:
         keep_alive: str,
     ) -> ProviderStreamResult:
         with usage_call(cfg.model_name, "chat"), self.provider_slot(cfg):
-            if cfg.provider == "llamacpp":
+            if cfg.provider == "openai":
+                return self._openai_chat(cfg, messages, _PROVIDER_RESPONSE_SCHEMA.get(),
+                                         _PROVIDER_TOOLS.get(), _PROVIDER_CONTENT_CALLBACK.get(), _ROLLING_TURN.get())
+            if cfg.provider in ("llamacpp", "strata"):
                 # Bind to the provider actually serving this attempt. Shared history,
                 # retries, fallback models and background summarization stay independent.
                 if cfg.chat_instructions and messages and messages[0].get("role") == "system":
                     system = {**messages[0], "content": messages[0]["content"] + "\n\n" + cfg.chat_instructions}
                     messages = [system, *messages[1:]]
                 return self._llama_chat(cfg, messages, effective_thinking(cfg), _PROVIDER_RESPONSE_SCHEMA.get(),
-                                        _PROVIDER_TOOLS.get(), _PROVIDER_CONTENT_CALLBACK.get())
-            if self.uses_llama_cpp:
-                keep_alive = 0
+                                        _PROVIDER_TOOLS.get(), _PROVIDER_CONTENT_CALLBACK.get(), _ROLLING_TURN.get())
             return self._call_provider(cfg, messages, keep_alive)
 
     @property
@@ -2372,11 +2582,56 @@ class ModelRouter:
         return any(cfg.provider == "llamacpp" for cfg in self.configs.values())
 
     def provider_slot(self, cfg):
-        return local_inference.use(cfg.provider) if self.uses_llama_cpp else nullcontext()
+        if cfg.provider == "openai":
+            return nullcontext()
+        return local_inference.use(cfg, inference_phase) if self.uses_llama_cpp or private_ollama(cfg.base_url) else nullcontext()
 
-    def _llama_chat(self, cfg, messages, effort, schema=None, tools=None, callback=None):
-        if any(message.get("images") for message in messages):
-            raise ModelRouterError("Inkling 文本运行时需要先通过识图模型处理图片")
+    def _openai_chat(self, cfg, messages, schema=None, tools=None, callback=None, rolling=None):
+        key = read_openai_api_key()
+        if not key:
+            raise ModelRouterError("尚未配置 OPENAI_API_KEY", code="remote_api_key_missing")
+        url = cfg.base_url.rstrip("/") + "/responses"
+        endpoint = urlsplit(url)
+        loopback = endpoint.scheme == "http" and endpoint.hostname in {"127.0.0.1", "::1", "localhost"}
+        if endpoint.scheme != "https" and not loopback:
+            raise ModelRouterError("远端 API 地址必须使用 HTTPS", code="remote_bad_request")
+        budget = input_token_budget(cfg)
+        overhead = estimate_text_tokens(json.dumps([tools, schema], ensure_ascii=False))
+        def count(view):
+            # Stateless encrypted tool continuations travel in the actual input
+            # too. Keep them with their calls when fitting the current turn.
+            opaque = sum(estimate_text_tokens(item.get("encrypted_content") or "")
+                         for message in view for item in message.get("response_items", ()))
+            return estimate_messages_tokens(view) + overhead + opaque
+
+        if rolling is None:
+            fitted = fit_llama_prompt(messages, budget, count)
+        else:
+            fitted = rolling.fit(messages, budget, count, self._summary_call(cfg, None))
+        try:
+            payload = responses_payload(cfg, llama_chat_messages(fitted), schema, tools)
+            response = post_stream_with_cancellation(
+                url, payload=payload, headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
+                timeout=(PROVIDER_CONNECT_TIMEOUT_SECONDS, cfg.timeout), allow_redirects=False)
+            if not 200 <= response.status_code < 300:
+                try:
+                    raise responses_http_error(response.status_code)
+                finally:
+                    _close_provider_response(response)
+            return collect_ollama_stream(response, callback, openai_items=[])
+        except ResponsesError as exc:
+            raise ModelRouterError(str(exc), code=exc.code) from exc
+
+    def ollama_retention(self, cfg, requested):
+        if private_ollama(cfg.base_url):
+            return {"keep_alive": "20m"}
+        # In a mixed installation a separately administered server owns its
+        # own model lifetime. Never force-unload that server's shared weights.
+        return {} if self.uses_llama_cpp else {"keep_alive": requested}
+
+    def _llama_chat(self, cfg, messages, effort, schema=None, tools=None, callback=None, rolling=None):
+        if not cfg.uses_qwen4_runtime and any(message.get("images") for message in messages):
+            raise ModelRouterError("当前文本模型需要先通过识图模型处理图片")
         try:
             url, key = local_inference.start(cfg)
         except FileNotFoundError as exc:
@@ -2384,21 +2639,43 @@ class ModelRouter:
         except RequestCancelled:
             raise
         except (OSError, RuntimeError) as exc:
-            raise ModelRouterError("llama.cpp 启动失败", code="llama_start_failed") from exc
+            engine = "Strata" if cfg.provider == "strata" else "llama.cpp"
+            raise ModelRouterError(f"{engine} 启动失败", code="llama_start_failed") from exc
         payload = {
-            "model": cfg.model_name, "messages": llama_chat_messages(fit_messages_to_context(messages, cfg)),
+            "model": cfg.model_name,
             "stream": True, "stream_options": {"include_usage": True}, "max_tokens": cfg.max_tokens,
-            "chat_template_kwargs": {"reasoning_effort": effort or "none"}, "min_p": 0.0,
+            "chat_template_kwargs": cfg.llama_template_kwargs(effort), "min_p": 0.0,
             **cfg.sampling_options(),
         }
         if tools:
             payload["tools"] = tools
         if schema:
             payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "glossa", "schema": schema}}
+        if cfg.uses_qwen4_runtime and cfg.provider == "llamacpp" and current_live_output() is not None:
+            payload["timings_per_token"] = True
+        headers = {"Authorization": "Bearer " + key}
+        timeout = (PROVIDER_CONNECT_TIMEOUT_SECONDS, cfg.timeout)
         try:
+            last_view, last_count = None, None
+            def count(candidate):
+                nonlocal last_view, last_count
+                counting = {**payload, "messages": llama_chat_messages(candidate)}
+                if cfg.provider == "strata":
+                    counting["glossa_count_only"] = True
+                last_count = llama_prompt_tokens(url, headers, counting, timeout)
+                last_view = candidate
+                return last_count
+
+            budget = input_token_budget(cfg)
+            inference_phase("context_read", "正在读取本对话上下文…")
+            if rolling is not None:
+                fitted = rolling.fit(messages, budget, count, self._summary_call(cfg, 0))
+            else:
+                fitted = fit_llama_prompt(messages, budget, count)
+            prompt_count = last_count if fitted is last_view else count(fitted)
+            payload["messages"] = llama_chat_messages(fitted)
             response = post_stream_with_cancellation(
-                url, payload=payload, headers={"Authorization": "Bearer " + key},
-                timeout=(PROVIDER_CONNECT_TIMEOUT_SECONDS, cfg.timeout),
+                url, payload=payload, headers=headers, timeout=timeout,
                 cancellation_token=current_cancellation_token(),
             )
             try:
@@ -2406,6 +2683,7 @@ class ModelRouter:
             except BaseException:
                 response.close()
                 raise
+            report_metrics({"prompt_eval_count": prompt_count}, publish=False)
             return collect_ollama_stream(response, callback, current_cancellation_token(), llama_cpp=True)
         except RequestCancelled:
             # The HTTP opener may still be waiting on prompt evaluation. This
@@ -2423,13 +2701,28 @@ class ModelRouter:
         if cfg.provider != "ollama":
             raise ModelRouterError(f"Unsupported provider: {cfg.provider}")
 
+        inference_phase("context_read", "正在读取本对话上下文…")
+        rolling = _ROLLING_TURN.get()
+        if rolling is not None:
+            tools = _PROVIDER_TOOLS.get() or []
+            overhead = estimate_text_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
+            def count(view):
+                return estimate_messages_tokens(view) + overhead
+            budget = input_token_budget(cfg)
+            try:
+                messages = rolling.fit(messages, budget, count, self._summary_call(cfg, keep_alive))
+            except ModelRouterError as exc:
+                if exc.code != "provider_context_overflow" or any(m["role"] == "tool" for m in messages):
+                    raise
+                # Ollama's existing fitter also handles a single oversized user message.
+                messages = fit_messages_to_context(messages, replace(cfg, max_tokens=cfg.max_tokens + overhead))
         fitted_messages = fit_messages_to_context(messages, cfg)
         raise_if_cancelled("provider_payload")
         payload = {
             "model": cfg.model_name,
             "messages": fitted_messages,
             "stream": True,
-            "keep_alive": keep_alive,
+            **self.ollama_retention(cfg, keep_alive),
             "think": effective_thinking(cfg),
             "options": {
                 **cfg.sampling_options(),
@@ -2471,6 +2764,77 @@ class ModelRouter:
                 close()
             raise
 
+    def _summary_call(self, cfg, keep_alive):
+        """Use the already-held inference slot and weights. Never stream notes to the UI."""
+        def summarize(rule, data, schema):
+            messages = [{"role": "system", "content": rule}, {"role": "user", "content": data}]
+            with usage_call(cfg.model_name, "conversation_summary"), self._quiet_summary_events():
+                if cfg.provider == "openai":
+                    summary_cfg = replace(cfg, max_tokens=min(4096, cfg.max_tokens), thinking="medium")
+                    result = self._openai_chat(summary_cfg, messages, schema=schema)
+                elif cfg.provider in ("llamacpp", "strata"):
+                    summary_cfg = replace(cfg, max_tokens=1280, temperature=0.1)
+                    result = self._llama_chat(summary_cfg, messages, "none", schema)
+                else:
+                    payload = {"model": cfg.model_name, "messages": messages, "think": False,
+                               "stream": True, "format": schema, **self.ollama_retention(cfg, keep_alive),
+                               "options": {"num_ctx": cfg.context_length, "num_predict": 1280, "temperature": 0.1}}
+                    token = current_cancellation_token()
+                    response = post_stream_with_cancellation(cfg.chat_url, payload=payload,
+                        timeout=(PROVIDER_CONNECT_TIMEOUT_SECONDS, cfg.timeout), cancellation_token=token)
+                    try:
+                        response.raise_for_status()
+                        result = collect_ollama_stream(response, None, token)
+                    finally:
+                        response.close()
+                if result.truncated:
+                    raise ValueError("truncated conversation summary")
+                return result.content
+        return summarize
+
+    @staticmethod
+    @contextmanager
+    def _quiet_summary_events():
+        binding = _PROVIDER_EVENTS.set(None)
+        try:
+            yield
+        finally:
+            _PROVIDER_EVENTS.reset(binding)
+
+    def idle_memory_summary(self, prompt, **_kwargs):
+        cfg = local_inference.resident
+        if cfg is None:
+            return ""
+        schema = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+        messages = [{"role": "user", "content": prompt + '\n输出 JSON，summary 字段填写摘要正文。'}]
+        with local_inference.use(cfg, background=True), usage_call(cfg.model_name, "memory"):
+            if cfg.provider in ("llamacpp", "strata"):
+                url, key = local_inference.start(cfg)
+                payload = {
+                    "model": cfg.model_name, "messages": messages, "stream": False,
+                    "max_tokens": 2048, "temperature": 0.2, "chat_template_kwargs": cfg.llama_template_kwargs("none"),
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "memory", "schema": schema}},
+                }
+                result = local_json(url, payload, cfg.timeout, headers={"Authorization": "Bearer " + key})
+                report_metrics(llama_usage_metrics(result))
+                choice = result["choices"][0]
+                if choice.get("finish_reason") != "stop":
+                    return ""
+                raw = choice["message"]["content"]
+            else:
+                payload = {
+                    "model": cfg.model_name, "messages": messages, "stream": False,
+                    "think": False, "format": schema, **self.ollama_retention(cfg, "20m"),
+                    "options": {"num_ctx": cfg.context_length, "num_predict": 2048, "temperature": 0.2},
+                }
+                result = local_json(cfg.chat_url, payload, cfg.timeout)
+                report_metrics(result)
+                if result.get("done_reason") == "length":
+                    return ""
+                raw = result["message"]["content"]
+            summary = json.loads(raw).get("summary")
+            return summary.strip() if isinstance(summary, str) else ""
+
     def plain_chat(
         self,
         prompt: str,
@@ -2482,11 +2846,14 @@ class ModelRouter:
         selected = tier if tier in self.configs else self.default_mode
         cfg = self.configs[selected]
         with usage_call(cfg.model_name, "memory"), self.provider_slot(cfg):
+            if cfg.provider == "openai":
+                cfg = replace(cfg, max_tokens=max(64, min(max_tokens, cfg.max_tokens)))
+                return self._openai_chat(cfg, [{"role": "user", "content": prompt}]).content.strip()
             if cfg.provider == "llamacpp":
                 cfg = replace(cfg, max_tokens=max(64, min(max_tokens, cfg.max_tokens)), temperature=temperature)
                 return self._llama_chat(cfg, [{"role": "user", "content": prompt}],
                                         cfg.thinking if tier in self.configs else "none").content.strip()
-            return self._plain_chat(prompt, tier, 0 if self.uses_llama_cpp else keep_alive, max_tokens, temperature)
+            return self._plain_chat(prompt, tier, keep_alive, max_tokens, temperature)
 
     def _plain_chat(
         self,
@@ -2512,7 +2879,7 @@ class ModelRouter:
             "model": cfg.model_name,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "keep_alive": keep_alive,
+            **self.ollama_retention(cfg, keep_alive),
             "think": cfg.thinking if tier in self.configs else False,
             "options": {
                 "temperature": temperature,
@@ -2567,7 +2934,7 @@ class ModelRouter:
     ) -> str:
         cfg = self.vision_config()
         with usage_call(cfg.model_name, "vision"), self.provider_slot(cfg):
-            return self._describe_image(image_b64, prompt, 0 if self.uses_llama_cpp else keep_alive)
+            return self._describe_image(image_b64, prompt, keep_alive)
 
     def _describe_image(
         self,
@@ -2601,7 +2968,7 @@ class ModelRouter:
                 {"role": "user", "content": prompt, "images": [image_b64]},
             ],
             "stream": True,
-            "keep_alive": keep_alive,
+            **self.ollama_retention(cfg, keep_alive),
             "think": cfg.thinking,
             "options": {
                 "temperature": cfg.temperature,

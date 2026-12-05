@@ -57,7 +57,7 @@ def build_console_tokens_css() -> None:
 
     lines.append("}")
 
-    for mat_name in ("daylight", "lamplit", "carbon"):
+    for mat_name in ("daylight", "lamplit", "carbon", "sovereign"):
         mat = materials.get(mat_name, {})
         lines.append(f'[data-material="{mat_name}"] {{')
         for key, val in mat.items():
@@ -121,14 +121,16 @@ def build_preview_snapshots() -> None:
 
     from PySide6.QtWidgets import QApplication
     import glossa_desktop
-    from glossa_frontend import GlossaFocusPanel
+    from glossa_frontend import ConversationChrome, GlossaFocusPanel
+    from model_router import ModelRouter
 
     app = QApplication.instance() or QApplication([])
     out_dir = ROOT_DIR / "docs" / "previews" / "v3"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    sample_md = "## 余烬手账 · Ember Ledger\n\n- **状态材质**：Vintage paper & warm glow，随模式切换纸面\n- **引信光点**：Fuse spark 沿边框游走 `60 FPS` · `render_into()`"
-    for mat in ("daylight", "lamplit", "carbon"):
+    modes = ModelRouter().mode_summary()
+    sample_md = "## Glossa 桌面伙伴\n\n- **红枫环**切换回答模式，环下控件调节思考强度。\n- 点击气泡上的**齿轮**可收起回答。"
+    for mat in ("daylight", "lamplit", "carbon", "sovereign"):
         bubble = glossa_desktop.GlossaBubble(None)
         bubble.set_material(mat)
         bubble.set_side("left")
@@ -148,10 +150,10 @@ def build_preview_snapshots() -> None:
         [
             {
                 "request_id": "demo-1",
-                "user_text": "帮我整理今天的手账重点",
-                "assistant_text": "## 今日重点 · Daily Ledger\n\n1. 完成三态纸面切换（Daylight / Lamplit / Carbon）\n2. 控制台支持 `Ctrl+K` 命令面板与 `glossa_theme.py` 令牌同步",
+                "user_text": "如何切换模式、查看旧回复？",
+                "assistant_text": "点击红枫环切换回答模式。用气泡两侧的翻页按钮查看之前的回复。",
                 "mode": "serious",
-                "model": "qwen2.5:32b",
+                "model": modes["serious"]["model_name"],
             }
         ]
     )
@@ -176,15 +178,14 @@ def build_preview_snapshots() -> None:
     panel.hide()
     panel.deleteLater()
 
-    # Render ConversationChrome deck snapshot (daylight & lamplit)
-    from glossa_frontend import ConversationChrome
-    for mat, mode_name in (("daylight", "normal"), ("lamplit", "serious")):
+    # Capture the desktop composer using the configured model for each mode.
+    for mat, mode_name in (("daylight", "normal"), ("lamplit", "serious"), ("sovereign", "takeover")):
         b = glossa_desktop.GlossaBubble(None)
         chrome = ConversationChrome(None, b)
         chrome.apply_material(mat)
-        chrome.session_label.setText("普通会话 · 新对话 11-10 23:31:58")
-        chrome.status_strip.set_mode_model(mode_name, "qwen3:27b")
-        chrome.status_strip.set_stage("普通模式：27B" if mode_name == "normal" else "认真模式：27B")
+        chrome.session_label.setText("普通会话 · 示例对话")
+        model_label = "6.2 Astra" if mode_name == "takeover" else modes[mode_name]["model_name"]
+        chrome.status_strip.set_mode_model(mode_name, model_label)
         chrome.show_conversation_controls()
         chrome.show()
         app.processEvents()

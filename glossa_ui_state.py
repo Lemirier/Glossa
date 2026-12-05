@@ -24,6 +24,8 @@ class DesktopTurn:
     stage: str = ""
     stop_pending: bool = False
     finished: bool = False
+    mode: str = "normal"
+    model: str = ""
 
     def request_stop(self) -> bool:
         if not self.busy or not self.request_id or self.stop_pending:

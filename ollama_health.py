@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from chat_modes import configured_mode_tiers
+from openai_credentials import read_openai_api_key
 from model_router import ModelConfig, ModelRouter
 from llama_runtime import runtime_files
 
@@ -101,18 +103,14 @@ class OllamaHealthProbe:
     @staticmethod
     def _requirements(router: ModelRouter) -> list[_ModelRequirement]:
         requirements: list[_ModelRequirement] = []
-        for role, tier in (
-            ("normal", router.default_mode),
-            ("serious", router.serious_mode),
-        ):
+        modes = configured_mode_tiers(router.default_mode, router.serious_mode, router.configs)
+        for role, tier in modes.items():
             cfg = router.configs.get(tier)
-            if cfg is not None:
+            if cfg is not None and cfg.provider != "openai":
                 requirements.append(OllamaHealthProbe._requirement(role, cfg, optional=False))
 
         vision = router.configs.get("vision")
-        if "casual" in router.configs:
-            requirements.append(OllamaHealthProbe._requirement("casual", router.configs["casual"], optional=False))
-        if vision is not None:
+        if vision is not None and vision.provider != "openai":
             requirements.append(OllamaHealthProbe._requirement("vision", vision, optional=True))
         return requirements
 
@@ -131,6 +129,8 @@ class OllamaHealthProbe:
     def _configured_endpoints(router: ModelRouter) -> list[tuple[str, str]]:
         endpoints: list[tuple[str, str]] = []
         for cfg in router.configs.values():
+            if cfg.provider == "openai":
+                continue
             endpoint = (cfg.provider.strip().casefold(), cfg.base_url.rstrip("/"))
             if endpoint not in endpoints:
                 endpoints.append(endpoint)
@@ -155,6 +155,20 @@ class OllamaHealthProbe:
         return (model_fingerprint, tuple(endpoints))
 
     def probe(self, router: ModelRouter, *, force: bool = False) -> dict:
+        result = self._probe_local(router, force)
+        has_key = bool(read_openai_api_key())
+        result["remote_models"] = {
+            cfg.tier: {
+                "model_name": cfg.model_name,
+                "provider": cfg.provider,
+                "configured": has_key,
+                "error": None if has_key else "missing_api_key",
+            }
+            for cfg in router.configs.values() if cfg.provider == "openai"
+        }
+        return result
+
+    def _probe_local(self, router: ModelRouter, force: bool) -> dict:
         requirements = self._requirements(router)
         endpoints = self._configured_endpoints(router)
         fingerprint = self._fingerprint(requirements, endpoints)

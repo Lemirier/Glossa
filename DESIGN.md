@@ -1,54 +1,54 @@
 ---
 name: Glossa
-description: 「余烬手账 Ember Ledger」——突出手持记录板少女与小火灵设定的三态暖色手账桌面与档案管理界面
+description: Glossa 红枫桌面伙伴、钟表质感对话框与手账档案馆的界面规范
 colors:
-  bg: "#faf5ee"
-  surface: "#f2e8dc"
-  raised: "#e8dac9"
-  line: "#dccab6"
-  text: "#2c1e16"
-  muted: "#785f4e"
-  accent: "#d96b27"
-  on-accent: "#fffaf5"
-  danger: "#a82e1e"
-  success: "#1f6b47"
+  bg: "#ebdecc"
+  surface: "#dfd0bc"
+  raised: "#d7c5ad"
+  line: "#d3bfa5"
+  text: "#2a201b"
+  muted: "#6a5648"
+  accent: "#3c322e"
+  on-accent: "#f9f1e2"
+  danger: "#9e4338"
+  success: "#48735d"
 materials:
   daylight:
-    name: "日间纸面"
-    bg: "#faf5ee"
-    surface: "#f2e8dc"
-    raised: "#e8dac9"
-    line: "#dccab6"
-    border: "#c4a882"
-    text: "#2c1e16"
-    muted: "#785f4e"
-    rule-red: "rgba(190,72,56,0.22)"
-    rule-line: "rgba(140,104,72,0.14)"
+    name: "暖阳瓷金"
+    bg: "#ebdecc"
+    surface: "#dfd0bc"
+    raised: "#d7c5ad"
+    line: "#d3bfa5"
+    border: "#a4825c"
+    text: "#2a201b"
+    muted: "#6a5648"
+    rule-red: "#b87a6a"
+    rule-line: "#d3bfa5"
   lamplit:
-    name: "灯下纸面（认真模式）"
-    bg: "#f3e3cc"
-    surface: "#ead4b4"
-    raised: "#dfc29b"
-    line: "#cfb089"
-    border: "#d96b27"
-    text: "#24160e"
-    muted: "#6e4e38"
-    rule-red: "rgba(217,107,39,0.28)"
-    rule-line: "rgba(160,100,48,0.18)"
+    name: "暮金暖釉"
+    bg: "#e7d4b8"
+    surface: "#dac29e"
+    raised: "#d0b58d"
+    line: "#c9ae87"
+    border: "#a47a46"
+    text: "#241a14"
+    muted: "#654e3a"
+    rule-red: "#bc725a"
+    rule-line: "#c9ae87"
   carbon:
-    name: "复写纸（临时对话）"
-    bg: "rgba(238,240,242,0.88)"
-    surface: "#e3e6ea"
-    raised: "#d5d9df"
-    line: "#bcc2ca"
-    border: "#8c96a4"
-    text: "#1f242b"
-    muted: "#5b6470"
-    rule-red: "rgba(120,132,148,0.25)"
-    rule-line: "rgba(120,132,148,0.14)"
+    name: "银雾蓝图"
+    bg: "#dce4ec"
+    surface: "#cfd8e2"
+    raised: "#c5d0db"
+    line: "#c0cad4"
+    border: "#8292a2"
+    text: "#242b32"
+    muted: "#5c6a76"
+    rule-red: "#96a4b2"
+    rule-line: "#c0cad4"
 typography:
   headline:
-    fontFamily: '"Songti SC","SimSun","STSong","Noto Serif CJK SC",Georgia,serif'
+    fontFamily: '"Palatino Linotype", "Book Antiqua", "Georgia", "Constantia", "Noto Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "KaiTi", "FangSong", "SimSun", serif'
     fontSize: "1.55rem"
     fontWeight: 700
   title:
@@ -109,26 +109,26 @@ components:
     padding: "13px 10px"
 ---
 
-# Design System: Glossa · 余烬手账 (Ember Ledger)
+# Glossa 界面规范
 
-## Overview
+## 角色与交互
 
-**Creative North Star: "余烬手账 Ember Ledger —— 魔女的木夹活页记录板与小火灵的炉火微光"**
+桌面角色有三组立绘，每组包含待机与生成两种姿态。桌面右侧的红枫环负责切换回答模式，下方的强度控件由 `glossa_effort.py` 绘制。生成、服务不可达与未读回复也通过枫枝的动作和颜色反馈。角色立绘、枫叶与翅果分别由 `glossa_renderer.py`、`glossa_maple.py` 加载。
 
-Glossa 的桌面端（PySide6）与浏览器控制台（`/console`）共享同一套单源设计令牌（`design/tokens.json`），通过 `tools/build_assets.py` 自动派生 Web 端 `console/tokens.css`、无缝纸张纤维噪点贴图 `assets/ui/paper_grain.png` 与角色 WebP 缩略图。桌面端通过 `glossa_theme.py`、`glossa_paint.py` 与 `glossa_motion.py` 提供程序化矢量手账纸页绘制与阻尼弹簧动效。
+桌面在静默、交谈与专注之间切换。对话框由 `glossa_desktop.py` 和 `glossa_frontend.py` 组合。回答气泡使用晶釉边框、齿轮水印和可随拖动摆动的钟摆。齿轮按钮收起或展开回答，长文可另开阅读窗。生成时，输入区的光照随时间移动。`GLOSSA_UI_SKIN=classic` 使用贴图气泡。
 
-**Key Characteristics:**
-- **三态纸面材质（State-Driven Materials）**：
-  - `daylight`（日间纸面）采用暖白纸色（`#faf5ee`）与淡纸纹，正文区域留白。
-  - `lamplit`（灯下纸面）：认真模式下的琥珀受热纸面（`#f3e3cc`），四角微暗角，靠近小火灵一侧透出余烬橙径向光晕。
-  - `carbon`（复写纸）：临时会话模式下的半透明冷灰薄纸（`#eef0f2 @ 88%`），虚线描边，斜印半透明 `临时 · 不留档` 水印。
-- **程序化矢量活页纸（`LedgerSheetPainter`）** 随回复内容调整宽高。左上角悬着一枚束珠流苏，拖动时随之轻摆。右上角的三花梅枝可点击收起回答。尾角朝向 Glossa，生成时光点沿纸边移动。`GLOSSA_UI_SKIN=classic` 可切换到传统贴图。
-- **零外部字体依赖**：正文采用 `"Segoe UI", "Microsoft YaHei", sans-serif`；手账标题与引用块采用本机衬线回退栈 `"Songti SC", "SimSun", "STSong", "Noto Serif CJK SC", Georgia, serif`；代码与用量采用 `"Cascadia Mono", "Consolas", monospace`。
+## 模式与材质
 
-## Architecture & Single Source of Truth
+| 桌面或控制台状态 | 材质键 | 材质名称 |
+| --- | --- | --- |
+| 默认、闲的没事 | `daylight` | 暖阳瓷金 |
+| 认真思考 | `lamplit` | 暮金暖釉 |
+| 临时会话（优先） | `carbon` | 银雾蓝图 |
 
-1. **`design/tokens.json`**：定义三态材质色板、功能色、五类证据色（`screen`/`attachment`/`file`/`web`/`directory`）、圆角、字号与弹簧阻尼参数。
-2. **`glossa_theme.py`**：桌面端色彩解析、富文本样式生成与组件 QSS 模板（`status_strip`、`input_bar`、`focus_panel`、`workspace`、`context_panel`、`designated_dialog`）。
-3. **`glossa_paint.py`** 中的 `LedgerSheetPainter` 绘制纸面纹理、投影、描边、尾角、生成光点与流苏等装饰。可点击的梅枝由 `glossa_frontend.py` 绘制。
-4. **`glossa_motion.py`**：封装二阶阻尼弹簧 `DampedSpring` 并遵循 Windows 系统动效开关 `SPI_GETCLIENTAREAANIMATION`。
-5. **`console/`（手账档案馆）**：顶栏巫师帽徽章与 `Ctrl+K` 命令面板、索引卡抽屉、带日期戳与悬浮工具栏的手账阅读区、带配额条与行级 Diff 预览的记忆双栏工作台、按对话分组的检索档案柜、手写 SVG 用量图表与服务拓扑图。
+`design/tokens.json` 定义材质、强调色、来源色、字号、圆角和动效参数。`glossa_theme.py` 为桌面组件提供调色板与样式，`glossa_paint.py` 绘制气泡。`tools/build_assets.py` 从令牌生成 `console/tokens.css`，并构建本地图像和开发预览。
+
+## 手账档案馆
+
+浏览器控制台沿用「余烬手账」名称与火焰图标。对话、记忆、检索、用量和状态各有独立页面，`Ctrl+K` 打开快速跳转。阅读区支持离线数学排版和代码复制。浏览历史与切换桌面会话是两个独立操作。
+
+正文、标题和代码分别使用本机字体。页面使用 `console/style.css`，数学排版使用随项目提供的 KaTeX。各材质的实际色值及字体栈见 `design/tokens.json`。

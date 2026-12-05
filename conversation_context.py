@@ -11,6 +11,7 @@ from pathlib import Path
 
 from model_router import trim_text_to_token_budget
 from privacy import redact_sensitive_text
+from rolling_context import Checkpoint
 
 
 FOLLOWUP = re.compile(r"^(?:请)?(?:继续|接着|再|那|这个|这份|这次|这回|现在|刚刚|明明|它|其中|刚才|上面|之前|你刚|不是|不对|我说|我的意思|只|不要|别|换成|改成|重点|更)")
@@ -80,6 +81,7 @@ class ConversationContext:
             self.sources = deque(maxlen=6)
             self.goal = ""
             self.anchor = None
+            self.checkpoint = Checkpoint()
 
     def sync(self, history):
         """Discard stale session state when history is reset or replaced."""

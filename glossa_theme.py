@@ -12,7 +12,7 @@ from rich_text import RichTextStyle
 BASE_DIR = Path(__file__).resolve().parent
 TOKENS_PATH = BASE_DIR / "design" / "tokens.json"
 
-MaterialName = Literal["daylight", "lamplit", "carbon"]
+MaterialName = Literal["daylight", "lamplit", "carbon", "sovereign"]
 
 _DEFAULT_TOKENS: dict[str, Any] = {
     "material": {
@@ -73,6 +73,25 @@ _DEFAULT_TOKENS: dict[str, Any] = {
             "emberSoft": "#d4dde6",
             "vignette": "rgba(32, 42, 52, 0.06)",
         },
+        "sovereign": {
+            "name": "sovereign",
+            "label": "曜霜绯契",
+            "paper": "#e5ebf3",
+            "paperAlpha": "rgba(229, 235, 243, 1.0)",
+            "paperDeep": "#d5dde8",
+            "paperCard": "#f4f7fb",
+            "paperRaised": "#cad4e2",
+            "rule": "#c3cedc",
+            "border": "#5b677b",
+            "margin": "#b52230",
+            "ink": "#171b24",
+            "inkMuted": "#525d70",
+            "ember": "#1b1f29",
+            "emberHover": "#10131a",
+            "emberGlow": "#c82b3a",
+            "emberSoft": "#dde4ee",
+            "vignette": "rgba(20, 24, 34, 0.08)",
+        },
     },
     "accent": {
         "plum": "#3c322d",
@@ -87,15 +106,15 @@ _DEFAULT_TOKENS: dict[str, Any] = {
         "dangerBg": "#f5e4e0",
     },
     "evidence": {
-        "web": "#687c8e",
-        "web_search": "#687c8e",
-        "web_fetch": "#687c8e",
-        "file": "#9f8864",
-        "screen": "#65857e",
-        "attachment": "#b29c78",
-        "memory": "#81728a",
-        "response": "#965851",
-        "tool": "#837c73",
+        "web": "#637788",
+        "web_search": "#637788",
+        "web_fetch": "#637788",
+        "file": "#9a7d56",
+        "screen": "#5e7d76",
+        "attachment": "#b08c5c",
+        "memory": "#7d6d84",
+        "response": "#96564d",
+        "tool": "#7c6e62",
     },
     "radius": {"paper": 15, "slip": 10, "chip": 6, "seal": 999},
     "type": {"body": 15, "bubble": 16, "meta": 11, "margin": 11, "lineHeight": 1.75},
@@ -193,44 +212,47 @@ def parse_qcolor(value: str):
 def resolve_material(mode: str = "normal", temporary: bool = False) -> MaterialName:
     if temporary:
         return "carbon"
-    if str(mode).strip().lower() == "serious":
+    normalized = str(mode).strip().lower()
+    if normalized == "takeover":
+        return "sovereign"
+    if normalized == "serious":
         return "lamplit"
     return "daylight"
 
 
 def get_palette(material: MaterialName | str = "daylight") -> Palette:
     normalized: MaterialName = (
-        material if material in {"daylight", "lamplit", "carbon"} else "daylight"  # type: ignore[assignment]
+        material if material in {"daylight", "lamplit", "carbon", "sovereign"} else "daylight"  # type: ignore[assignment]
     )
-    mat = TOKENS.get("material", {}).get(normalized) or _DEFAULT_TOKENS["material"][normalized]
-    acc = TOKENS.get("accent") or _DEFAULT_TOKENS["accent"]
+    mat = {**_DEFAULT_TOKENS["material"][normalized], **(TOKENS.get("material", {}).get(normalized) or {})}
+    acc = {**_DEFAULT_TOKENS["accent"], **(TOKENS.get("accent") or {})}
     return Palette(
         name=normalized,
-        label=str(mat.get("label", "暖阳瓷金")),
-        paper=str(mat.get("paper", "#efe3cf")),
-        paper_deep=str(mat.get("paperDeep", "#e2d2ba")),
-        paper_card=str(mat.get("paperCard", "#f7efe1")),
-        paper_raised=str(mat.get("paperRaised", "#dcc9ae")),
-        rule=str(mat.get("rule", "#d5c0a3")),
-        border=str(mat.get("border", "#a4845e")),
-        margin=str(mat.get("margin", "#b87a6a")),
-        ink=str(mat.get("ink", "#2a201a")),
-        ink_muted=str(mat.get("inkMuted", "#6d5a4b")),
-        ember=str(mat.get("ember", "#3c322d")),
-        ember_hover=str(mat.get("emberHover", "#2a221e")),
-        ember_glow=str(mat.get("emberGlow", "#dbb574")),
-        ember_soft=str(mat.get("emberSoft", "#e7d8c2")),
-        vignette=str(mat.get("vignette", "rgba(46, 26, 20, 0.0)")),
-        plum=str(acc.get("plum", "#3c322d")),
-        leather=str(acc.get("leather", "#382f2b")),
-        leather_light=str(acc.get("leatherLight", "#4d413b")),
-        brass=str(acc.get("brass", "#b9945d")),
-        brass_light=str(acc.get("brassLight", "#d6b57e")),
-        on_ember=str(acc.get("onEmber", "#f9f1e2")),
-        success=str(acc.get("success", "#48735d")),
-        success_bg=str(acc.get("successBg", "#e8f0ea")),
-        danger=str(acc.get("danger", "#9e4338")),
-        danger_bg=str(acc.get("dangerBg", "#f5e4e0")),
+        label=str(mat["label"]),
+        paper=str(mat["paper"]),
+        paper_deep=str(mat["paperDeep"]),
+        paper_card=str(mat["paperCard"]),
+        paper_raised=str(mat["paperRaised"]),
+        rule=str(mat["rule"]),
+        border=str(mat["border"]),
+        margin=str(mat["margin"]),
+        ink=str(mat["ink"]),
+        ink_muted=str(mat["inkMuted"]),
+        ember=str(mat["ember"]),
+        ember_hover=str(mat["emberHover"]),
+        ember_glow=str(mat["emberGlow"]),
+        ember_soft=str(mat["emberSoft"]),
+        vignette=str(mat["vignette"]),
+        plum=str(acc["plum"]),
+        leather=str(acc["leather"]),
+        leather_light=str(acc["leatherLight"]),
+        brass=str(acc["brass"]),
+        brass_light=str(acc["brassLight"]),
+        on_ember=str(acc["onEmber"]),
+        success=str(acc["success"]),
+        success_bg=str(acc["successBg"]),
+        danger=str(acc["danger"]),
+        danger_bg=str(acc["dangerBg"]),
     )
 
 
@@ -252,17 +274,27 @@ def rich_text_style(
     center: bool | None = None,
     max_image_width: float | None = None,
 ) -> RichTextStyle:
-    if surface_or_material in {"daylight", "lamplit", "carbon"}:
+    if surface_or_material in {"daylight", "lamplit", "carbon", "sovereign"}:
         mat_name = surface_or_material
         surface = "bubble"
     else:
         surface = surface_or_material
         mat_name = material
     pal = get_palette(mat_name)
-    # Warm toasted-caramel tea wash for code blocks (zero cold cement-grey glare!)
-    code_bg = "#1e825934" if mat_name != "carbon" else "#18485868"
-    rule_col = "#56" + pal.brass.lstrip("#")
-    accent_col = "#845d3b" if mat_name != "carbon" else pal.ember
+    # Material-matched code surface & accent ink
+    if mat_name == "sovereign":
+        code_bg = "#16202a3c"
+        rule_col = "#568a9bb2"
+        accent_col = "#a62232"
+    elif mat_name == "carbon":
+        code_bg = "#18485868"
+        rule_col = "#56" + pal.brass.lstrip("#")
+        accent_col = pal.ember
+    else:
+        # Warm toasted-caramel tea wash for code blocks (zero cold cement-grey glare!)
+        code_bg = "#1e825934"
+        rule_col = "#56" + pal.brass.lstrip("#")
+        accent_col = "#845d3b"
     if surface == "history":
         return RichTextStyle(
             pixel_size=pixel_size if pixel_size is not None else 12,
@@ -292,16 +324,39 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
     r_chip = int(radii.get("chip", 6))
 
     carbon = p.name == "carbon"
-    hover_wash = "rgba(255, 255, 255, 0.45)" if carbon else "rgba(255, 249, 236, 0.56)"
-    panel_bg = (
-        "#dce4ec"
-        if carbon
-        else ("#e7d4b8" if p.name == "lamplit" else "#ebdecc")
+    sovereign = p.name == "sovereign"
+    hover_wash = (
+        "rgba(255, 255, 255, 0.62)"
+        if sovereign
+        else ("rgba(255, 255, 255, 0.45)" if carbon else "rgba(255, 249, 236, 0.56)")
     )
-    panel_border = "rgba(130, 148, 166, 0.82)" if carbon else "rgba(174, 140, 102, 0.84)"
-    card_bg = "#ebf0f5" if carbon else "#f4ebdd"
-    card_user_bg = "#e3ebf2" if carbon else "#ece0ce"
-    card_border = "rgba(142, 158, 174, 0.40)" if carbon else "rgba(172, 142, 104, 0.42)"
+    panel_bg = (
+        "#e5ebf3"
+        if sovereign
+        else ("#dce4ec" if carbon else ("#e7d4b8" if p.name == "lamplit" else "#ebdecc"))
+    )
+    panel_border = (
+        "rgba(88, 102, 124, 0.85)"
+        if sovereign
+        else ("rgba(130, 148, 166, 0.82)" if carbon else "rgba(174, 140, 102, 0.84)")
+    )
+    card_bg = "#eff3f8" if sovereign else ("#ebf0f5" if carbon else "#f4ebdd")
+    card_user_bg = "#e0e7f0" if sovereign else ("#e3ebf2" if carbon else "#ece0ce")
+    card_border = (
+        "rgba(92, 106, 128, 0.36)"
+        if sovereign
+        else ("rgba(142, 158, 174, 0.40)" if carbon else "rgba(172, 142, 104, 0.42)")
+    )
+    scroll_idle = (
+        "rgba(92, 106, 128, 0.44)"
+        if sovereign
+        else ("rgba(128, 146, 164, 0.48)" if carbon else "rgba(158, 132, 98, 0.50)")
+    )
+    scroll_hover = p.margin if sovereign else p.brass
+    drag_bg = "rgba(244, 247, 252, 0.82)" if sovereign else "rgba(252, 244, 228, 0.72)"
+    focus_accent = p.margin if sovereign else p.ink
+    search_focus_border = p.margin if sovereign else p.brass
+    lang_badge_bg = "rgba(23, 27, 36, 0.08)" if sovereign else "rgba(60, 48, 38, 0.08)"
 
     if component == "bubble_text":
         return f"""
@@ -319,12 +374,12 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             margin: 0;
         }}
         QScrollBar::handle:vertical {{
-            background: rgba(158, 132, 98, 0.50);
+            background: {scroll_idle};
             min-height: 20px;
             border-radius: 2px;
         }}
         QScrollBar::handle:vertical:hover {{
-            background: {p.brass};
+            background: {scroll_hover};
         }}
         QScrollBar::add-line:vertical,
         QScrollBar::sub-line:vertical,
@@ -482,8 +537,8 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             border-radius: 11px;
         }}
         QFrame#composerFrame[dragActive="true"] {{
-            background: rgba(252, 244, 228, 0.72);
-            border: 1px dashed {p.brass};
+            background: {drag_bg};
+            border: 1px dashed {search_focus_border};
         }}
         QTextEdit#composerEntry {{
             color: {p.ink};
@@ -526,7 +581,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         QPushButton#focusTab[active="true"] {{
             color: {p.ink};
             font-weight: 600;
-            border-bottom: 2px solid {p.ink};
+            border-bottom: 2px solid {focus_accent};
         }}
         QPushButton#panelAction, QPushButton#cardAction {{
             color: {p.ink_muted};
@@ -574,7 +629,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             selection-background-color: {p.ember_soft};
         }}
         QLineEdit#historySearchEdit:focus {{
-            border: 1px solid {p.brass};
+            border: 1px solid {search_focus_border};
             background: {p.paper_card};
         }}
         QListWidget {{
@@ -627,12 +682,12 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             margin: 3px 0;
         }}
         QScrollBar::handle:vertical {{
-            background: rgba(158, 132, 98, 0.48);
+            background: {scroll_idle};
             min-height: 24px;
             border-radius: 2.5px;
         }}
         QScrollBar::handle:vertical:hover {{
-            background: {p.brass};
+            background: {scroll_hover};
         }}
         QScrollBar::add-line, QScrollBar::sub-line,
         QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; height: 0; }}
@@ -658,7 +713,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QLabel#languageBadge {{
             color: {p.ink_muted};
-            background: rgba(60, 48, 38, 0.08);
+            background: {lang_badge_bg};
             border: none;
             border-radius: {r_chip}px;
             padding: 2px 8px;
@@ -713,7 +768,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             margin: 4px 1px;
         }}
         QScrollBar::handle:vertical {{
-            background: rgba(158, 132, 98, 0.48);
+            background: {scroll_idle};
             min-height: 24px;
             border-radius: 3px;
         }}
@@ -723,7 +778,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             margin: 1px 4px;
         }}
         QScrollBar::handle:horizontal {{
-            background: rgba(158, 132, 98, 0.48);
+            background: {scroll_idle};
             min-width: 24px;
             border-radius: 3px;
         }}

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -67,6 +69,26 @@ def model_router(*, include_vision: bool = True, vision_base_url: str = "http://
 
 
 class OllamaHealthProbeTests(unittest.TestCase):
+    def test_remote_key_status_does_not_probe_or_degrade_local_models(self):
+        router = model_router(include_vision=False)
+        router.configs["takeover_sol"] = replace(
+            router.configs["medium"], tier="takeover_sol", provider="openai",
+            model_name="sol-test", base_url="https://remote.invalid/v1",
+        )
+        probe = self.make_probe()
+        installed = FakeResponse({"models": [{"name": "chat-medium:7b"}, {"name": "chat-large:14b"}]})
+        with patch.object(ollama_health.requests, "get", return_value=installed) as get:
+            with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+                initial = probe.probe(router)
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "local-test-placeholder"}):
+                configured = probe.probe(router)
+
+        self.assertEqual(initial["status"], "ok")
+        self.assertEqual(initial["remote_models"]["takeover_sol"]["error"], "missing_api_key")
+        self.assertTrue(configured["remote_models"]["takeover_sol"]["configured"])
+        self.assertNotIn("local-test-placeholder", str(configured))
+        get.assert_called_once_with("http://localhost:11434/api/tags", timeout=0.25)
+
     def make_probe(self, clock: FakeClock | None = None) -> OllamaHealthProbe:
         return OllamaHealthProbe(
             cache_ttl_seconds=5.0,

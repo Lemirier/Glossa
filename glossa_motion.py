@@ -25,7 +25,7 @@ def animations_enabled() -> bool:
 
 
 class DampedSpring:
-    """Lightweight 1D damped harmonic oscillator for tassel, stamp, and paper motion."""
+    """Lightweight 1D damped harmonic oscillator for the desktop pendulum and other UI motion."""
 
     def __init__(
         self,

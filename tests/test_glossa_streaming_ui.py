@@ -78,6 +78,35 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.assertFalse(strip.phrase_timer.isActive())
         self.assertEqual(strip.stage_label.text(), "")
 
+    def test_mode_clicks_preselect_only_the_next_request_and_late_reply_preserves_selection(self):
+        win = self.window
+        win.mode_models = {"normal": "Inkling", "serious": "Qwen-A", "casual": "Qwen-B"}
+        win.turn.mode, win.turn.model, win.turn.request_id = "normal", "Inkling", "old"
+        with patch.object(win, "_start_worker") as workers:
+            win.toggle_serious_mode()
+            win.toggle_serious_mode()
+            self.assertEqual(win.mode, "casual")
+            self.assertEqual(win.turn.request_id, "old")
+            self.assertEqual(win.turn.mode, "normal")
+            workers.assert_called_once()
+            win.apply_mode_result({"generation": win._async_generations["mode"],
+                                   "mode": "serious", "selected": "serious", "ok": True})
+            self.assertEqual(workers.call_count, 2)
+            win.apply_mode_result({"generation": win._async_generations["mode"], "mode": "casual",
+                                   "selected": "casual", "current_model": "Qwen-B", "ok": True})
+            win.apply_reply({"ok": True, "request_id": "old", "reply": "第一答", "mode": "normal", "used_model": "Inkling"})
+            self.assertEqual((win.mode, win.current_model_name), ("casual", "Qwen-B"))
+            self.assertEqual(win.conversation.status_strip._model, "Inkling")
+            win.reasoning_control.slider.setValue(0)
+            win.send_payload({"message": "第二问"})
+            send_worker = workers.call_args.args[0]
+            self.assertEqual((win.turn.mode, win.turn.model), ("casual", "Qwen-B"))
+            win.toggle_serious_mode()
+            with patch.object(glossa_desktop.requests, "post", side_effect=glossa_desktop.requests.ConnectionError) as post:
+                send_worker()
+                body = post.call_args.kwargs["json"]
+            self.assertEqual((body["mode"], body["reasoning_effort"]), ("casual", "low"))
+
     def test_generation_counters_follow_the_current_request_through_phrase_changes(self):
         self.window.active_request_id = "current"
         strip = self.window.conversation.status_strip
@@ -179,6 +208,13 @@ class GlossaStreamingUiTests(unittest.TestCase):
         )
         self.assertEqual(self.window.bubble_text, "")
         strip = self.window.conversation.status_strip
+        self.assertEqual(strip.stage_label.text(), "正在准备本轮请求…")
+        for phase, message in [("gpu_wait", "正在等待本地显卡…"), ("model_load", "正在载入模型…"),
+                               ("context_read", "正在读取本对话上下文…")]:
+            self.window.apply_stream_event({"type": "status", "phase": phase, "message": message})
+            strip.phrase_timer.timeout.emit()
+            self.assertEqual(strip.stage_label.text(), message)
+        self.window.apply_stream_event({"type": "status", "phase": "generating"})
         self.assertIn(strip.stage_label.text().split("（")[0], strip.GENERATION_PHRASES)
 
         self.window.apply_stream_event({"type": "reset", "reason": "fallback"})

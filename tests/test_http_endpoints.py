@@ -39,6 +39,27 @@ class HttpEndpointTests(unittest.TestCase):
         main.vision_mode_forced = self.original_vision_mode
         self.temporary.cleanup()
 
+    def test_mode_selection_never_opens_a_gpu_slot(self):
+        with patch.object(main.local_inference, "use") as use:
+            for mode in ("serious", "casual", "takeover", "normal", "casual"):
+                result = self.client.post("/mode", headers=self.headers, json={"mode": mode})
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["mode"], mode)
+            self.assertEqual(self.client.get("/mode", headers=self.headers).json()["mode"], "casual")
+            use.assert_not_called()
+
+    def test_manual_release_is_authenticated_refuses_busy_and_reports_failure(self):
+        with patch.object(main, "idle_memory", main.IdleMemory()), patch.object(main.local_inference, "release_idle") as unload:
+            self.assertEqual(self.client.post("/runtime/release").status_code, 401)
+            with main.idle_memory.foreground():
+                self.assertEqual(self.client.post("/runtime/release", headers=self.headers).status_code, 409)
+            unload.assert_not_called()
+            ok = self.client.post("/runtime/release", headers=self.headers)
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(ok.json()["ok"])
+            unload.side_effect = OSError("old worker still present")
+            self.assertEqual(self.client.post("/runtime/release", headers=self.headers).status_code, 503)
+
     def test_desktop_stream_reports_numeric_thinking_progress_before_the_answer(self):
         def provider(url, *, json, **kwargs):
             self.assertTrue(json["logprobs"])
@@ -52,7 +73,7 @@ class HttpEndpointTests(unittest.TestCase):
 
         with patch("model_router.requests.post", side_effect=provider):
             response = self.client.post("/chat/stream?token_progress=true", headers=self.headers,
-                                        json={"message": "What is two plus three?", "mode": "serious", "request_id": "live-count"})
+                                        json={"message": "What is two plus three?", "mode": "casual", "request_id": "live-count"})
         self.assertEqual(response.status_code, 200)
         events = [json.loads(line) for line in response.text.splitlines()]
         usage = [event for event in events if event["type"] == "token_usage"]
@@ -70,7 +91,7 @@ class HttpEndpointTests(unittest.TestCase):
             b'data: {"usage":{"completion_tokens":9,"prompt_tokens":22},"choices":[]}',
             b'data: [DONE]',
         ]
-        with patch("model_router.local_inference.start", return_value=("http://localhost/test", "key")), patch("model_router.requests.post", return_value=provider_response) as post:
+        with patch("model_router.local_inference.start", return_value=("http://localhost/test", "key")), patch("model_router.llama_prompt_tokens", return_value=90), patch("model_router.requests.post", return_value=provider_response) as post:
             for route, kwargs, effort in (("/chat/stream", {"reasoning_effort": "minimal"}, "minimal"),
                                          ("/chat", {}, "medium")):
                 response = self.client.post(route, headers=self.headers,
@@ -170,6 +191,7 @@ class HttpEndpointTests(unittest.TestCase):
             json={"mode": "serious"},
         )
         toggled = self.client.post("/mode", headers=self.headers)
+        takeover = self.client.post("/mode", headers=self.headers)
         wrapped = self.client.post("/mode", headers=self.headers)
         invalid = self.client.post(
             "/mode",
@@ -181,6 +203,8 @@ class HttpEndpointTests(unittest.TestCase):
         self.assertEqual(initial.json()["mode"], "normal")
         self.assertEqual(serious.json()["mode"], "serious")
         self.assertEqual(toggled.json()["mode"], "casual")
+        self.assertEqual(takeover.json()["mode"], "takeover")
+        self.assertEqual(set(takeover.json()["model_variants"]), {"sol", "astra"})
         self.assertEqual(toggled.json()["reasoning_effort"], "medium")
         self.assertEqual(serious.json()["reasoning_effort"], "xhigh")
         self.assertEqual(wrapped.json()["mode"], "normal")

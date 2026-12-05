@@ -19,17 +19,14 @@ from PySide6.QtGui import (
 
 from chat_modes import MODE_CYCLE, normalize_mode
 from glossa_maple import MapleCompanion
+from glossa_sovereign_fx import SovereignEffects, smooth, unit
 
 
 BASE_DIR = Path(__file__).resolve().parent
 GLOSSA_ASSET_DIR = BASE_DIR / "assets" / "glossa"
-GLOSSA_NORMAL_IDLE_PATH = GLOSSA_ASSET_DIR / "glossa_normal_idle.png"
-GLOSSA_NORMAL_THINKING_PATH = GLOSSA_ASSET_DIR / "glossa_normal_thinking.png"
-GLOSSA_SERIOUS_IDLE_PATH = GLOSSA_ASSET_DIR / "glossa_serious_idle.png"
-GLOSSA_SERIOUS_THINKING_PATH = GLOSSA_ASSET_DIR / "glossa_serious_thinking.png"
-GLOSSA_FIRE_SPIRIT_PATH = GLOSSA_ASSET_DIR / "glossa_fire_spirit.png"
 GLOSSA_SPEECH_BUBBLE_PATH = GLOSSA_ASSET_DIR / "glossa_speech_bubble.png"
 CHARACTER_Y_OFFSET = 140.0
+CHARACTER_FRAME = QRectF(31, 132, 390, 390)
 CHARACTER_SPRITE_FILES = {
     (mode, state): f"glossa_{mode}_{pose}.png"
     for mode in MODE_CYCLE
@@ -72,21 +69,18 @@ class GlossaAssets:
         asset_dir = base_dir / "assets" / "glossa"
         sprite_paths = {key: asset_dir / name for key, name in CHARACTER_SPRITE_FILES.items()}
         original_sprites = {key: _load_image(path) for key, path in sprite_paths.items()}
-        sprites = {
-            key: image.flipped(Qt.Horizontal) if not image.isNull() else image
-            for key, image in original_sprites.items()
-        }
+        sprites = {}
         character_bounds: dict[tuple[str, str], QRectF] = {}
         for key, path in sprite_paths.items():
             bounds = _load_alpha_bounds(path)
             image = original_sprites[key]
-            if not bounds.isNull() and not image.isNull():
-                bounds = QRectF(
-                    image.width() - bounds.right(),
-                    bounds.top(),
-                    bounds.width(),
-                    bounds.height(),
-                )
+            # The first three sets face away from the controls in the source art.
+            # The fourth set is composed in its final orientation.
+            if key[0] != "takeover" and not image.isNull():
+                image = image.flipped(Qt.Horizontal)
+                if not bounds.isNull():
+                    bounds.moveLeft(image.width() - bounds.right())
+            sprites[key] = image
             character_bounds[key] = bounds
         return cls(
             character_sprites=sprites,
@@ -117,6 +111,9 @@ class GlossaRenderState:
     maple_age: float = math.inf
     maple_quiver: float = math.inf
     reduced_motion: bool = False
+    transition_raw_progress: float | None = None
+    astra_resonance: float = 1.0
+    astra_xhigh: bool = False
 
 
 class GlossaRenderer:
@@ -129,28 +126,38 @@ class GlossaRenderer:
         # The outermost swaying leaf reaches 80 logical pixels from the centre.
         self.mode_hit_area.addEllipse(self.mode_button_rect().adjusted(-11, -11, 11, 11))
         self._content_rect = self._calculate_content_rect()
+        key = ("takeover", "normal")
+        image = assets.character_sprites.get(key, QImage())
+        source = assets.character_bounds.get(key, QRectF())
+        visible = self._mapped_bounds(image, source)
+        if visible.isEmpty():
+            visible = CHARACTER_FRAME.translated(0, CHARACTER_Y_OFFSET)
+        self.sovereign = SovereignEffects(visible, self.mode_button_rect(), image, source)
 
     def content_rect(self) -> QRectF:
         """Stable visible bounds used to anchor chrome to Glossa, not her window."""
 
         return QRectF(self._content_rect)
 
+    @staticmethod
+    def _mapped_bounds(image: QImage, source: QRectF) -> QRectF:
+        if image.isNull() or source.isEmpty():
+            return QRectF()
+        target = CHARACTER_FRAME.translated(0, CHARACTER_Y_OFFSET)
+        return QRectF(
+            target.x() + source.x() / image.width() * target.width(),
+            target.y() + source.y() / image.height() * target.height(),
+            source.width() / image.width() * target.width(),
+            source.height() / image.height() * target.height(),
+        )
+
     def _calculate_content_rect(self) -> QRectF:
         combined = QRectF()
-        target = QRectF(0, 0, 390.0, 390.0)
-        target.moveCenter(QPointF(226.0, 327.0))
-        target.translate(0, CHARACTER_Y_OFFSET)
         for key, image in self.assets.character_sprites.items():
             source = self.assets.character_bounds.get(key, QRectF())
-            if image.isNull() or source.isNull() or image.width() <= 0 or image.height() <= 0:
-                continue
-            mapped = QRectF(
-                target.left() + source.left() / image.width() * target.width(),
-                target.top() + source.top() / image.height() * target.height(),
-                source.width() / image.width() * target.width(),
-                source.height() / image.height() * target.height(),
-            )
-            combined = mapped if combined.isNull() else combined.united(mapped)
+            mapped = self._mapped_bounds(image, source)
+            if not mapped.isEmpty():
+                combined = combined.united(mapped)
 
         if combined.isNull():
             combined = QRectF(80, 260, 420, 390)
@@ -164,11 +171,51 @@ class GlossaRenderer:
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.setPen(Qt.NoPen)
-        painter.save()
-        painter.translate(0, CHARACTER_Y_OFFSET)
-        self.draw_character(painter, state)
-        painter.restore()
+        t = pulse = 1.
+        if state.mode == "takeover" and not state.reduced_motion:
+            if state.previous_mode != state.mode:
+                raw = state.transition_raw_progress
+                t = max(0., min(1., state.transition_progress if raw is None else raw))
+            pulse = state.astra_resonance
+
+        layers = 0 < t < 1 or 0 < pulse < 1
+        if layers:
+            self.sovereign.paint_backdrop(painter, t, pulse, state.astra_xhigh)
+        if t < 1 and not self.character_sprite_for(state.mode, state.visual_state).isNull():
+            self._draw_arrival(painter, state, t)
+        else:
+            painter.save()
+            painter.translate(0, CHARACTER_Y_OFFSET)
+            self.draw_character(painter, state)
+            painter.restore()
+        if layers:
+            self.sovereign.paint_foreground(painter, t, pulse, state.astra_xhigh)
         self.draw_mode_button(painter, state)
+
+    def _draw_arrival(self, painter: QPainter, state: GlossaRenderState, t: float) -> None:
+        if t < .26:
+            retreat = smooth(unit(t, 0, .26))
+            old = self.character_sprite_for(state.previous_mode, state.previous_visual_state)
+            painter.save()
+            painter.translate(0, CHARACTER_Y_OFFSET)
+            self.draw_character_sprite(painter, old, 1 - retreat, state.phase, state.breath,
+                                       1 - .04 * retreat, 0.)
+            frost = .10 * math.sin(math.pi * retreat) * (1 - retreat)
+            if frost > 0 and not old.isNull():
+                self.draw_character_sprite(painter, self.sovereign.silhouette(old), frost,
+                                           state.phase, state.breath, 1 - .04 * retreat, 0.)
+            painter.restore()
+        elif t > .40:
+            sprite = self.character_sprite_for(state.mode, state.visual_state)
+            u = unit(t, .40, .68)
+            settle = 1 - (1 - u) ** 3
+            offset = -18 * (1 - settle) + 1.7 * math.sin(math.pi * unit(u, .45, 1)) ** 2
+            bounds = self._sprite_target(state.breath, .96 + .04 * settle, offset)
+            bounds.translate(0, CHARACTER_Y_OFFSET)
+            painter.save()
+            self._breathe(painter, bounds, state.phase)
+            self.sovereign.paint_reveal(painter, sprite, bounds, t)
+            painter.restore()
 
     def render_strategy(self) -> RenderStrategy:
         if self.assets.has_any_character_sprite():
@@ -205,7 +252,8 @@ class GlossaRenderer:
             state.mode,
             state.visual_state,
         )
-        if state.transition_progress < 1.0 and changed and not previous.isNull():
+        entering = state.mode == "takeover" and state.previous_mode != state.mode
+        if state.transition_progress < 1.0 and changed and not entering and not previous.isNull() and not state.reduced_motion:
             progress = state.transition_progress
             self.draw_character_sprite(
                 painter,
@@ -230,8 +278,8 @@ class GlossaRenderer:
             painter,
             current,
             1.0,
-            state.phase,
-            state.breath,
+            0 if state.reduced_motion else state.phase,
+            0 if state.reduced_motion else state.breath,
             1.0,
             0.0,
         )
@@ -248,11 +296,22 @@ class GlossaRenderer:
     ) -> None:
         if sprite.isNull() or opacity <= 0.0:
             return
-        size = 390.0 * scale
-        bounds = QRectF(0, 0, size, size)
-        bounds.moveCenter(QPointF(226.0, 327.0 + breath * 0.45 + y_offset))
+        bounds = GlossaRenderer._sprite_target(breath, scale, y_offset)
         painter.save()
         painter.setOpacity(max(0.0, min(1.0, opacity)))
+        GlossaRenderer._breathe(painter, bounds, phase)
+        painter.drawImage(bounds, sprite)
+        painter.restore()
+
+    @staticmethod
+    def _sprite_target(breath: float, scale: float, y_offset: float) -> QRectF:
+        size = CHARACTER_FRAME.width() * scale
+        bounds = QRectF(0, 0, size, size)
+        bounds.moveCenter(CHARACTER_FRAME.center() + QPointF(0., breath * .45 + y_offset))
+        return bounds
+
+    @staticmethod
+    def _breathe(painter: QPainter, bounds: QRectF, phase: float) -> None:
         anchor = QPointF(bounds.center().x(), bounds.bottom() - 18)
         painter.translate(anchor)
         painter.rotate(math.sin(phase * 1.25) * 0.16)
@@ -261,8 +320,6 @@ class GlossaRenderer:
             1.0 + math.sin(phase * 1.7) * 0.0035,
         )
         painter.translate(-anchor)
-        painter.drawImage(bounds, sprite)
-        painter.restore()
 
     @staticmethod
     def draw_branded_fallback(painter: QPainter, state: GlossaRenderState) -> None:

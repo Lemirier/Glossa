@@ -27,13 +27,20 @@ beforeEach(async () => {
     const url = new URL(route.request().url());
     assert.equal(url.origin, origin, 'all assets must be local');
     const name = url.pathname.replace('/console/assets/', '');
+    if (/^img\/glossa_takeover_(idle|thinking)\.png$/.test(name)) {
+      await route.fulfill({ path: path.join(assets, '../assets/glossa', path.basename(name)) });
+      return;
+    }
     const file = url.pathname === '/console' ? 'index.html' : name === 'katex.min.js' ? 'vendor/' + name : name;
     await route.fulfill({ path: path.join(assets, file) });
   });
   await page.addInitScript(() => {
     const rows = ['A', 'B'].map(id => ({ id, title: '手账 ' + id, memory_enabled: true, message_count: 0 }));
     const calls = [], holds = new Map(), streams = new Map(), messages = { A: [], B: [] };
-    const memory = { '/memory': { summary: '长期' }, '/core-memory': { content: '核心' } };
+    const memory = {
+      '/memory': { summary: '长期' }, '/core-memory': { content: '核心' },
+      '/core-memory?scope=takeover': { content: '远端资料' }
+    };
     window.mock = {
       calls, holds, streams, messages, cancelStatus: 'cancellation_requested',
       hold(key) { holds.set(key, null); },
@@ -50,7 +57,9 @@ beforeEach(async () => {
       }
     };
     window.fetch = async (url, options = {}) => {
-      const key = new URL(url, location.origin).pathname, method = options.method || 'GET';
+      const target = new URL(url, location.origin);
+      const key = target.pathname === '/core-memory' ? target.pathname + target.search : target.pathname;
+      const method = options.method || 'GET';
       const body = options.body && JSON.parse(options.body);
       calls.push({ key, method, body });
       if (holds.get(key) === null) await new Promise(resolve => holds.set(key, resolve));
@@ -61,7 +70,10 @@ beforeEach(async () => {
       }
       let data;
       if (key === '/console/api/bootstrap') data = { conversations: rows, active_conversation_id: 'A',
-        limits: { memory: 1600, core: 6000 } };
+        limits: { memory: 1600, core: 6000 }, mode_labels: { normal: '默认', serious: '认真思考', casual: '闲的没事', takeover: '第四态' } };
+      else if (key === '/runtime/strata') data = { ok: true };
+      else if (key === '/console/api/usage') data = mock.usage;
+      else if (key === '/console/api/status') data = mock.status;
       else if (key === '/console/api/conversations') data = { items: rows, active_conversation_id: 'A' };
       else if (key.endsWith('/messages')) data = { items: messages[key.split('/').at(-2)], has_more: false };
       else if (key.startsWith('/console/api/conversations/')) data = rows.find(row => row.id === key.split('/').pop());
@@ -106,6 +118,109 @@ async function capture(name) {
     await page.screenshot({ path: path.join(process.env.GLOSSA_TEST_SCREENSHOTS, 'web-' + name + '.png') });
   }
 }
+
+test('serious composer lightning preloads Strata, marks the turn and resets on mode change', async () => {
+  const fast = page.getByRole('button', { name: 'Strata 高速处理', includeHidden: true });
+  const picker = page.getByLabel('回答模式');
+  assert.equal(await fast.isVisible(), false);
+  await picker.selectOption('serious');
+  assert.equal(await fast.getAttribute('aria-pressed'), 'false');
+  for (const width of [1280, 412]) {
+    await page.setViewportSize({ width, height: 820 });
+    const [button, entry] = await Promise.all([fast.boundingBox(), page.locator('#chat-input').boundingBox()]);
+    assert.ok(button.x + button.width < entry.x);
+    assert.ok(Math.abs((button.y + button.height / 2) - (entry.y + entry.height / 2)) <= 1);
+  }
+  await fast.click();
+  assert.equal(await fast.getAttribute('aria-pressed'), 'true');
+  assert.equal(await fast.evaluate(button => getComputedStyle(button).backgroundColor), 'rgba(0, 0, 0, 0)');
+  await send('高速');
+  assert.ok(await page.evaluate(() => mock.calls.find(c => c.key === '/chat/stream').body.strata));
+  await emit('A', { type: 'result', result: { ok: true, reply: '完成' } });
+  await picker.selectOption('normal');
+  assert.equal(await fast.isVisible(), false);
+  await picker.selectOption('serious');
+  assert.equal(await fast.getAttribute('aria-pressed'), 'false');
+  const settings = await page.evaluate(() => mock.calls.filter(c => c.key === '/runtime/strata').map(c => c.body));
+  assert.deepEqual(settings.map(c => c.enabled), [true, false]);
+  assert.equal(settings[0].request_id, settings[1].request_id);
+  await send('普通');
+  assert.equal(await page.evaluate(() => mock.calls.filter(c => c.key === '/chat/stream').at(-1).body.strata), undefined);
+});
+
+test('takeover presets select the remote model and maintain a distinct core memory', async () => {
+  const mode = page.getByLabel('回答模式'), preset = page.getByLabel('远端模型与思考强度');
+  await mode.selectOption('takeover');
+  assert.equal(await preset.locator('option').count(), 6);
+  await preset.selectOption('astra:xhigh');
+  await page.setViewportSize({ width: 412, height: 820 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await send('继续');
+  const body = await page.evaluate(() => mock.calls.find(c => c.key === '/chat/stream').body);
+  assert.deepEqual([body.mode, body.model_variant, body.reasoning_effort], ['takeover', 'astra', 'xhigh']);
+  await emit('A', { type: 'result', result: { ok: true, reply: '完成' } });
+  await mode.selectOption('normal');
+  assert.equal(await preset.isVisible(), false);
+  await page.locator('[data-view=memory]').click();
+  await page.locator('[data-memory=takeover]').click();
+  await page.waitForFunction(() => document.querySelector('#memory-editor').value === '远端资料');
+  await page.locator('#memory-editor').fill('新的远端资料');
+  await page.locator('#save-memory').click();
+  await page.waitForFunction(() => document.querySelector('#memory-state').textContent === '已保存');
+  assert.deepEqual(await page.evaluate(() => mock.calls.filter(c => c.method === 'PUT')), [
+    { key: '/core-memory?scope=takeover', method: 'PUT', body: { content: '新的远端资料' } }
+  ]);
+  await page.locator('[data-memory=core]').click();
+  await page.waitForFunction(() => document.querySelector('#memory-editor').value === '核心');
+});
+
+test('usage separates measured generation, historic wall time, and failed requests', async () => {
+  await page.evaluate(() => {
+    const base = { created_at: '2026-12-04T22:50:19+08:00', purpose: 'memory', input_tokens: 29, output_tokens: 20 };
+    mock.usage = { total: {}, groups: [], daily: [], recent: [
+      { ...base, status: 'measured', eval_duration: 500000000, total_duration: 4000000000 },
+      { ...base, status: 'measured_log_elapsed', total_duration: 4000000000 },
+      { ...base, status: 'failed', input_tokens: null, output_tokens: null }
+    ] };
+  });
+  await page.locator('[data-view=usage]').click();
+  const rows = page.locator('#usage-recent tr');
+  await rows.first().waitFor();
+  assert.match(await rows.nth(0).innerText(), /40\.0 token\/s/);
+  assert.match(await rows.nth(1).innerText(), /≈ 5\.0 token\/s（整次）/);
+  assert.match(await rows.nth(2).innerText(), /调用失败/);
+  assert.equal(await rows.nth(2).locator('td').nth(2).innerText(), '—');
+});
+
+test('status shows the selected engine even if another required model is missing', async () => {
+  await page.evaluate(() => {
+    mock.status = {
+      mode: 'normal', model: 'Inkling', active_conversation_id: 'A', active_requests: 0, ollama_latency_ms: 5,
+      ollama: { reachable: false, missing_required: ['Qwen'], required_models: {
+        normal: { provider: 'llamacpp', reachable: true, installed: true },
+        serious: { provider: 'ollama', reachable: true, installed: false }
+      } }
+    };
+  });
+  await page.locator('[data-view=status]').click();
+  const details = page.locator('#status-details');
+  await details.getByText('llama.cpp', { exact: true }).waitFor();
+  assert.match(await details.innerText(), /本地运行文件已就绪/);
+  assert.match(await page.locator('#status-topology').textContent(), /llama\.cpp 推理引擎/);
+  await page.evaluate(() => { mock.status.mode = 'serious'; mock.status.model = 'Qwen'; });
+  await page.locator('#refresh-status').click();
+  await details.getByText('Ollama', { exact: true }).waitFor();
+  assert.match(await details.innerText(), /缺少模型/);
+  await page.evaluate(() => {
+    Object.assign(mock.status, { mode: 'takeover', model_variant: 'astra', reasoning_effort: 'high', model: 'gpt-astra' });
+    mock.status.ollama.remote_models = { takeover_astra: { configured: true } };
+  });
+  await page.locator('#refresh-status').click();
+  await details.getByText('OpenAI API', { exact: true }).waitFor();
+  assert.match(await details.innerText(), /已配置远端连接/);
+  assert.doesNotMatch(await details.innerText(), /健康检查/);
+  assert.equal(await details.getByText('gpt-astra', { exact: true }).count(), 1);
+});
 
 test('memory selection, reload ordering and saving the loaded layer', async () => {
   await hold('/memory');
@@ -190,6 +305,22 @@ test('two live turns, retrying stop and late acknowledgements remain request-spe
   assert.equal(ids[0].request_id, ids[1].request_id);
   assert.notEqual(ids[1].request_id, ids[2].request_id);
   assert.ok(ids.every(row => row.allow_early));
+});
+
+test('selecting another mode mid-answer applies on the next send in the same conversation', async () => {
+  const picker = page.getByLabel('回答模式');
+  await send('第一问');
+  await emit('A', { type: 'status', phase: 'model_load', message: '正在载入模型…' });
+  await page.getByText('正在载入模型…', { exact: true }).waitFor();
+  await picker.selectOption('serious');
+  await picker.selectOption('casual');
+  await emit('A', { type: 'result', result: { ok: true, mode: 'normal', reply: '第一答' } });
+  await page.getByText('第一答', { exact: true }).waitFor();
+  assert.equal(await picker.inputValue(), 'casual');
+  await send('接着上一问');
+  const calls = await page.evaluate(() => mock.calls.filter(c => c.key === '/chat/stream').map(c => c.body));
+  assert.deepEqual(calls.map(c => [c.conversation_id, c.mode]), [['A', 'normal'], ['A', 'casual']]);
+  await emit('A', { type: 'result', result: { ok: true, reply: '第二答' } });
 });
 
 test('accepted stop restores the question before the stream finishes', async () => {

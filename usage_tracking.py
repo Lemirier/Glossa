@@ -1,4 +1,4 @@
-"""Numeric-only provider accounting; missing final metrics stay unknown."""
+"""Per-call numeric accounting and completion status, without prompt or reply content."""
 from __future__ import annotations
 
 import time
@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from datetime import datetime
 
 from app_logging import get_logger
+from cancellation import RequestCancelled
 from temporary_session import privacy_active
 
 LOGGER = get_logger(__name__)
@@ -78,14 +79,14 @@ def usage_scope(conversation_id=None, request_id=None, private=False):
         _scope.reset(token)
 
 
-def report_metrics(event):
+def report_metrics(event, *, publish=True):
     target = _call.get()
     if target is not None and isinstance(event, dict):
         for source, dest in (("prompt_eval_count", "input_tokens"), ("eval_count", "output_tokens"), ("eval_duration", "eval_duration"), ("total_duration", "total_duration")):
             value = event.get(source)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 target[dest] = value
-                if dest == "output_tokens" and (progress := current_live_output()) is not None:
+                if publish and dest == "output_tokens" and (progress := current_live_output()) is not None:
                     progress.update(value, cumulative=True)
 
 
@@ -94,14 +95,24 @@ def usage_call(model, purpose="chat"):
     scope = _scope.get()
     row = {"id": uuid.uuid4().hex, "conversation_id": scope.get("conversation_id"), "request_id": scope.get("request_id"), "model": model, "purpose": purpose, "created_at": datetime.now().astimezone().isoformat(timespec="milliseconds"), "input_tokens": None, "output_tokens": None, "eval_duration": None, "total_duration": None, "status": "incomplete"}
     token = _call.set(row)
+    started = time.monotonic_ns()
     try:
         yield
+    except RequestCancelled:
+        row["status"] = "cancelled"
+        raise
+    except Exception:
+        row["status"] = "failed"
+        raise
+    else:
+        if row["input_tokens"] is not None and row["output_tokens"] is not None:
+            row["status"] = "measured"
     finally:
+        if row["total_duration"] is None:
+            row["total_duration"] = time.monotonic_ns() - started
         _call.reset(token)
         if (progress := current_live_output()) is not None:
             progress.publish()
-        if row["input_tokens"] is not None and row["output_tokens"] is not None:
-            row["status"] = "measured"
         if _sink is not None and not scope.get("private") and not privacy_active():
             try:
                 _sink(row)

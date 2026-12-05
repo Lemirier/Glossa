@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from PySide6 import QtCore, QtGui
 
-from glossa_theme import Palette, get_palette, parse_qcolor
+from glossa_theme import Palette, get_palette
 
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -124,12 +124,8 @@ class LedgerSheetPainter:
         *,
         material: str = "daylight",
         side: str = "left",
-        generating: bool = False,
-        spark_phase: float = 0.0,
-        tassel_angle: float = 0.0,
-        unread_butterfly: bool = False,
-        butterfly_phase: float = 0.0,
-        has_overflow_below: bool = False,
+        pendulum_angle: float = 0.0,
+        unread: bool = False,
         gear_phase: float = 0.0,
     ) -> None:
         palette = get_palette(material)
@@ -149,18 +145,15 @@ class LedgerSheetPainter:
         # L2: Frosted sapphire-crystal base + diagonal light sheen + recessed clockwork watermark
         self._paint_paper_base(
             painter, sheet, border_path, palette, material,
-            gear_phase=gear_phase, unread=unread_butterfly,
+            gear_phase=gear_phase, unread=unread,
         )
 
         # L3: Luminous crystal refraction bevel + hairline inner frame
         self._paint_border(painter, sheet, border_path, palette, material)
 
-        # L4: Crystal light glint traveling along top rim while generating
-        if generating and material != "carbon":
-            self._paint_fuse_spark(painter, border_path, spark_phase)
-
-        # L5: Swinging brass pocket-watch pendulum (driven by tassel_spring)
-        self._paint_tassel(painter, sheet, material, tassel_angle)
+        # L4: Swinging brass pocket-watch pendulum (driven by pendulum_spring)
+        # (Generation time-light lives exclusively on the lower dialog deck for visual unity.)
+        self._paint_pendulum(painter, sheet, material, pendulum_angle)
 
         painter.restore()
 
@@ -173,7 +166,9 @@ class LedgerSheetPainter:
     ) -> None:
         for i, (dy, spread, alpha) in enumerate(((7.5, 5.5, 20), (3.2, 2.2, 26), (1.0, 0.6, 28))):
             shadow_rect = sheet.adjusted(-spread, dy - spread * 0.35, spread, dy + spread)
-            if material == "lamplit" and i == 0:
+            if material == "sovereign":
+                color = QtGui.QColor(14, 18, 28, alpha + 6)
+            elif material == "lamplit" and i == 0:
                 color = QtGui.QColor(68, 36, 18, 26)
             elif material == "carbon":
                 color = QtGui.QColor(28, 38, 50, max(10, alpha - 5))
@@ -192,8 +187,54 @@ class LedgerSheetPainter:
         palette: Palette,
         material: str,
     ) -> None:
-        """Draw a refined knurled watch winding crown pointing gently toward Glossa."""
+        """Draw a refined speech anchor pointing gently toward Glossa (or Chaos in sovereign mode)."""
         tip = self.tail_tip_point(widget_rect, side)
+        if material == "sovereign":
+            crown_h = 28.0
+            crown_w = 8.5
+            cy = tip.y()
+            half_h = crown_h / 2.0
+            sign = -1.0 if side == "right" else 1.0
+            base_x = sheet.left() + 1.0 if side == "right" else sheet.right() - 1.0
+            outer_x = base_x + sign * (crown_w - 1.5)
+            apex_x = base_x + sign * (crown_w + 1.2)
+
+            spear = QtGui.QPainterPath()
+            spear.moveTo(base_x, cy - half_h)
+            spear.lineTo(outer_x, cy - half_h + 4.5)
+            spear.lineTo(apex_x, cy)
+            spear.lineTo(outer_x, cy + half_h - 4.5)
+            spear.lineTo(base_x, cy + half_h)
+            spear.closeSubpath()
+
+            grad = QtGui.QLinearGradient(base_x, cy - half_h, base_x, cy + half_h)
+            grad.setColorAt(0.0, QtGui.QColor(248, 251, 255, 255))
+            grad.setColorAt(0.48, QtGui.QColor(178, 192, 210, 255))
+            grad.setColorAt(1.0, QtGui.QColor(82, 92, 112, 255))
+
+            painter.save()
+            painter.setBrush(grad)
+            painter.setPen(QtGui.QPen(QtGui.QColor(246, 250, 255, 236), 0.9))
+            painter.drawPath(spear)
+
+            # Fine obsidian engraving shoulders + surgical crimson causality inlay core
+            painter.setPen(QtGui.QPen(QtGui.QColor(24, 28, 38, 145), 0.78))
+            for dy in (-5.0, 5.0):
+                painter.drawLine(
+                    QtCore.QPointF(base_x + sign * 1.4, cy + dy),
+                    QtCore.QPointF(outer_x - sign * 0.8, cy + dy),
+                )
+            painter.setPen(QtGui.QPen(QtGui.QColor(216, 42, 60, 245), 1.45, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawLine(
+                QtCore.QPointF(base_x + sign * 1.4, cy),
+                QtCore.QPointF(apex_x - sign * 1.4, cy),
+            )
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(255, 238, 240, 235))
+            painter.drawEllipse(QtCore.QPointF(apex_x - sign * 2.2, cy), 0.95, 0.95)
+            painter.restore()
+            return
+
         crown_h = 26.0
         crown_w = 8.0
         top_y = tip.y() - crown_h / 2.0
@@ -240,9 +281,13 @@ class LedgerSheetPainter:
         painter.save()
         painter.setClipPath(border_path)
 
-        # Solid opaque warm sunlit champagne-porcelain crystal glaze (zero wallpaper bleed-through)
+        # Solid opaque porcelain crystal glaze (zero wallpaper bleed-through)
         grad = QtGui.QLinearGradient(sheet.topLeft(), sheet.bottomRight())
-        if material == "carbon":
+        if material == "sovereign":
+            grad.setColorAt(0.0, QtGui.QColor(242, 245, 250, 255))
+            grad.setColorAt(0.52, QtGui.QColor(229, 235, 243, 255))
+            grad.setColorAt(1.0, QtGui.QColor(213, 221, 232, 255))
+        elif material == "carbon":
             grad.setColorAt(0.0, QtGui.QColor(232, 238, 244, 255))
             grad.setColorAt(0.54, QtGui.QColor(220, 228, 236, 255))
             grad.setColorAt(1.0, QtGui.QColor(210, 219, 229, 255))
@@ -256,7 +301,26 @@ class LedgerSheetPainter:
             grad.setColorAt(1.0, QtGui.QColor(223, 207, 190, 255))
         painter.fillRect(sheet, grad)
 
-        if material == "lamplit":
+        if material == "sovereign":
+            # Prismatic rime crystal glow at top-left + subtle obsidian anchor weight at bottom-right
+            rime = QtGui.QRadialGradient(
+                QtCore.QPointF(sheet.left() + sheet.width() * 0.16, sheet.top() + sheet.height() * 0.08),
+                max(sheet.width(), sheet.height()) * 0.74,
+            )
+            rime.setColorAt(0.0, QtGui.QColor(255, 255, 255, 108))
+            rime.setColorAt(0.45, QtGui.QColor(222, 236, 252, 34))
+            rime.setColorAt(1.0, QtGui.QColor(216, 230, 246, 0))
+            painter.fillRect(sheet, rime)
+
+            obsidian_anchor = QtGui.QRadialGradient(
+                QtCore.QPointF(sheet.right() - 18.0, sheet.bottom() - 12.0),
+                max(sheet.width(), sheet.height()) * 0.52,
+            )
+            obsidian_anchor.setColorAt(0.0, QtGui.QColor(24, 30, 44, 22))
+            obsidian_anchor.setColorAt(0.60, QtGui.QColor(28, 36, 52, 8))
+            obsidian_anchor.setColorAt(1.0, QtGui.QColor(28, 36, 52, 0))
+            painter.fillRect(sheet, obsidian_anchor)
+        elif material == "lamplit":
             glow = QtGui.QRadialGradient(
                 QtCore.QPointF(sheet.right() - 40.0, sheet.bottom() - 18.0),
                 max(sheet.width(), sheet.height()) * 0.72,
@@ -278,7 +342,8 @@ class LedgerSheetPainter:
 
         # Soft silky frosted micro-texture
         if self._grain_pixmap is not None:
-            painter.setOpacity(0.12 if material != "carbon" else 0.09)
+            grain_op = 0.075 if material == "sovereign" else (0.09 if material == "carbon" else 0.12)
+            painter.setOpacity(grain_op)
             painter.drawTiledPixmap(sheet.toRect(), self._grain_pixmap)
             painter.setOpacity(1.0)
 
@@ -287,7 +352,14 @@ class LedgerSheetPainter:
             sheet.topLeft(),
             QtCore.QPointF(sheet.left() + sheet.width() * 0.80, sheet.top() + sheet.height() * 0.92),
         )
-        if material == "carbon":
+        if material == "sovereign":
+            sheen.setColorAt(0.0, QtGui.QColor(255, 255, 255, 132))
+            sheen.setColorAt(0.20, QtGui.QColor(232, 243, 255, 42))
+            sheen.setColorAt(0.36, QtGui.QColor(255, 255, 255, 0))
+            sheen.setColorAt(0.62, QtGui.QColor(24, 30, 44, 14))
+            sheen.setColorAt(0.75, QtGui.QColor(246, 250, 255, 62))
+            sheen.setColorAt(0.89, QtGui.QColor(255, 255, 255, 0))
+        elif material == "carbon":
             sheen.setColorAt(0.0, QtGui.QColor(255, 255, 255, 112))
             sheen.setColorAt(0.22, QtGui.QColor(255, 255, 255, 36))
             sheen.setColorAt(0.38, QtGui.QColor(255, 255, 255, 0))
@@ -303,8 +375,11 @@ class LedgerSheetPainter:
             sheen.setColorAt(0.89, QtGui.QColor(255, 250, 240, 0))
         painter.fillRect(sheet, sheen)
 
-        # Whisper-faint recessed open-heart clockwork gears & live hands (top-right corner)
-        self._paint_clockwork_watermark(painter, sheet, material, gear_phase=gear_phase, unread=unread)
+        # Whisper-faint recessed watermark (Gate of Causality for sovereign; watch gears for others)
+        if material == "sovereign":
+            self._paint_sovereign_watermark(painter, sheet, gear_phase=gear_phase, unread=unread)
+        else:
+            self._paint_clockwork_watermark(painter, sheet, material, gear_phase=gear_phase, unread=unread)
 
         if material == "carbon":
             painter.save()
@@ -409,6 +484,139 @@ class LedgerSheetPainter:
         painter.drawEllipse(QtCore.QPointF(cx, cy), 1.6, 1.6)
         painter.restore()
 
+    def _paint_sovereign_watermark(
+        self,
+        painter: QtGui.QPainter,
+        sheet: QtCore.QRectF,
+        *,
+        gear_phase: float = 0.0,
+        unread: bool = False,
+    ) -> None:
+        """Paint Chaos's recessed Gate of Causality rings, fractured crimson halo, and live obsidian hands."""
+        cx = sheet.right() - 46.0
+        cy = sheet.top() + 44.0
+
+        slate_hi = QtGui.QColor("#7889A2")
+        slate_lo = QtGui.QColor("#384356")
+        obsidian = QtGui.QColor("#1A202C")
+        crimson = QtGui.QColor("#B82534")
+
+        painter.save()
+        painter.setOpacity(0.23 if not unread else 0.28)
+
+        # 1. Outer Gate of Causality degree ring (60 fine ticks + elongated cardinal needles)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setPen(QtGui.QPen(slate_hi, 0.78))
+        painter.drawEllipse(QtCore.QPointF(cx, cy), 57.5, 57.5)
+        for i in range(60):
+            ang = math.radians(i * 6.0 - 90.0)
+            r_in = 61.5 - (6.6 if i % 15 == 0 else (3.6 if i % 5 == 0 else 1.8))
+            col = crimson if i % 15 == 0 else slate_hi
+            painter.setPen(QtGui.QPen(col, 0.95 if i % 15 == 0 else 0.5))
+            painter.drawLine(
+                QtCore.QPointF(cx + r_in * math.cos(ang), cy + r_in * math.sin(ang)),
+                QtCore.QPointF(cx + 61.5 * math.cos(ang), cy + 61.5 * math.sin(ang)),
+            )
+
+        # 2. Inner concentric astrolabe rings rotating slowly with unread phase
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(gear_phase * 360.0)
+        painter.setPen(QtGui.QPen(slate_lo, 0.85))
+        painter.drawEllipse(QtCore.QPointF(0.0, 0.0), 43.0, 43.0)
+
+        # Segmented causality orbital ring (r = 28)
+        seg_rect = QtCore.QRectF(-28.0, -28.0, 56.0, 56.0)
+        painter.setPen(QtGui.QPen(slate_lo, 1.05, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        for start_deg in (12, 102, 192, 282):
+            painter.drawArc(seg_rect, start_deg * 16, 66 * 16)
+
+        # Subtle 4-point faceted compass star inside the gate
+        star = QtGui.QPainterPath()
+        for k in range(4):
+            a_tip = math.radians(-90.0 + k * 90.0)
+            a_prev = a_tip - math.radians(45.0)
+            a_next = a_tip + math.radians(45.0)
+            pt_tip = QtCore.QPointF(34.0 * math.cos(a_tip), 34.0 * math.sin(a_tip))
+            pt_prev = QtCore.QPointF(5.5 * math.cos(a_prev), 5.5 * math.sin(a_prev))
+            pt_next = QtCore.QPointF(5.5 * math.cos(a_next), 5.5 * math.sin(a_next))
+            if k == 0:
+                star.moveTo(pt_prev)
+            star.lineTo(pt_tip)
+            star.lineTo(pt_next)
+        star.closeSubpath()
+        star_grad = QtGui.QLinearGradient(-34.0, -34.0, 34.0, 34.0)
+        star_grad.setColorAt(0.0, QtGui.QColor(152, 168, 190, 150))
+        star_grad.setColorAt(1.0, QtGui.QColor(52, 62, 80, 175))
+        painter.setBrush(star_grad)
+        painter.setPen(QtGui.QPen(slate_lo, 0.65))
+        painter.drawPath(star)
+
+        # Delicate 4-wing geometric butterfly oculus echoing Chaos's crimson iris seal
+        painter.setPen(QtGui.QPen(crimson, 0.85))
+        painter.setBrush(QtGui.QColor(184, 37, 52, 48))
+        for ang_deg, w_len, w_span in ((-42.0, 21.0, 18.0), (-138.0, 21.0, 18.0), (36.0, 14.5, 16.0), (144.0, 14.5, 16.0)):
+            a0 = math.radians(ang_deg)
+            a1 = math.radians(ang_deg - w_span)
+            a2 = math.radians(ang_deg + w_span)
+            wing = QtGui.QPainterPath(QtCore.QPointF(0.0, 0.0))
+            wing.quadTo(
+                QtCore.QPointF(w_len * 0.72 * math.cos(a1), w_len * 0.72 * math.sin(a1)),
+                QtCore.QPointF(w_len * math.cos(a0), w_len * math.sin(a0)),
+            )
+            wing.quadTo(
+                QtCore.QPointF(w_len * 0.72 * math.cos(a2), w_len * 0.72 * math.sin(a2)),
+                QtCore.QPointF(0.0, 0.0),
+            )
+            painter.drawPath(wing)
+        painter.restore()
+
+        # 3. Chaos's signature fractured crimson halo arc across upper-right
+        halo_r = 49.5
+        halo_rect = QtCore.QRectF(cx - halo_r, cy - halo_r, halo_r * 2.0, halo_r * 2.0)
+        for pen_w, col in ((3.4, QtGui.QColor(200, 42, 58, 72)), (1.55, crimson)):
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setPen(QtGui.QPen(col, pen_w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawArc(halo_rect, 18 * 16, 48 * 16)
+            painter.drawArc(halo_rect, 78 * 16, 56 * 16)
+        # Angular crystalline fracture kink between the two crimson halo arcs
+        k_a1, k_mid, k_a2 = math.radians(-68.0), math.radians(-73.0), math.radians(-78.0)
+        kink = QtGui.QPainterPath(QtCore.QPointF(cx + halo_r * math.cos(k_a1), cy + halo_r * math.sin(k_a1)))
+        kink.lineTo(QtCore.QPointF(cx + (halo_r + 5.0) * math.cos(k_mid), cy + (halo_r + 5.0) * math.sin(k_mid)))
+        kink.lineTo(QtCore.QPointF(cx + halo_r * math.cos(k_a2), cy + halo_r * math.sin(k_a2)))
+        painter.setPen(QtGui.QPen(crimson, 1.35, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.MiterJoin))
+        painter.drawPath(kink)
+
+        # 4. Live sovereign obsidian clock hands + surgical crimson second hand
+        now = datetime.now()
+        s_deg = now.second * 6.0
+        m_deg = now.minute * 6.0 + now.second * 0.1
+        h_deg = (now.hour % 12) * 30.0 + now.minute * 0.5
+
+        for shadow_pass in (True, False):
+            dx, dy = (2.0, 3.0) if shadow_pass else (0.0, 0.0)
+            for deg, length, tail_len, width, col in (
+                (h_deg, 24.5, 0.0, 2.2, obsidian),
+                (m_deg, 38.0, 0.0, 1.45, obsidian),
+                (s_deg, 45.0, 11.0, 0.95, crimson),
+            ):
+                rad = math.radians(deg - 90.0)
+                c = QtGui.QColor(18, 22, 34, 72) if shadow_pass else col
+                painter.setPen(QtGui.QPen(c, width, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                painter.drawLine(
+                    QtCore.QPointF(cx + dx - tail_len * math.cos(rad), cy + dy - tail_len * math.sin(rad)),
+                    QtCore.QPointF(cx + dx + length * math.cos(rad), cy + dy + length * math.sin(rad)),
+                )
+
+        # Frost-alabaster & ruby center oculus
+        painter.setBrush(QtGui.QColor("#F4F7FB"))
+        painter.setPen(QtGui.QPen(obsidian, 1.25))
+        painter.drawEllipse(QtCore.QPointF(cx, cy), 4.0, 4.0)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(crimson)
+        painter.drawEllipse(QtCore.QPointF(cx, cy), 1.8, 1.8)
+        painter.restore()
+
     def _paint_border(
         self,
         painter: QtGui.QPainter,
@@ -417,8 +625,15 @@ class LedgerSheetPainter:
         palette: Palette,
         material: str,
     ) -> None:
-        # Outer warm sunlit-ivory to smoked-bronze glazed bevel
-        if material == "carbon":
+        # Outer glazed bevel
+        if material == "sovereign":
+            edge_grad = QtGui.QLinearGradient(sheet.topLeft(), sheet.bottomRight())
+            edge_grad.setColorAt(0.0, QtGui.QColor(252, 254, 255, 250))
+            edge_grad.setColorAt(0.34, QtGui.QColor(148, 162, 182, 240))
+            edge_grad.setColorAt(0.78, QtGui.QColor(52, 60, 76, 244))
+            edge_grad.setColorAt(1.0, QtGui.QColor(30, 35, 46, 248))
+            outer_pen = QtGui.QPen(QtGui.QBrush(edge_grad), 1.35)
+        elif material == "carbon":
             outer_pen = QtGui.QPen(QtGui.QColor(130, 148, 166, 224), 1.3)
             outer_pen.setStyle(QtCore.Qt.DashLine)
             outer_pen.setDashPattern([5.0, 3.0])
@@ -433,7 +648,52 @@ class LedgerSheetPainter:
         painter.setPen(outer_pen)
         painter.drawPath(border_path)
 
-        # Top-edge luminous champagne-crystal specular glint
+        # Top-edge specular glint (+ surgical sovereign crimson arbiter seal bar on top-left)
+        if material == "sovereign":
+            seal_x1 = sheet.left() + 26.0
+            seal_x2 = min(sheet.right() - 48.0, seal_x1 + 28.0)
+            if seal_x2 > seal_x1 + 6.0:
+                seal_grad = QtGui.QLinearGradient(seal_x1, sheet.top(), seal_x2, sheet.top())
+                seal_grad.setColorAt(0.0, QtGui.QColor(158, 30, 44, 210))
+                seal_grad.setColorAt(0.5, QtGui.QColor(210, 44, 62, 245))
+                seal_grad.setColorAt(1.0, QtGui.QColor(158, 30, 44, 0))
+                painter.setPen(QtGui.QPen(QtGui.QBrush(seal_grad), 1.85, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                painter.drawLine(
+                    QtCore.QPointF(seal_x1, sheet.top() + 0.8),
+                    QtCore.QPointF(seal_x2, sheet.top() + 0.8),
+                )
+
+            glint_x1 = max(sheet.left() + 18.0, seal_x2 + 4.0)
+            glint_x2 = sheet.right() - 28.0
+            if glint_x2 > glint_x1 + 12.0:
+                glint_grad = QtGui.QLinearGradient(glint_x1, sheet.top(), glint_x2, sheet.top())
+                glint_grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 0))
+                glint_grad.setColorAt(0.28, QtGui.QColor(255, 255, 255, 240))
+                glint_grad.setColorAt(0.76, QtGui.QColor(226, 238, 252, 148))
+                glint_grad.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+                painter.setPen(QtGui.QPen(QtGui.QBrush(glint_grad), 1.35))
+                painter.drawLine(
+                    QtCore.QPointF(glint_x1, sheet.top() + 0.8),
+                    QtCore.QPointF(glint_x2, sheet.top() + 0.8),
+                )
+
+            # Crisp architectural octagonal-chamfered inner frost-slate hairline
+            inner = sheet.adjusted(4.5, 4.5, -4.5, -4.5)
+            ch = 7.5
+            chamfer = QtGui.QPainterPath()
+            chamfer.moveTo(inner.left() + ch, inner.top())
+            chamfer.lineTo(inner.right() - ch, inner.top())
+            chamfer.lineTo(inner.right(), inner.top() + ch)
+            chamfer.lineTo(inner.right(), inner.bottom() - ch)
+            chamfer.lineTo(inner.right() - ch, inner.bottom())
+            chamfer.lineTo(inner.left() + ch, inner.bottom())
+            chamfer.lineTo(inner.left(), inner.bottom() - ch)
+            chamfer.lineTo(inner.left(), inner.top() + ch)
+            chamfer.closeSubpath()
+            painter.setPen(QtGui.QPen(QtGui.QColor(92, 106, 128, 76), 0.85))
+            painter.drawPath(chamfer)
+            return
+
         if material != "carbon":
             glint_grad = QtGui.QLinearGradient(sheet.left() + 18.0, sheet.top(), sheet.right() - 28.0, sheet.top())
             glint_grad.setColorAt(0.0, QtGui.QColor(255, 251, 240, 0))
@@ -452,40 +712,73 @@ class LedgerSheetPainter:
         painter.setPen(QtGui.QPen(inner_col, 0.85))
         painter.drawRoundedRect(inner, 10.5, 10.5)
 
-    def _paint_fuse_spark(
-        self,
-        painter: QtGui.QPainter,
-        border_path: QtGui.QPainterPath,
-        spark_phase: float,
-    ) -> None:
-        """Warm honey-champagne glass refraction glint gliding along the bezel while generating."""
-        t = spark_phase % 1.0
-        pt = border_path.pointAtPercent(t)
-        trail_t = (t - 0.04) % 1.0
-        trail_pt = border_path.pointAtPercent(trail_t)
-
-        painter.save()
-        trail_pen = QtGui.QPen(QtGui.QColor(222, 184, 122, 180), 2.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap)
-        painter.setPen(trail_pen)
-        painter.drawLine(trail_pt, pt)
-
-        radial = QtGui.QRadialGradient(pt, 8.5)
-        radial.setColorAt(0.0, QtGui.QColor(255, 248, 232, 248))
-        radial.setColorAt(0.45, QtGui.QColor(226, 188, 126, 190))
-        radial.setColorAt(1.0, QtGui.QColor(226, 188, 126, 0))
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(radial)
-        painter.drawEllipse(pt, 8.5, 8.5)
-        painter.restore()
-
-    def _paint_tassel(
+    def _paint_pendulum(
         self,
         painter: QtGui.QPainter,
         sheet: QtCore.QRectF,
         material: str,
-        tassel_angle: float,
+        pendulum_angle: float,
     ) -> None:
-        """Slender swinging pocket-watch pendulum suspended from the top-left glass rim."""
+        """Slender swinging ornament suspended from the top-left glass rim."""
+        if material == "sovereign":
+            painter.save()
+            painter.translate(sheet.left() + 15.0, sheet.top() + 2.0)
+            painter.rotate(max(-26.0, min(26.0, pendulum_angle)))
+
+            # Platinum-obsidian eyelet & slender suspension filament
+            painter.setPen(QtGui.QPen(QtGui.QColor("#525E72"), 1.05, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.setBrush(QtGui.QColor(244, 247, 252, 255))
+            painter.drawEllipse(QtCore.QPointF(0.0, 0.0), 2.0, 2.0)
+            painter.drawLine(QtCore.QPointF(0.0, 2.0), QtCore.QPointF(0.0, 13.5))
+
+            # Faceted crimson-crystal & frost-silver lance drop
+            left_facet = QtGui.QPolygonF([
+                QtCore.QPointF(0.0, 12.2),
+                QtCore.QPointF(-3.4, 17.6),
+                QtCore.QPointF(-2.4, 23.2),
+                QtCore.QPointF(0.0, 29.6),
+            ])
+            right_facet = QtGui.QPolygonF([
+                QtCore.QPointF(0.0, 12.2),
+                QtCore.QPointF(3.4, 17.6),
+                QtCore.QPointF(2.4, 23.2),
+                QtCore.QPointF(0.0, 29.6),
+            ])
+            l_grad = QtGui.QLinearGradient(-3.5, 12.0, 0.0, 29.5)
+            l_grad.setColorAt(0.0, QtGui.QColor("#F4F8FD"))
+            l_grad.setColorAt(0.45, QtGui.QColor("#D83B4C"))
+            l_grad.setColorAt(1.0, QtGui.QColor("#9E1C2A"))
+
+            r_grad = QtGui.QLinearGradient(0.0, 12.0, 3.5, 29.5)
+            r_grad.setColorAt(0.0, QtGui.QColor("#B82434"))
+            r_grad.setColorAt(0.55, QtGui.QColor("#781622"))
+            r_grad.setColorAt(1.0, QtGui.QColor("#231D28"))
+
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(l_grad)
+            painter.drawPolygon(left_facet)
+            painter.setBrush(r_grad)
+            painter.drawPolygon(right_facet)
+
+            outline = QtGui.QPainterPath()
+            outline.moveTo(0.0, 12.2)
+            outline.lineTo(3.4, 17.6)
+            outline.lineTo(2.4, 23.2)
+            outline.lineTo(0.0, 29.6)
+            outline.lineTo(-2.4, 23.2)
+            outline.lineTo(-3.4, 17.6)
+            outline.closeSubpath()
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setPen(QtGui.QPen(QtGui.QColor("#2C3342"), 0.78, QtCore.Qt.SolidLine, QtCore.Qt.FlatCap, QtCore.Qt.MiterJoin))
+            painter.drawPath(outline)
+
+            # Luminous crystalline star core inside the ruby lance
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor("#FFF5F6"))
+            painter.drawEllipse(QtCore.QPointF(0.0, 18.8), 1.35, 1.35)
+            painter.restore()
+            return
+
         carbon = material == "carbon"
         stem_col = QtGui.QColor("#8C9EAE" if carbon else "#B48E58")
         bob_hi = QtGui.QColor("#E3EAF0" if carbon else "#E5C892")
@@ -494,7 +787,7 @@ class LedgerSheetPainter:
 
         painter.save()
         painter.translate(sheet.left() + 15.0, sheet.top() + 2.0)
-        painter.rotate(max(-26.0, min(26.0, tassel_angle)))
+        painter.rotate(max(-26.0, min(26.0, pendulum_angle)))
 
         # Anchor eyelet & slender stem
         painter.setPen(QtGui.QPen(stem_col, 1.05, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))

@@ -97,3 +97,20 @@
   --ember-soft: #d4dde6;
   --vignette: rgba(32, 42, 52, 0.06);
 }
+[data-material="sovereign"] {
+  --paper: #e5ebf3;
+  --paper-alpha: rgba(229, 235, 243, 1.0);
+  --paper-deep: #d5dde8;
+  --paper-card: #f4f7fb;
+  --paper-raised: #cad4e2;
+  --rule: #c3cedc;
+  --border: #5b677b;
+  --margin: #b52230;
+  --ink: #171b24;
+  --ink-muted: #525d70;
+  --ember: #1b1f29;
+  --ember-hover: #10131a;
+  --ember-glow: #c82b3a;
+  --ember-soft: #dde4ee;
+  --vignette: rgba(20, 24, 34, 0.08);
+}

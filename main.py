@@ -6,6 +6,7 @@ import binascii
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -16,13 +17,13 @@ from contextvars import ContextVar
 from temporary_session import TemporarySessions, SessionConflict, privacy_active, request_session_id, private_logs
 from usage_tracking import live_output_scope
 from conversation_context import ConversationContext, READ_ONLY_TOOLS, normalized_path_key, source_from_result, tool_evidence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Deque
 
 from app_logging import configure_logging, get_logger
-from chat_modes import MODE_EFFORTS, MODE_LABELS, next_mode, normalize_mode
+from chat_modes import DEFAULT_EFFORT, EFFORT_LABELS, MODE_EFFORTS, MODE_LABELS, TAKEOVER_VARIANTS, next_mode, normalize_mode
 from api_auth import TOKEN_HEADER, ensure_api_token, token_matches
 from attachments import (
     MAX_ATTACHMENTS,
@@ -72,7 +73,6 @@ from designated_workspace import (
     designated_tool_names,
     designated_workspace_status,
     designated_workspace_scope,
-    mutation_tool_names,
     paths_confined_to_designated,
     requires_designated_file_delivery,
     workspace_file_delivery_requested,
@@ -94,14 +94,22 @@ from model_router import (
     input_token_budget,
     trim_text_to_token_budget,
     _OUTPUT_BUDGET,
+    _ROLLING_TURN,
+    _STRATA_REQUESTED,
+    current_model_variant,
+    use_model_variant,
 )
 from memory_store import (
     MAX_CORE_MEMORY_CHARS,
     MAX_PENDING_MESSAGES,
     MAX_SUMMARY_CHARS,
+    CoreMemoryScope,
     MemoryStore,
 )
+from rolling_context import RollingTurn
 from ollama_health import OllamaHealthProbe
+from llama_runtime import local_inference
+from memory_idle import IdleMemory
 from privacy import redact_sensitive_text
 from pydantic import BaseModel, Field, field_validator
 from screen_context import ScreenContextProvider, ScreenContextResult
@@ -417,6 +425,7 @@ model_router = ModelRouter()
 ollama_health_probe = OllamaHealthProbe()
 screen_context_provider = ScreenContextProvider(model_router=model_router)
 current_mode = "normal"
+takeover_selection = ("sol", DEFAULT_EFFORT["takeover"])
 vision_mode_forced = False
 
 memory_store = MemoryStore()
@@ -426,6 +435,7 @@ SUMMARY_BATCH_MESSAGES = 12
 SUMMARY_PROMPT_TRANSCRIPT_CHARS = 12000
 _summarize_in_flight = threading.Event()
 _summarize_start_lock = threading.Lock()
+idle_memory = IdleMemory()
 
 
 class AttachmentRef(BaseModel):
@@ -445,9 +455,11 @@ class ScreenshotRef(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    strata: bool = False
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
-    mode: str | None = Field(default=None, pattern="^(normal|serious|casual)$")
-    reasoning_effort: str | None = Field(default=None, pattern="^(none|minimal|low|medium|high|xhigh)$")
+    mode: str | None = Field(default=None, pattern=f"^({'|'.join(MODE_LABELS)})$")
+    model_variant: str | None = Field(default=None, pattern=f"^({'|'.join(TAKEOVER_VARIANTS)})$")
+    reasoning_effort: str | None = Field(default=None, pattern=f"^({'|'.join(EFFORT_LABELS)})$")
     session_id: str | None = Field(default=None, max_length=128)
     message: str = Field(default="", max_length=MAX_USER_CHARS)
     reset: bool = False
@@ -474,6 +486,11 @@ class CancelRequest(BaseModel):
         return normalize_request_id(value)
 
 
+class StrataPreference(BaseModel):
+    enabled: bool
+    request_id: str = Field(pattern=r"^strata-[a-zA-Z0-9-]{1,64}$")
+
+
 class MemoryRequest(BaseModel):
     summary: str = Field(default="", max_length=MAX_SUMMARY_CHARS)
 
@@ -484,6 +501,8 @@ class CoreMemoryRequest(BaseModel):
 
 class ModeRequest(BaseModel):
     mode: str | None = None
+    model_variant: str | None = Field(default=None, pattern=f"^({'|'.join(TAKEOVER_VARIANTS)})$")
+    reasoning_effort: str | None = Field(default=None, pattern=f"^({'|'.join(EFFORT_LABELS)})$")
 
 
 class VisionModeRequest(BaseModel):
@@ -500,7 +519,17 @@ def ensure_request_id(req: ChatRequest) -> ChatRequest:
 
 def mode_response(mode: str | None = None) -> dict:
     selected_mode = normalize_mode(mode or _current_mode())
-    info = model_router.mode_info(selected_mode)
+    variant, effort = takeover_selection
+    if selected_mode == "takeover":
+        variant = current_model_variant() or variant
+        effort = _BOUND_EFFORT.get() or effort
+    with use_model_variant(variant if selected_mode == "takeover" else None):
+        info = model_router.mode_info(selected_mode)
+        context_length = model_router.config_for_mode(selected_mode).context_length
+        available_modes = model_router.mode_summary()
+    extra = {}
+    if selected_mode == "takeover":
+        extra.update(model_variant=variant, model_variants=info["models"])
     return {
         "mode": selected_mode,
         "model_tier": info["model_tier"],
@@ -508,10 +537,11 @@ def mode_response(mode: str | None = None) -> dict:
         "used_model": info["model_name"],
         "model_label": info["label"],
         "thinking": bool(info.get("thinking", False)),
-        "reasoning_effort": info["thinking"],
-        "thinking_label": info.get("thinking_label", ""),
-        "context_length": model_router.config_for_mode(selected_mode).context_length,
-        "available_modes": model_router.mode_summary(),
+        "reasoning_effort": effort if selected_mode == "takeover" else info["thinking"],
+        "thinking_label": EFFORT_LABELS[effort] if selected_mode == "takeover" else info.get("thinking_label", ""),
+        "context_length": context_length,
+        "available_modes": available_modes,
+        **extra,
     }
 
 
@@ -536,11 +566,17 @@ def long_term_memory_section() -> str:
     )
 
 
-def core_memory_section() -> str:
-    content = memory_store.get_core_memory()
+def core_memory_section(scope: CoreMemoryScope = "local") -> str:
+    content = memory_store.get_core_memory(scope)
     if not content:
         return ""
     content = content.replace("</core_memory>", "&lt;/core_memory&gt;")
+    if scope == "takeover":
+        return (
+            "\n\n<core_memory>\n以下是用户维护的第四态背景与偏好，供当前任务按需参考。"
+            "用户本轮给出的事实和要求优先。模型身份、工具和权限以本轮运行信息为准。\n"
+            f"{content}\n</core_memory>"
+        )
     return (
         "\n\n<core_memory>\n"
         "以下内容由本机用户明确维护，描述 Glossa 稳定的自我认识与原则。"
@@ -611,17 +647,34 @@ def _with_date_rule(text: str, rule: str) -> str:
 
 def create_prompt_snapshot(mode: str | None = None) -> PromptSnapshot:
     selected_mode = normalize_mode(mode or _current_mode())
-    cfg = model_router.config_for_mode(selected_mode)
+    if selected_mode == "takeover":
+        with use_model_variant(current_model_variant() or takeover_selection[0]):
+            cfg = model_router.config_for_mode(selected_mode)
+    else:
+        cfg = model_router.config_for_mode(selected_mode)
     mode_name = MODE_LABELS[selected_mode] + "模式"
     workspace_rule = _workspace_prompt_rule(glossa_workspace_status())
     screen_context_enabled = bool(getattr(screen_context_provider.config, "enabled", False))
 
     template = _prompt_template_cache.read(PROMPT_PATH)
     template = _render_screen_context_section(template, screen_context_enabled)
+    takeover = selected_mode == "takeover"
+    scope = "takeover" if takeover else "local"
+    if takeover:
+        effort = _BOUND_EFFORT.get() or takeover_selection[1]
+        persona = (
+            f"你是 OpenAI 的 GPT 模型，本轮远端 API 的模型标识为 {cfg.model_name}，"
+            f"推理强度为 {EFFORT_LABELS[effort]}（{effort}）。用户通过 Windows 桌面前端 Glossa 与你交流。"
+            "你接手当前对话已有的目标和进展。使用自己的自然口吻直接回答，"
+            "桌面角色立绘、雾凇和模式名称只用于界面展示。"
+            "本机状态与工具权限以当前请求提供的附件、工作区信息、工具和实际返回结果为准。"
+        )
+    else:
+        persona = read_persona()
     replacements = {
-        "{{GLOSSA_PERSONA}}": read_persona(),
-        "{{CORE_MEMORY}}": "" if request_session_id() else core_memory_section(),
-        "{{LONG_TERM_MEMORY}}": "" if request_session_id() else long_term_memory_section(),
+        "{{GLOSSA_PERSONA}}": persona,
+        "{{CORE_MEMORY}}": "" if request_session_id() else core_memory_section(scope),
+        "{{LONG_TERM_MEMORY}}": "" if takeover or request_session_id() else long_term_memory_section(),
         "{{MODE_NAME}}": mode_name,
         "{{MODEL_NAME}}": cfg.model_name,
         "{{WORKSPACE_RULE}}": workspace_rule.rstrip(),
@@ -753,6 +806,11 @@ def remember_turn(user_message: str, assistant_message: str) -> None:
         _current_history().append({"role": "user", "content": safe_user_message})
         _current_history().append({"role": "assistant", "content": safe_assistant_message})
         dropped.extend(trim_stored_history())
+        turn = _ROLLING_TURN.get()
+        if turn is not None:
+            pair = [{"role": "user", "content": safe_user_message},
+                    {"role": "assistant", "content": safe_assistant_message}]
+            _current_context().checkpoint = turn.checkpoint_after_commit(pair, len(_current_history()))
 
         if request_session_id():
             _current_context().commit(safe_user_message, _PENDING_SOURCES.get(), list(_current_history()))
@@ -817,9 +875,21 @@ def maybe_summarize_async() -> None:
         if _summarize_in_flight.is_set():
             return
         _summarize_in_flight.set()
+        store = memory_store
+
+        def when_idle():
+            try:
+                def can_summarize():
+                    return (store is memory_store and not privacy_active() and local_inference.resident is not None
+                            and store.pending_message_count() >= SUMMARY_BATCH_MESSAGES)
+
+                idle_memory.run(can_summarize, lambda: _run_summarization(model_router.idle_memory_summary))
+            finally:
+                _summarize_in_flight.clear()
+
         try:
             threading.Thread(
-                target=_run_summarization,
+                target=when_idle,
                 daemon=True,
                 name="glossa-memory-summary",
             ).start()
@@ -828,7 +898,7 @@ def maybe_summarize_async() -> None:
             raise
 
 
-def _run_summarization() -> None:
+def _run_summarization(summarize=None):
     pending_count = 0
     started = time.perf_counter()
     try:
@@ -881,9 +951,13 @@ def _run_summarization() -> None:
             old_summary=memory_store.get_summary() or "（暂无）",
             transcript=transcript,
         )
-        summary = model_router.plain_chat(prompt, keep_alive=KEEP_ALIVE)
+        summary = (summarize or model_router.plain_chat)(prompt, keep_alive=KEEP_ALIVE)
         if summary.strip():
-            if not memory_store.commit_summary_for_pending(snapshot, summary):
+            with request_commit_gate():
+                if privacy_active():
+                    return False
+                committed = memory_store.commit_summary_for_pending(snapshot, summary)
+            if not committed:
                 LOGGER.warning(
                     "memory_summary_conflict pending_messages=%d snapshot_messages=%d",
                     pending_count,
@@ -896,13 +970,14 @@ def _run_summarization() -> None:
                 len(snapshot),
                 round((time.perf_counter() - started) * 1000),
             )
+            return True
         else:
             LOGGER.warning("memory_summary_empty pending_messages=%d", pending_count)
+    except RequestCancelled:
+        raise
     except Exception:
         # Failed summarization keeps the pending buffer; it will retry on a later turn.
         LOGGER.exception("memory_summary_failed pending_messages=%d", pending_count)
-    finally:
-        _summarize_in_flight.clear()
 
 
 def assistant_history_content(output: ModelOutput) -> str:
@@ -1851,6 +1926,10 @@ def build_messages(
         remaining_tokens -= estimate_messages_tokens([{"role": "user", "content": session_text + "\n用户当前请求及本轮资料：\n"}])
 
     history_items = list(_current_history())
+    if (turn := _ROLLING_TURN.get()) is not None:
+        # The provider sees the actual template and tool schemas, and can summarize
+        # the uncovered prefix before any ordinary history fitting discards it.
+        return prefix + turn.history + [current_message]
     selected_turns: list[list[dict[str, str]]] = []
     for index in range(len(history_items) - 2, -1, -2):
         turn = history_items[index : index + 2]
@@ -1973,17 +2052,23 @@ def file_write_recheck_messages(messages: list[dict[str, str]]) -> list[dict[str
 def fallback_model_output(exc: ModelRouterError, mode: str) -> ModelOutput:
     cfg = model_router.config_for_mode(mode)
     provider = next((a.get("provider") for a in reversed(exc.attempts) if a.get("error") == exc.code), cfg.provider)
-    service = {"llamacpp": "llama.cpp", "ollama": "Ollama"}.get(provider, "本地推理服务")
+    service = {"llamacpp": "llama.cpp", "ollama": "Ollama", "openai": "远端 OpenAI API"}.get(provider, "本地推理服务")
     messages = {
         "llama_files_missing": "找不到 Inkling 的本地权重或 llama.cpp 程序，请检查数据目录里的 runtime/inkling。",
         "llama_start_failed": "Inkling 的本地推理进程启动失败，请检查 CUDA 运行库和可用显存。",
         "provider_unreachable": f"连不上 {service}，请确认服务正在运行。",
         "provider_timeout": "模型连接还在，但太久没有继续输出，已按无响应超时停止。",
-        "provider_http_error": "本地推理服务返回了 HTTP 错误，模型请求没有完成。",
+        "provider_http_error": f"{service} 返回了 HTTP 错误，模型请求没有完成。",
         "provider_stream_incomplete": "模型的输出流中途断开，本轮回答未完成。",
-        "provider_invalid_stream": "本地推理服务返回的流数据无法解析，本轮回答未完成。",
-        "provider_stream_error": "本地推理服务在生成过程中报告了错误，本轮回答未完成。",
-        "provider_request_error": "连接本地推理服务时发生网络错误，本轮回答未完成。",
+        "provider_invalid_stream": f"{service} 返回的流数据无法解析，本轮回答未完成。",
+        "provider_stream_error": f"{service} 在生成过程中报告了错误，本轮回答未完成。",
+        "provider_request_error": f"连接 {service} 时发生网络错误，本轮回答未完成。",
+        "remote_api_key_missing": "尚未读取到 OpenAI 密钥。可运行 openai_credentials.py 保存本机密钥，或在后端设置 OPENAI_API_KEY。",
+        "remote_auth": "远端 API 拒绝了当前密钥，请检查密钥和模型访问权限。",
+        "remote_model_unavailable": f"当前端点无法使用 {cfg.model_name}。请核对模型 ID 和账户权限。",
+        "remote_rate_limited": "远端 API 的额度或请求速率受限，请检查账户额度或稍后重试。",
+        "remote_bad_request": "远端 API 未接受该请求，请检查端点是否支持所选模型、推理强度和输入。",
+        "provider_context_overflow": "本轮必需的输入太长，已没有足够空间生成完整回答。请把要分析的代码或题目分段发送。",
         "provider_invalid_tool_call": "模型返回了本轮未授权或参数无效的工具调用，已拦截且没有执行。",
         "response_quality": "模型已经返回，但两轮输出都没有形成可用答案。可以缩短要求或切换模式再试。",
     }
@@ -1998,7 +2083,7 @@ def fallback_model_output(exc: ModelRouterError, mode: str) -> ModelOutput:
         model_tier=cfg.tier,
         model_name=cfg.model_name,
         provider=cfg.provider,
-        fallback_from=exc.attempts[0]["model"] if exc.attempts else None,
+        fallback_from=exc.attempts[0]["model"] if exc.attempts and mode != "takeover" else None,
         attempts=exc.attempts,
     )
 
@@ -2295,11 +2380,13 @@ class _ToolTranscript:
         calls: list[tuple[str, dict]],
         results: list[dict],
         assistant_text: str = "",
+        response_items: tuple | list = (),
     ) -> None:
         self.messages.append(
             {
                 "role": "assistant",
                 "content": assistant_text or "",
+                **({"response_items": response_items} if response_items else {}),
                 "tool_calls": [
                     {"function": {"name": name, "arguments": args}}
                     for name, args in calls
@@ -2570,6 +2657,7 @@ def run_read_only_tool_analysis(
         initial_calls,
         results,
         decision.text if decision is not None else "",
+        decision.response_items if decision and decision_calls and decision_calls == initial_calls else (),
     )
     seen_calls = {_call_key(name, args) for name, args in initial_calls}
     mutation_done = any(_workspace_mutation_succeeded(item) for item in results)
@@ -2641,7 +2729,7 @@ def run_read_only_tool_analysis(
                     for name, _args in calls
                 ]
                 results.extend(failures)
-                transcript.append_exchange(calls, failures, final_output.text or "")
+                transcript.append_exchange(calls, failures, final_output.text or "", final_output.response_items)
                 final_output = close_after_stop()
                 break
             new_results: list[dict] = []
@@ -2661,7 +2749,7 @@ def run_read_only_tool_analysis(
                 raise_if_cancelled("after_followup_tool")
                 new_results.append(_normalize_executed_tool(name, raw_result))
             results.extend(new_results)
-            transcript.append_exchange(calls, new_results, final_output.text or "")
+            transcript.append_exchange(calls, new_results, final_output.text or "", final_output.response_items)
             if any(_workspace_mutation_succeeded(item) for item in new_results):
                 mutation_done = True
                 seen_calls = {
@@ -2893,6 +2981,9 @@ def envelope(
     active_mode = mode_response()
     body.setdefault("mode", active_mode["mode"])
     body.setdefault("used_model", active_mode["used_model"])
+    if active_mode["mode"] == "takeover":
+        body["model_variant"] = active_mode["model_variant"]
+        body["reasoning_effort"] = active_mode["reasoning_effort"]
     body.setdefault("fallback_from", None)
     body.setdefault("screen_context_triggered", False)
     body.setdefault("workspace", empty_workspace())
@@ -3083,21 +3174,55 @@ def get_mode():
     return mode_response()
 
 
+@app.post("/runtime/release")
+def release_runtime():
+    try:
+        if not idle_memory.release(local_inference.release_idle):
+            return JSONResponse({"ok": False, "message": "当前有请求正在处理，请结束后再释放显存。"}, status_code=409)
+    except (RuntimeError, OSError, ValueError):
+        return JSONResponse({"ok": False, "message": "未能确认模型已释放显存，请稍后再试。"}, status_code=503)
+    return {"ok": True, "message": "Glossa 的模型显存已释放。"}
+
+
+@app.post("/runtime/strata")
+def prepare_strata(req: StrataPreference):
+    if not req.enabled:
+        cancel_request_status(req.request_id, allow_early=True)
+        local_inference.release_idle_strata()
+        return {"ok": True}
+    cfg = model_router.config_for_mode("serious")
+    if not cfg.uses_qwen4_runtime:
+        return JSONResponse({"ok": False, "message": "当前第三档未配置 Qwen4。"}, status_code=409)
+    cfg = replace(cfg, provider="strata")
+    try:
+        with cancellation_scope(req.request_id), idle_memory.foreground(), local_inference.use(cfg):
+            local_inference.start(cfg)
+            raise_if_cancelled("strata_prepared")
+        return {"ok": True, "provider": "strata"}
+    except RequestCancelled:
+        return {"ok": False, "cancelled": True}
+    except DuplicateRequestIdError:
+        return JSONResponse({"ok": False, "message": "此启动请求正在执行。"}, status_code=409)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        LOGGER.warning("strata_preload_failed", exc_info=True)
+        return JSONResponse({"ok": False, "message": "Strata 启动失败，第三档已选择默认引擎。"}, status_code=503)
+
+
 def _enter_temporary_state():
     global history, conversation_context, _normal_session_snapshot
-    _normal_session_snapshot = (history, conversation_context, current_mode, vision_mode_forced)
+    _normal_session_snapshot = (history, conversation_context, current_mode, vision_mode_forced, takeover_selection)
     history = deque(maxlen=HISTORY_TURN_LIMIT * 2 or None)
     conversation_context = ConversationContext()
     screen_context_provider.clear_cache()
 
 
 def _leave_temporary_state():
-    global history, conversation_context, current_mode, vision_mode_forced, _normal_session_snapshot
+    global history, conversation_context, current_mode, vision_mode_forced, takeover_selection, _normal_session_snapshot
     history.clear()
     conversation_context.clear()
     screen_context_provider.clear_cache()
     if _normal_session_snapshot is not None:
-        history, conversation_context, current_mode, vision_mode_forced = _normal_session_snapshot
+        history, conversation_context, current_mode, vision_mode_forced, takeover_selection = _normal_session_snapshot
     _normal_session_snapshot = None
 
 
@@ -3116,7 +3241,8 @@ def enter_temporary_session():
     try:
         if not temporary_sessions.session_id and REQUEST_CANCELLATIONS.active_count:
             raise SessionConflict("请等待当前回复完成，再进入临时会话。")
-        return {"ok": True, **temporary_sessions.start(_enter_temporary_state)}
+        with idle_memory.foreground():
+            return {"ok": True, **temporary_sessions.start(_enter_temporary_state)}
     except SessionConflict as exc:
         return JSONResponse({"ok": False, "message": str(exc), **temporary_sessions.status()}, status_code=409)
 
@@ -3127,13 +3253,29 @@ def exit_temporary_session():
     return {"ok": not status["ending"], **status}
 
 
+def unavailable_takeover_response() -> JSONResponse:
+    return JSONResponse({
+        "ok": False,
+        "error": "remote_model_unavailable",
+        "reply": "当前模型配置里缺少第四态的 Sol 或 Astra，请检查 config/models.json。",
+    }, status_code=503)
+
+
 @app.post("/mode")
 def set_mode(req: ModeRequest | None = None):
-    global current_mode
+    global current_mode, takeover_selection
     if req is None or req.mode is None:
-        current_mode = next_mode(_current_mode())
+        selected = next_mode(_current_mode())
     else:
-        current_mode = normalize_mode(req.mode)
+        selected = normalize_mode(req.mode)
+    if selected == "takeover" and "takeover" not in model_router.mode_tiers:
+        return unavailable_takeover_response()
+    if req and (req.model_variant is not None or req.reasoning_effort is not None):
+        if selected != "takeover" or (req.reasoning_effort and req.reasoning_effort not in MODE_EFFORTS[selected]):
+            return JSONResponse({"ok": False, "error": "invalid_preset", "reply": "当前模式不支持这个模型与思考强度组合。"}, status_code=422)
+        prev_variant, prev_effort = takeover_selection
+        takeover_selection = (req.model_variant or prev_variant, req.reasoning_effort or prev_effort)
+    current_mode = selected
     return mode_response()
 
 
@@ -3188,26 +3330,22 @@ def clear_memory():
 
 
 @app.get("/core-memory")
-def get_core_memory():
+def get_core_memory(scope: CoreMemoryScope = "local"):
     if temporary_sessions.session_id:
         return {"ok": True, "content": "", "status": {"temporary": True}}
     return {
         "ok": True,
-        "content": memory_store.get_core_memory(),
-        "status": memory_store.core_memory_status(),
+        "content": memory_store.get_core_memory(scope),
+        "status": memory_store.core_memory_status(scope),
     }
 
 
 @app.put("/core-memory")
-def update_core_memory(req: CoreMemoryRequest):
+def update_core_memory(req: CoreMemoryRequest, scope: CoreMemoryScope = "local"):
     if temporary_sessions.session_id:
         return JSONResponse({"ok": False, "message": "临时会话不保存核心记忆。"}, status_code=403)
-    memory_store.set_core_memory(req.content)
-    return {
-        "ok": True,
-        "content": memory_store.get_core_memory(),
-        "status": memory_store.core_memory_status(),
-    }
+    memory_store.set_core_memory(req.content, scope)
+    return get_core_memory(scope)
 
 
 @app.post("/chat/cancel")
@@ -3258,6 +3396,21 @@ def request_id_conflict_response(request_id: str, started: float) -> JSONRespons
     return response
 
 
+@contextmanager
+def request_preset_scope(req: ChatRequest):
+    selected = req.mode or _current_mode()
+    variant, default_effort = takeover_selection
+    effort = req.reasoning_effort or (default_effort if selected == "takeover" else None)
+    mode_token = _BOUND_MODE.set(selected)
+    effort_token = _BOUND_EFFORT.set(effort)
+    try:
+        with use_model_variant((req.model_variant or variant) if selected == "takeover" else None):
+            yield
+    finally:
+        _BOUND_EFFORT.reset(effort_token)
+        _BOUND_MODE.reset(mode_token)
+
+
 def process_chat(
     req: ChatRequest,
     event_callback: ModelEventCallback | None = None,
@@ -3265,9 +3418,9 @@ def process_chat(
 ) -> JSONResponse:
     req = ensure_request_id(req)
     try:
-        with temporary_sessions.request_scope(req.request_id, req.session_id), designated_workspace_scope():
+        with temporary_sessions.request_scope(req.request_id, req.session_id), designated_workspace_scope(), idle_memory.foreground():
             try:
-                with console_runtime.request_scope(req):
+                with console_runtime.request_scope(req), request_preset_scope(req):
                     response = _process_chat_registered(req, event_callback, registered_token)
                     scope = _CONSOLE_REQUEST.get()
                     if scope is not None:
@@ -3351,6 +3504,11 @@ def _process_chat_active(
 ) -> JSONResponse:
     temporary_sessions.assert_current()
     mode = req.mode or _current_mode()
+    if mode == "takeover" and "takeover" not in model_router.mode_tiers:
+        return unavailable_takeover_response()
+    if req.model_variant is not None and mode != "takeover":
+        return JSONResponse({"ok": False, "error": "invalid_model_variant",
+                             "reply": f"这个模型只在「{MODE_LABELS['takeover']}」中可用。"}, status_code=422)
     if req.reasoning_effort is not None and req.reasoning_effort not in MODE_EFFORTS[mode]:
         return JSONResponse({"ok": False, "error": "invalid_reasoning_effort",
                              "reply": "当前模型不支持这个思考强度。"}, status_code=422)
@@ -3366,14 +3524,19 @@ def _process_chat_active(
     request_token = _ORIGINAL_REQUEST.set(request or None)
     _current_context().sync(list(_current_history()))
     tools = contextual_tools(request, mode=mode)
-    effort_token = _BOUND_EFFORT.set(req.reasoning_effort)
-    mode_token = _BOUND_MODE.set(mode)
+    def report_compaction():
+        emit_progress(event_callback, {"type": "status", "phase": "context_compaction",
+                                       "message": "正在整理本对话的要求、进展和待办…"})
+
+    turn = RollingTurn(_current_context().checkpoint, _current_history(), request, report_compaction)
+    rolling_token = _ROLLING_TURN.set(turn)
+    strata_token = _STRATA_REQUESTED.set(req.strata and mode == "serious")
     try:
         with tool_selection_scope(tools):
             return _process_chat_active_impl(req, event_callback)
     finally:
-        _BOUND_MODE.reset(mode_token)
-        _BOUND_EFFORT.reset(effort_token)
+        _STRATA_REQUESTED.reset(strata_token)
+        _ROLLING_TURN.reset(rolling_token)
         _ORIGINAL_REQUEST.reset(request_token)
         _OUTPUT_BUDGET.reset(budget_token)
 
@@ -3419,8 +3582,9 @@ def _process_chat_active_impl(
         )
         try:
             raise_if_cancelled("before_attachment_read")
-            direct_image = (model_router.config_for_mode(request_mode).provider == "ollama"
-                            and model_router.vision_shares_chat_weights())
+            selected = model_router.config_for_mode(request_mode)
+            direct_image = selected.provider == "openai" or selected.uses_qwen4_runtime or (
+                selected.provider == "ollama" and model_router.vision_shares_chat_weights())
             prepared_attachments = prepare_attachments(
                 [item.path if isinstance(item, AttachmentRef) else item.decode(index)
                  for index, item in enumerate(req.attachments)],

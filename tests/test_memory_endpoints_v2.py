@@ -112,6 +112,20 @@ class MemoryEndpointV2Tests(unittest.TestCase):
             401,
         )
 
+    def test_takeover_core_is_edited_separately_and_can_be_cleared(self):
+        with tempfile.TemporaryDirectory() as raw:
+            store = MemoryStore(Path(raw))
+            store.set_core_memory("local-only")
+            with patch.object(main, "memory_store", store):
+                route = "/core-memory?scope=takeover"
+                for content in ("remote-only", ""):
+                    saved = self.client.put(route, json={"content": content}, headers=self.headers)
+                    self.assertEqual(saved.status_code, 200)
+                    self.assertEqual(saved.json()["content"], content)
+                    self.assertEqual(self.client.get(route, headers=self.headers).json()["content"], content)
+                    self.assertEqual(self.client.get("/core-memory", headers=self.headers).json()["content"], "local-only")
+                self.assertEqual(self.client.get("/core-memory?scope=other", headers=self.headers).status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()
