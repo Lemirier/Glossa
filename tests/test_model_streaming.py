@@ -693,7 +693,7 @@ class ModelStreamingTests(unittest.TestCase):
         shared = "huihui_ai/Qwen3.8-abliterated:27b-q3_K"
         serious = router.config_for_mode("serious")
         self.assertEqual((serious.provider, serious.model_name, serious.context_length, serious.thinking),
-                         ("llamacpp", "Qwen4-35B-A3B-UD-IQ4_XS", 16384, "xhigh"))
+                         ("llamacpp", "Qwen4-35B-A3B-UD-IQ4_XS", 32768, "xhigh"))
         self.assertGreater(serious.context_length, serious.max_tokens)
         self.assertEqual(router.config_for_mode("casual").model_name, shared)
         self.assertEqual(router.configs["vision"].model_name, shared)

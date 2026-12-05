@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import secrets
 import time
+from html import escape
 from pathlib import Path
+from typing import Literal
 
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -57,6 +59,56 @@ def security_headers(response):
     return response
 
 
+_ARCHIVE_STYLE = """
+* { box-sizing: border-box; }
+:root { color-scheme: light; color: #171b24; background: #e5ebf3;
+  font: 17px/1.85 "Palatino Linotype", "Noto Serif SC", "Songti SC", SimSun, serif; }
+body { margin: 0; }
+main { max-width: 52rem; margin: clamp(0px, 4vw, 3rem) auto; padding: clamp(1.3rem, 6vw, 4rem);
+  background: #f8fafd; border: 1px solid #c3cedc; border-top: 3px solid #b52230; }
+.masthead { padding-bottom: 1.8rem; border-bottom: 2px solid #242a36; }
+.imprint, .meta, time, .model { font: .82rem/1.6 system-ui, sans-serif; color: #525d70; }
+.imprint { color: #91232d; letter-spacing: .12em; }
+h1 { margin: .4rem 0; font-size: clamp(1.7rem, 5vw, 3rem); line-height: 1.3; }
+p { margin: 0; }
+article { padding: 1.6rem 0; border-bottom: 1px solid #c3cedc; }
+article header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .85rem; }
+h2 { margin: 0; font-size: 1.05rem; }
+.user h2 { color: #91232d; }
+.content { margin-top: .65rem; white-space: pre-wrap; tab-size: 4; }
+h1, .content, .model, time { overflow-wrap: anywhere; }
+.empty { margin-top: 2rem; color: #525d70; }
+@media print { :root, main { background: white; } main { margin: 0; border: 0; padding: 0; }
+  article header { break-after: avoid; } p { orphans: 3; widows: 3; } }
+"""
+
+
+def _html_archive(archive):
+    title = escape(archive["title"])
+    articles = []
+    for message in archive["messages"]:
+        user = message["role"] == "user"
+        role = "你" if user else "Glossa"
+        timestamp = escape(message["created_at"] or "")
+        model = escape(message["model"] or "") if not user else ""
+        details = (f"<time>{timestamp}</time>" if timestamp else "")
+        if model:
+            details += f'<span class="model">{model}</span>'
+        articles.append(
+            f'<article class="{"user" if user else "assistant"}"><header><h2>{role}</h2>{details}</header>'
+            f'<p class="content">{escape(message["content"])}</p></article>'
+        )
+    content = "\n".join(articles) or '<p class="empty">这册手账还没有消息。</p>'
+    return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{title} · Glossa 手账档案馆</title><style>{_ARCHIVE_STYLE}</style></head>
+<body><main><header class="masthead"><p class="imprint">Glossa · 手账档案馆</p>
+<h1>{title}</h1><p class="meta">对话归档 · {len(articles)} 条消息</p></header>
+{content}</main></body></html>"""
+
+
 def attach(app, backend):
     from fastapi import Query
     from pydantic import BaseModel, Field
@@ -71,6 +123,9 @@ def attach(app, backend):
         archived: bool | None = None
         pinned: bool | None = None
         memory_enabled: bool | None = None
+
+    class EditCoreMemory(BaseModel):
+        content: str = Field(max_length=backend.MAX_CORE_MEMORY_CHARS)
 
     # Local classes need concrete annotations, not postponed forward references.
     def private_guard():
@@ -157,10 +212,36 @@ def attach(app, backend):
         return backend.console_runtime.store().messages(cid, before)
 
     @app.get("/console/api/conversations/{cid}/export")
-    def export(cid: str):
+    def export(cid: str, format: Literal["markdown", "md", "json", "html"] = "markdown"):
         private_guard()
-        text = backend.console_runtime.store().export(cid)
+        store = backend.console_runtime.store()
+        if format in {"html", "json"}:
+            archive = store.export_data(cid)
+            headers = {"Content-Disposition": f'attachment; filename="glossa-conversation.{format}"'}
+            if format == "json":
+                return JSONResponse(archive, headers=headers)
+            return Response(_html_archive(archive), media_type="text/html", headers=headers)
+        text = store.export(cid)
         return Response(text, media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="glossa-conversation.md"'})
+
+    def core_snapshot(scope):
+        store = backend.memory_store
+        status = store.core_memory_status(scope)
+        content = store.get_core_memory(scope)
+        return {"ok": True, "scope": scope, "content": content, "chars": len(content),
+                "max_chars": status["max_chars"], "updated_at": status["updated_at"]}
+
+    @app.get("/console/api/core-memory")
+    def core_memory(scope: Literal["local", "takeover"] = "local"):
+        private_guard()
+        return core_snapshot(scope)
+
+    def edit_core_memory(req, scope: Literal["local", "takeover"] = "local"):
+        private_guard()
+        backend.memory_store.set_core_memory(req.content, scope)
+        return core_snapshot(scope)
+    edit_core_memory.__annotations__["req"] = EditCoreMemory
+    app.put("/console/api/core-memory")(edit_core_memory)
 
     @app.get("/console/api/search")
     def search(q: str = Query(min_length=1, max_length=200), offset: int = Query(default=0, ge=0)):

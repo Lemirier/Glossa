@@ -21,6 +21,127 @@ from glossa_ui_state import OverlayAnchor, UiState
 from turn_store import TurnStore
 
 
+class AnswerReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from glossa_frontend import AnswerReader
+        from glossa_ui_state import DesktopTurn
+
+        directory = tempfile.TemporaryDirectory(prefix="glossa-reader-")
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        settings_path = patch("glossa_frontend.resolve_data_dir", return_value=self.directory)
+        settings_path.start()
+        self.addCleanup(settings_path.stop)
+        self.reader = AnswerReader(None)
+        self.addCleanup(self.reader.close)
+        self.addCleanup(self.reader.clear_turn)
+        self.turn = DesktopTurn(body="# 推导\n\n公式 $x^2$。\n\n```python\ndef f():\n    return 42\n```",
+                                mode="takeover")
+        self.reader.open_turn(self.turn, "sovereign", QRect(0, 0, 900, 650))
+        self.app.processEvents()
+
+    def test_toolbar_wheel_and_keyboard_reflow_formulas_and_persist(self):
+        from PySide6.QtCore import QSettings
+        from glossa_frontend import AnswerReader
+
+        def formula_width():
+            block = self.reader.editor.document().begin()
+            while block.isValid():
+                iterator = block.begin()
+                while not iterator.atEnd():
+                    fmt = iterator.fragment().charFormat()
+                    if fmt.isImageFormat() and not fmt.isAnchor():
+                        return fmt.toImageFormat().width()
+                    iterator += 1
+                block = block.next()
+            self.fail("公式没有渲染成图片")
+
+        reader = self.reader
+        self.assertEqual(reader.font_size, 16)
+        original_width = formula_width()
+        QTest.keyClick(reader.editor, Qt.Key_Equal, Qt.ControlModifier)
+        self.assertEqual(reader.font_size, 17)
+        self.assertGreater(formula_width(), original_width)
+        wheel = QWheelEvent(QPointF(4, 4), QPointF(4, 4), QPoint(), QPoint(0, 240),
+                            Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False)
+        QApplication.sendEvent(reader.editor.viewport(), wheel)
+        self.assertEqual(reader.size_label.text(), "19 px")
+        self.assertEqual(reader.editor.document().defaultFont().pixelSize(), 19)
+        QTest.keyClick(reader.editor, Qt.Key_Minus, Qt.ControlModifier)
+        self.assertEqual(reader.font_size, 18)
+        reader.larger.click()
+        self.assertEqual(reader.font_size, 19)
+        reader.smaller.click()
+        self.assertEqual(reader.font_size, 18)
+        for _ in range(20):
+            reader.larger.click()
+        self.assertEqual(reader.font_size, 26)
+        self.assertFalse(reader.larger.isEnabled())
+        ini = QSettings(str(self.directory / "desktop.ini"), QSettings.IniFormat)
+        self.assertEqual(int(ini.value("reader/font_size")), 26)
+        reopened = AnswerReader(None)
+        self.assertEqual(reopened.font_size, 26)
+        reopened.deleteLater()
+        for _ in range(20):
+            reader.smaller.click()
+        self.assertEqual(reader.font_size, 12)
+        self.assertFalse(reader.smaller.isEnabled())
+        QTest.keyClick(reader.editor, Qt.Key_0, Qt.ControlModifier)
+        self.assertEqual(reader.font_size, 16)
+        self.assertEqual(original_width, formula_width())
+
+    def test_raw_markdown_copy_and_both_save_dialogs(self):
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QDialog
+        from glossa_frontend import render_answer_card_image
+
+        self.reader.copy_markdown_button.click()
+        self.assertEqual(self.app.clipboard().text(), self.turn.body)
+        with patch("glossa_frontend.QFileDialog", autospec=True) as chooser:
+            dialog = chooser.return_value
+            dialog.exec.return_value = QDialog.DialogCode.Rejected
+            self.reader.export_md_button.click()
+            self.assertFalse(list(self.directory.glob("*.md")))
+            dialog.exec.return_value = QDialog.DialogCode.Accepted
+            md_path = self.directory / "回答.md"
+            png_path = self.directory / "回答.png"
+            dialog.selectedFiles.side_effect = [[str(md_path)], [str(png_path)]]
+            self.reader.export_md_button.click()
+            self.reader.export_png_button.click()
+            self.assertEqual(md_path.read_bytes(), self.turn.body.encode("utf-8"))
+            result = QImage(str(png_path))
+            expected = render_answer_card_image(self.turn.body, "sovereign", "takeover")
+            self.assertFalse(result.isNull())
+            self.assertEqual(result.convertToFormat(expected.format()), expected)
+
+    def test_long_card_includes_last_paragraph_formula_footer_and_opaque_material(self):
+        from PySide6.QtGui import QColor
+        from glossa_frontend import render_answer_card_image
+        from glossa_theme import get_palette
+
+        body = self.turn.body + "\n\n" + "段落 " * 160
+        for material in ("daylight", "lamplit", "carbon", "sovereign"):
+            with self.subTest(material=material):
+                card = render_answer_card_image(body, material, "serious", width=320)
+                self.assertEqual(card.width(), 640)
+                self.assertFalse(card.hasAlphaChannel())
+                self.assertEqual(card.pixelColor(0, 0), QColor(get_palette(material).paper))
+                self.assertGreater(card.height(), card.width())
+        card = render_answer_card_image(body, "sovereign", "serious", width=320)
+        other_mode = render_answer_card_image(body, "sovereign", "normal", width=320)
+        self.assertNotEqual(card.copy(0, card.height() - 80, 640, 80),
+                            other_mode.copy(0, card.height() - 80, 640, 80))
+        ending = render_answer_card_image(body + "\n\n最后一行", "sovereign", "serious", width=320)
+        self.assertGreater(ending.height(), card.height())
+        with_formula = render_answer_card_image("$$x^2$$", width=320)
+        blank = render_answer_card_image("", width=320)
+        self.assertNotEqual(with_formula.copy(64, 64, 512, 32), blank.copy(64, 64, 512, 32))
+
+
 class FrontendV2Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -546,6 +667,127 @@ class FrontendV2Tests(unittest.TestCase):
         w.apply_mode_change("normal", "model", "", "", True, "")
         self.assertEqual(w.maple_quivered, acknowledged)
 
+    def test_single_pat_waits_for_double_click_and_excludes_empty_pixels_and_ring(self):
+        w = self.window
+        face, empty = QPointF(226, 440), QPointF(32, 273)
+        left = Qt.MouseButton.LeftButton
+
+        def click(point):
+            screen = QPointF(w.mapToGlobal(point.toPoint()))
+            w.mousePressEvent(self.mouse_event(QEvent.MouseButtonPress, point, screen, button=left, buttons=left))
+            w.mouseReleaseEvent(self.mouse_event(QEvent.MouseButtonRelease, point, screen, button=left))
+
+        with (
+            patch.object(glossa_desktop, "animations_enabled", return_value=True),
+            patch("glossa_desktop.time.monotonic", return_value=w.start_time + 2.) as clock,
+            patch.object(w, "show_input") as open_dialog,
+            patch.object(w, "toggle_serious_mode") as switch,
+        ):
+            start = clock() + QApplication.doubleClickInterval() / 1000.
+            click(face)
+            self.assertEqual(w._render_state(start - .01).pat_progress, 1.)
+            self.assertAlmostEqual(w._render_state(start + .24).pat_progress, .5)
+            self.assertEqual(w._render_state(start + .49).pat_progress, 1.)
+            open_dialog.assert_not_called()
+            screen = QPointF(w.mapToGlobal(face.toPoint()))
+            w.mouseDoubleClickEvent(self.mouse_event(QEvent.MouseButtonDblClick, face, screen, button=left, buttons=left))
+            w.mouseReleaseEvent(self.mouse_event(QEvent.MouseButtonRelease, face, screen, button=left))
+            open_dialog.assert_called_once_with()
+            self.assertEqual(w._render_state(start + .24).pat_progress, 1.)
+            click(empty)
+            self.assertEqual(w._render_state(start + .24).pat_progress, 1.)
+            click(w.renderer.mode_button_rect().center())
+            switch.assert_called_once_with()
+            self.assertEqual(w._render_state(start + .24).pat_progress, 1.)
+            with patch.object(glossa_desktop, "animations_enabled", return_value=False):
+                click(face)
+                self.assertEqual(w._render_state(start + .24).pat_progress, 1.)
+
+    def test_drag_sway_tracks_velocity_and_rebounds_once_without_moving_the_window(self):
+        w = self.window
+        face = QPointF(226, 440)
+        screen = QPointF(w.mapToGlobal(face.toPoint()))
+        left = Qt.MouseButton.LeftButton
+        with (
+            patch.object(glossa_desktop, "animations_enabled", return_value=True),
+            patch("glossa_desktop.time.monotonic", return_value=w.start_time + 2.) as clock,
+        ):
+            w.mousePressEvent(self.mouse_event(QEvent.MouseButtonPress, face, screen, button=left, buttons=left))
+            before = w.pos()
+            w.mouseMoveEvent(self.mouse_event(QEvent.MouseMove, face, screen + QPointF(1, 0), buttons=left))
+            self.assertEqual(w.pos(), before)
+            for step in range(1, 5):
+                clock.return_value += .02
+                mouse = screen + QPointF(18 * step, -9 * step)
+                w.mouseMoveEvent(self.mouse_event(QEvent.MouseMove, face, mouse, buttons=left))
+                lean = w._render_state(clock()).drag_lean
+                self.assertGreater(lean, 0.)
+                self.assertLess(lean, 1.)
+                self.assertLess(w._render_state(clock()).drag_vertical, 0.)
+            with patch.object(glossa_desktop, "animations_enabled", return_value=False):
+                self.assertEqual(w._render_state(clock()).drag_lean, 0.)
+                self.assertEqual(w._render_state(clock()).drag_vertical, 0.)
+            w.mouseReleaseEvent(self.mouse_event(QEvent.MouseButtonRelease, face, mouse, button=left))
+            self.assertAlmostEqual(w._render_state(clock()).drag_lean, lean)
+            rebound = w._render_state(clock() + .23).drag_lean
+            self.assertLess(rebound, 0.)
+            self.assertLess(abs(rebound), lean)
+            self.assertEqual(w._render_state(clock() + .48).drag_lean, 0.)
+            self.assertEqual(w._render_state(clock() + QApplication.doubleClickInterval() / 1000. + .24).pat_progress, 1.)
+            released = w.pos()
+            w.tick()
+            self.assertEqual(w.pos(), released)
+
+    def test_desktop_audio_switch_persists_in_desktop_ini(self):
+        from PySide6.QtCore import QSettings
+
+        w = self.window
+        self.assertTrue(w.audio_enabled)
+        ini = Path(self.temp_dir.name) / "desktop.ini"
+        for before, enabled in (("关闭桌面音效", False), ("开启桌面音效", True)):
+            panel = glossa_desktop.GlossaContextPanel(w)
+            self.assertEqual(panel.audio_btn.text(), before)
+            panel.audio_btn.click()
+            self.assertEqual(w.audio_enabled, enabled)
+            self.assertTrue(ini.is_file())
+            saved = QSettings(str(ini), QSettings.IniFormat)
+            self.assertEqual(saved.value("audio/enabled", type=bool), enabled)
+
+    def test_desktop_sounds_follow_user_actions_and_successful_reply_only(self):
+        w = self.window
+        with (
+            patch.object(glossa_desktop, "play_sound") as sound,
+            patch.object(w, "_post_mode_preference"),
+            patch.object(w, "persist_turn_record"),
+        ):
+            w.apply_mode_change("casual", "model", "", "", True, "")
+            sound.assert_not_called()
+            w.toggle_serious_mode()
+            sound.assert_called_once_with("sovereign_enter", enabled=True)
+            w.reasoning_control.slider.setValue(3)
+            w.reasoning_control.slider.setValue(5)
+            self.assertEqual(sound.call_count, 2)
+            sound.assert_called_with("astra_resonance", enabled=True)
+            w.toggle_serious_mode()
+            sound.assert_called_with("maple_switch", enabled=True)
+            w.toggle_desktop_audio()
+            w.toggle_serious_mode()
+            sound.assert_called_with("maple_switch", enabled=False)
+            w.toggle_desktop_audio()
+            sound.reset_mock()
+            w.turn.request_id, w.turn.busy = "current", True
+            result = {"ok": True, "request_id": "current", "reply": "完成"}
+            w.apply_reply(dict(result, request_id="stale"))
+            sound.assert_not_called()
+            w.apply_reply(result)
+            w.apply_reply(result)
+            sound.assert_called_once_with("reply_done", enabled=True)
+            for extra in ({"error": "request_cancelled"}, {"_delivery": "interrupted"}, {"ok": False},
+                          {"new_conversation": True}):
+                w.turn.request_id, w.turn.busy = "current", True
+                w.apply_reply({**result, **extra})
+            self.assertEqual(sound.call_count, 1)
+
     def test_role_and_detached_workspace_are_recovered_from_offscreen(self):
         screen = self.app.primaryScreen()
         self.assertIsNotNone(screen)
@@ -647,6 +889,71 @@ class FrontendV2Tests(unittest.TestCase):
         self.window.serious_model_name = "custom-model"
         self.window.current_model_name = ""
         self.assertEqual(self.window.mode_label_text(), "认真思考")
+        self.assertEqual(self.window.mode_status_label(), "认真思考")
+        self.assertNotIn("当前模式", self.window.mode_status_label())
+
+    def test_status_strip_selects_the_sovereign_voice_by_material_or_mode(self):
+        strip = TurnStatusStrip()
+        self.addCleanup(strip.deleteLater)
+        self.assertGreaterEqual(len(set(strip.SOVEREIGN_GENERATION_PHRASES)), 14)
+        self.assertGreaterEqual(len(set(strip.SOVEREIGN_COMPLETION_PHRASES)), 10)
+        self.assertTrue(all(p.count("{count}") == 1 for p in strip.SOVEREIGN_COMPLETION_PHRASES))
+        strip.set_busy(True)
+        for mode in ("casual", "normal", "serious", "takeover"):
+            for material in ("daylight", "carbon", "sovereign"):
+                with self.subTest(mode=mode, material=material):
+                    strip.set_mode_model(mode, "test-model")
+                    strip.apply_material(material)
+                    pool = (strip.SOVEREIGN_GENERATION_PHRASES if mode == "takeover"
+                            or material == "sovereign" else strip.GENERATION_PHRASES)
+                    first = strip.stage_label.text().partition("（")[0]
+                    self.assertIn(first, pool)
+                    strip.phrase_timer.timeout.emit()
+                    second = strip.stage_label.text().partition("（")[0]
+                    self.assertIn(second, pool)
+                    self.assertNotEqual(first, second)
+        strip.set_stage("正在保存回复…")
+        strip.set_mode_model("normal", "test-model")
+        strip.apply_material("daylight")
+        self.assertEqual(strip.stage_label.text(), "正在保存回复…")
+        strip.set_stage("")
+        self.assertIn(strip.stage_label.text().partition("（")[0], strip.GENERATION_PHRASES)
+        strip.clear_turn()
+
+    def test_completed_turn_keeps_its_metadata_when_the_character_changes(self):
+        w = self.window
+        strip = w.conversation.status_strip
+        w.temporary_mode = True  # Both characters use the carbon material.
+        w.set_mode_visual("takeover")
+        strip.set_mode_model("takeover", "Astra")
+        strip.set_output_tokens(73, True)
+        strip.finish_timing(65, completed=True)
+
+        def valid_lines(phrases):
+            return {"1:05  " + phrase.format(count="约73") for phrase in phrases}
+
+        self.assertIn(strip.mode_label.text(), valid_lines(strip.SOVEREIGN_COMPLETION_PHRASES))
+        w.set_mode_visual("normal")
+        self.assertIn(strip.mode_label.text(), valid_lines(strip.COMPLETION_PHRASES))
+        self.assertIn("第四态 · Astra", strip.mode_label.toolTip())
+        w.set_mode_visual("takeover")
+        self.assertIn(strip.mode_label.text(), valid_lines(strip.SOVEREIGN_COMPLETION_PHRASES))
+        chosen = strip.mode_label.text()
+        w.sync_material()
+        strip.finish_timing(65, completed=True)
+        self.assertEqual(strip.mode_label.text(), chosen)
+        w.set_mode_visual("normal")
+        w.current_model_name = "Inkling"
+        with patch.object(w, "_start_worker"):
+            w.send_payload({"message": "继续"})
+        w.apply_stream_event({"type": "status", "phase": "generating"})
+        w.apply_stream_event({"type": "token_usage", "output_tokens": 73, "estimated": True})
+        w.set_mode_visual("takeover")
+        self.assertIn(strip.stage_label.text().partition("（")[0], strip.SOVEREIGN_GENERATION_PHRASES)
+        w.apply_reply({"ok": True, "request_id": w.active_request_id, "reply": "完成",
+                       "mode": "normal", "used_model": "Inkling", "latency_ms": 65000})
+        self.assertIn(strip.mode_label.text(), valid_lines(strip.SOVEREIGN_COMPLETION_PHRASES))
+        self.assertIn("默认 · Inkling", strip.mode_label.toolTip())
 
     def test_status_strip_caps_chips_and_keeps_stage_out_of_body(self):
         strip = TurnStatusStrip()
@@ -2011,6 +2318,149 @@ class FrontendV2Tests(unittest.TestCase):
                 s_img.fill(Qt.GlobalColor.transparent)
                 slider.render(s_img, QPoint(0, 0))
                 self.assertGreater(s_img.width(), 150)
+
+
+class ComposerInputTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.entry = AutoGrowTextEdit()
+        self.entry.resize(320, 30)
+        self.entry.move(self.app.primaryScreen().availableGeometry().center())
+        self.entry.show()
+        self.entry.activateWindow()
+        self.entry.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self):
+        self.entry.close()
+        self.entry.deleteLater()
+        self.app.processEvents()
+
+    def press(self, key, modifiers=Qt.NoModifier):
+        QTest.keyClick(self.entry, key, modifiers)
+
+    def test_history_limit_and_session_replacement_reset_browsing(self):
+        e = self.entry
+        for i in range(55):
+            e.record_sent_text(f"消息 {i}")
+        e.record_sent_text("  ")
+        regular = e.input_history()
+        self.assertEqual(regular, tuple(f"消息 {i}" for i in range(5, 55)))
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), "消息 54")
+        e.replace_input_history()
+        e.setText("临时草稿")
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), "临时草稿")
+        e.record_sent_text("临时输入")
+        e.clear()
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), "临时输入")
+        e.replace_input_history(regular)
+        e.clear()
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), "消息 54")
+        self.press(Qt.Key_Down)
+        self.assertEqual(e.text(), "")
+
+    def test_multiline_history_and_draft_keep_text_and_cursor(self):
+        e = self.entry
+        e.record_sent_text("旧消息")
+        e.record_sent_text("最近一条\n还有第二行")
+        draft = "  第一行草稿\n第二行  "
+        e.setText(draft)
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), draft)
+        self.assertEqual(e.textCursor().blockNumber(), 0)
+        original_position = e.textCursor().position()
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), "最近一条\n还有第二行")
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.textCursor().blockNumber(), 0)
+        self.press(Qt.Key_Down)
+        self.assertEqual(e.textCursor().blockNumber(), 1)
+        self.press(Qt.Key_Up)
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), "旧消息")
+        self.press(Qt.Key_Down)
+        self.press(Qt.Key_Down)
+        self.assertEqual((e.text(), e.textCursor().position()), (draft, original_position))
+
+    def test_history_respects_wrapped_visual_lines_and_selection(self):
+        e = self.entry
+        e.record_sent_text("上一条")
+        e.setFixedWidth(100)
+        draft = "hello world " * 9
+        e.setText(draft)
+        self.assertGreater(e.document().firstBlock().layout().lineCount(), 1)
+        self.press(Qt.Key_Up)
+        self.assertEqual(e.text(), draft)
+        self.assertLess(e.textCursor().position(), len(draft))
+        cursor = e.textCursor()
+        cursor.movePosition(QTextCursor.Start)
+        e.setTextCursor(cursor)
+        self.press(Qt.Key_Down, Qt.ShiftModifier)
+        self.assertTrue(e.textCursor().hasSelection())
+        self.assertEqual(e.text(), draft)
+
+    def test_prefix_selection_execution_escape_and_literal_input(self):
+        e = self.entry
+        sent, commands, escaped = [], [], []
+        e.returnPressed.connect(lambda: sent.append(e.text()))
+        e.command_requested.connect(commands.append)
+        e.escape_requested.connect(lambda: escaped.append(True))
+        e.record_sent_text("普通消息")
+        e.setText("/")
+        menu = e.command_menu
+        self.assertTrue(menu.isVisible())
+        self.assertLess(menu.geometry().bottom(), e.mapToGlobal(QPoint()).y())
+        self.assertEqual(menu.topLevelItemCount(), 10)
+        e.setText("/S")
+        visible = [menu.topLevelItem(i).text(0) for i in range(10) if not menu.topLevelItem(i).isHidden()]
+        self.assertEqual(visible, ["/sol", "/serious", "/snip"])
+        self.press(Qt.Key_Down)
+        self.press(Qt.Key_Down)
+        self.press(Qt.Key_Up)
+        self.press(Qt.Key_Tab)
+        self.assertEqual(commands, ["/serious"])
+        self.assertEqual(e.text(), "")
+        e.setText("/sn")
+        self.press(Qt.Key_Return)
+        self.assertEqual(commands, ["/serious", "/snip"])
+        self.assertFalse(sent)
+        e.setText("/read")
+        self.press(Qt.Key_Escape)
+        self.assertEqual((e.text(), escaped), ("/read", []))
+        self.assertFalse(menu.isVisible())
+        self.press(Qt.Key_Escape)
+        self.assertEqual(escaped, [True])
+        for text in ("/usr/bin", "/new\n", "path /snip", "/unknown", "/new draft"):
+            with self.subTest(text=text):
+                e.setText(text)
+                self.assertFalse(menu.isVisible())
+                self.press(Qt.Key_Return)
+                self.assertEqual(sent[-1], text)
+
+    def test_popup_materials_render_opaque_and_close_with_editor(self):
+        from PySide6.QtGui import QColor, QImage
+        from glossa_theme import get_palette
+
+        e = self.entry
+        e.setText("/")
+        menu = e.command_menu
+        for material in ("daylight", "lamplit", "carbon", "sovereign"):
+            with self.subTest(material=material):
+                e.set_command_material(material)
+                image = QImage(menu.size(), QImage.Format_ARGB32)
+                image.fill(Qt.transparent)
+                menu.render(image, QPoint())
+                self.assertEqual(min(image.constBits()[3::4]), 255)
+                self.assertEqual(image.pixelColor(2, 2), QColor(get_palette(material).paper_card))
+        e.hide()
+        self.assertFalse(menu.isVisible())
 
 
 if __name__ == "__main__":

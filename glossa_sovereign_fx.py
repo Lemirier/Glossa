@@ -129,7 +129,7 @@ class SovereignEffects:
         image.fill(Qt.transparent)
         return image
 
-    def _paint_layer(self, painter, t, resonance, xhigh, foreground):
+    def _paint_layer(self, painter, t, resonance, xhigh, foreground, pet_rise):
         gate = 0 < t < 1
         pulse = 0 < resonance < 1
         if not (gate or pulse):
@@ -139,24 +139,47 @@ class SovereignEffects:
             layer.setRenderHint(QPainter.Antialiasing)
             if foreground:
                 if gate:
-                    paint_gate_front(layer, self.geometry, t)
+                    if pet_rise:
+                        paint_gate_front(layer, self.geometry, t, pet_rise)
+                    else:
+                        paint_gate_front(layer, self.geometry, t)
                 if pulse:
-                    paint_resonance_front(layer, self.geometry, resonance, xhigh)
+                    paint_resonance_front(layer, self.geometry, resonance, xhigh, pet_rise)
             else:
                 if gate:
                     paint_gate_back(layer, self.geometry, t)
                 if pulse:
+                    layer.save()
+                    layer.translate(0., pet_rise)
                     paint_resonance_back(layer, self.geometry, resonance)
-            layer.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-            for rect, ramp in self._edge_ramps:
-                layer.fillRect(rect, ramp)
+                    layer.restore()
+            self._feather_edges(layer)
         painter.drawImage(QPointF(), image)
 
-    def paint_backdrop(self, painter, t, resonance=1., xhigh=False):
-        self._paint_layer(painter, t, resonance, xhigh, foreground=False)
+    def _feather_edges(self, layer):
+        layer.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        for rect, ramp in self._edge_ramps:
+            layer.fillRect(rect, ramp)
 
-    def paint_foreground(self, painter, t, resonance=1., xhigh=False):
-        self._paint_layer(painter, t, resonance, xhigh, foreground=True)
+    def paint_departure(self, painter, t, *, foreground):
+        active = 0. < t < .46 if foreground else .34 < t < 1.
+        if not active:
+            return
+        image = self._surface(painter)
+        with QPainter(image) as layer:
+            layer.setRenderHint(QPainter.Antialiasing)
+            if foreground:
+                _fold_frost(layer, self.geometry, unit(t, 0., .46))
+            else:
+                _maple_ripple(layer, self.geometry, unit(t, .34, 1.))
+            self._feather_edges(layer)
+        painter.drawImage(QPointF(), image)
+
+    def paint_backdrop(self, painter, t, resonance=1., xhigh=False, pet_rise=0.):
+        self._paint_layer(painter, t, resonance, xhigh, foreground=False, pet_rise=pet_rise)
+
+    def paint_foreground(self, painter, t, resonance=1., xhigh=False, pet_rise=0.):
+        self._paint_layer(painter, t, resonance, xhigh, foreground=True, pet_rise=pet_rise)
 
     def silhouette(self, sprite):
         key = sprite.cacheKey()
@@ -172,13 +195,46 @@ class SovereignEffects:
             self._silhouettes[key] = image
         return self._silhouettes[key]
 
-    def paint_reveal(self, painter, sprite, target, t):
-        """Sweep a feathered diamond horizontally through the actual sprite alpha."""
+    @staticmethod
+    def _ice_wash(layer, target, amount):
+        """Tint visible pigment while preserving even the finest translucent edges."""
+        if amount <= 0:
+            return
+        ice = QLinearGradient(target.topLeft(),
+                              QPointF(target.left() + target.width() * .35, target.bottom()))
+        ice.setColorAt(0., QColor("#F6FAFF"))
+        ice.setColorAt(.53, QColor("#E3EFFA"))
+        ice.setColorAt(1., QColor("#FFE6EA"))
+        layer.save()
+        layer.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+        layer.setOpacity(min(1., amount))
+        layer.fillRect(QRectF(0, 0, 520, 660), ice)
+        layer.restore()
+
+    def paint_frosted(self, painter, target, draw_subject, amount):
+        """Draw the current moving subject once, with a transient frost wash."""
+        if amount <= 0:
+            draw_subject(painter, target)
+            return
+        image = self._surface(painter)
+        with QPainter(image) as layer:
+            layer.setRenderHints(painter.renderHints())
+            layer.save()
+            draw_subject(layer, target)
+            layer.restore()
+            self._ice_wash(layer, target, amount)
+        painter.drawImage(QPointF(), image)
+
+    def paint_reveal(self, painter, sprite, target, t, draw_subject=None):
+        """Sweep a feathered diamond horizontally through a static or moving cel."""
         u = unit(t, .40, .68)
         if u == 0:
             return
+        if draw_subject is None:
+            def draw_subject(layer, bounds):
+                layer.drawImage(bounds, sprite)
         if u == 1:
-            painter.drawImage(target, sprite)
+            draw_subject(painter, target)
             return
         # The first half opens an aperture about the width of the face. The
         # last half releases staff, hem and feet without a final alpha jump.
@@ -192,13 +248,18 @@ class SovereignEffects:
         with QPainter(image) as layer:
             layer.setRenderHint(QPainter.Antialiasing)
             layer.setRenderHint(QPainter.SmoothPixmapTransform)
-            layer.setClipPath(path)
-            layer.drawImage(target, sprite)
+            layer.save()
+            draw_subject(layer, target)
+            layer.restore()
             if t < .56:
                 light = smooth(unit(t, .40, .46)) * (1 - smooth(unit(t, .46, .56)))
-                layer.setOpacity(.55 * light)
-                layer.drawImage(target, self.silhouette(sprite))
-                layer.setOpacity(1.)
+                self._ice_wash(layer, target, .55 * light)
+            # Mask the complete moving cel after drawing. Its own scanline or
+            # prop clips can then never replace the aperture of the gate.
+            outside = QPainterPath()
+            outside.addRect(QRectF(0, 0, 520, 660))
+            layer.setCompositionMode(QPainter.CompositionMode_Clear)
+            layer.fillPath(outside.subtracted(path), Qt.white)
             # A diamond is the intersection of four half-planes. Soften each
             # plane in its inward normal direction, only along its narrow edge.
             layer.setCompositionMode(QPainter.CompositionMode_DestinationIn)
@@ -326,6 +387,10 @@ def _draw_gate_cavity(p, g, t):
     height = bottom.y() - top.y()
     p.save()
     p.setOpacity(p.opacity() * light)
+    # Increase only the thin engraved edges in Act II. Leave the dark cavity
+    # and the surrounding veil at their original exposure.
+    cut = 1. - smooth(unit(t, .38, .44))
+    edge_gain = 1. + .33 * cut
     if opening > .008:
         cavity = QLinearGradient(top, bottom)
         cavity.setColorAt(0, tint("#0B0E18", 244))
@@ -348,17 +413,17 @@ def _draw_gate_cavity(p, g, t):
             p.drawLine(a, b)
         p.restore()
         p.setBrush(Qt.NoBrush)
-        p.setPen(pen("#CFE2F7", 3.1, 40))
+        p.setPen(pen("#CFE2F7", 3.1, 40 * edge_gain))
         p.drawPath(outer)
-        p.setPen(pen("#F4F9FF", 1.08, 231))
+        p.setPen(pen("#F4F9FF", 1.08 * edge_gain, 231 + 22 * cut))
         p.drawPath(outer)
-        p.setPen(pen("#D62C3F", .88, 188))
+        p.setPen(pen("#D62C3F", .88 * edge_gain, 188 + 16 * cut))
         p.drawPath(g.gate_path(opening * .959))
     else:
-        p.setPen(pen("#FFE6EA", .84, 212))
+        p.setPen(pen("#FFE6EA", .84 * edge_gain, 212))
         p.drawLine(top, bottom)
     axis = (bottom - top) / max(1., math.hypot(bottom.x() - top.x(), height))
-    p.setPen(pen("#F6FAFF", .73, 171))
+    p.setPen(pen("#F6FAFF", .73 * edge_gain, 171))
     p.drawLine(top - axis * 11, top + axis * 5)
     p.drawLine(bottom - axis * 5, bottom + axis * 9)
     p.restore()
@@ -534,9 +599,9 @@ def _front_slash(p, g, t):
     beam.setColorAt(.49, tint("#F6FAFF", 255 * decay))
     beam.setColorAt(.82, tint("#FFE6EA", 220 * decay))
     beam.setColorAt(1, tint("#C42436", 28 * decay))
-    p.setPen(pen("#E6384B", 3.0, 47 * decay))
+    p.setPen(pen("#E6384B", 3.0, 61 * decay))
     p.drawLine(g.slit_top, tip)
-    p.setPen(QPen(QBrush(beam), 1.18, Qt.SolidLine, Qt.FlatCap))
+    p.setPen(QPen(QBrush(beam), 1.60, Qt.SolidLine, Qt.FlatCap))
     p.drawLine(g.slit_top, tip)
     # A 32 ms shutter over the 1.42 s score, independent of the longer blade.
     pulse = unit(t, .254, .262) * (1 - smooth(unit(t, .267, .277)))
@@ -545,7 +610,7 @@ def _front_slash(p, g, t):
                     (g.visible.height() * .14) * pulse, pulse, -4)
 
 
-def _front_feather(p, kind, length, opacity):
+def _front_feather(p, kind, length, opacity, *, rose=False):
     if kind == "spark":
         _front_star(p, QPointF(), length * .68, length, opacity * .88)
         return
@@ -559,8 +624,8 @@ def _front_feather(p, kind, length, opacity):
         blade.lineTo(.045, .115)
         blade.quadTo(.06, .30, -.06, .50)
         blade.quadTo(-.235, .10, 0, -.59)
-        p.setPen(pen("#9AB0CA", .55 / length, 185 * opacity))
-        p.setBrush(tint("#CFE2F7", 210 * opacity))
+        p.setPen(pen("#B04A60" if rose else "#9AB0CA", .55 / length, 185 * opacity))
+        p.setBrush(tint("#E7BCC8" if rose else "#CFE2F7", 210 * opacity))
         p.drawPath(blade)
         facet = QPainterPath(QPointF(0, -.59))
         facet.quadTo(-.20, .02, -.06, .50)
@@ -601,6 +666,60 @@ def _front_crystals(p, g, t):
         p.restore()
 
 
+# Initial stations around the silhouette, in fractions of its visible width and height.
+_RETURN_FEATHERS = ((-.56, -.28), (.40, -.41), (.66, -.16), (-.31, -.48),
+                    (-.64, .06), (.54, .22), (-.43, .36), (.23, .44), (-.05, .51))
+
+
+def _fold_frost(p, g, u):
+    close = smooth(u)
+    light = smooth(unit(u, 0., .20)) * (1. - smooth(unit(u, .73, 1.)))
+    # As the two long facets meet, the upper and lower tips fold in too.
+    path = g.gate_path(.74 * (1. - close), .66 * (1. - close))
+    p.setBrush(Qt.NoBrush)
+    p.setPen(pen("#DCECF9", .78, 174 * light))
+    p.drawPath(path)
+    p.setPen(pen("#FCFDFF", .65, 222 * light))
+    p.drawPath(path.trimmed(.13 + .22 * close, .36 + .16 * close))
+    for index, (dx, dy) in enumerate(_RETURN_FEATHERS):
+        travel = smooth(unit(u, .026 * (index % 3), 1. - .018 * (index % 4)))
+        drift = math.sin(math.pi * travel)
+        offset = QPointF(dx * g.visible.width(), dy * g.visible.height())
+        site = g.anchor + (1. - travel) * offset + QPointF(-dy * 28, dx * 17) * drift
+        size = (10. + 2. * (index % 4)) * (1. - .55 * travel)
+        p.save()
+        p.translate(site)
+        p.rotate(math.degrees(math.atan2(-offset.x(), offset.y())) + (18. if dx > 0 else -18.) * drift)
+        _front_feather(p, "quill", size, light, rose=index % 3 == 0)
+        p.restore()
+
+
+def _maple_ripple(p, g, u):
+    # The warm reflection opens towards the thawing side of the wreath.
+    base = QPointF(g.center.x(), g.shoulder.y() + g.visible.height() * .15)
+    reach = g.button.center().x() - base.x()
+    p.save()
+    p.translate(base)
+    p.rotate(-7.)
+    p.setBrush(Qt.NoBrush)
+    for delay, weight in ((0., 1.), (.18, .54)):
+        wave = unit(u, delay, 1.)
+        if not 0. < wave < 1.:
+            continue
+        radius = reach * (.12 + .86 * (1. - (1. - wave) ** 2))
+        depth = radius * .20
+        light = smooth(unit(wave, 0., .22)) * (1. - smooth(unit(wave, .45, 1.))) * weight
+        gold = QLinearGradient(-radius, 0., radius, 0.)
+        gold.setColorAt(0., tint("#D29252", 0))
+        gold.setColorAt(.32, tint("#D99A58", 70 * light))
+        gold.setColorAt(.78, tint("#F5CC87", 158 * light))
+        gold.setColorAt(.95, tint("#FFE8B4", 190 * light))
+        gold.setColorAt(1., tint("#F1BC76", 75 * light))
+        p.setPen(QPen(QBrush(gold), .94, Qt.SolidLine, Qt.RoundCap))
+        p.drawEllipse(QRectF(-radius, -depth, 2. * radius, 2. * depth))
+    p.restore()
+
+
 def _front_ribbon(p, rx, ry, start, sweep, opacity):
     """Faceted crescent with tapered ends; its bright edge catches the last turn."""
     outer = []
@@ -627,11 +746,11 @@ def _front_ribbon(p, rx, ry, start, sweep, opacity):
     return outer[-1]
 
 
-def _front_crown(p, g, spin, distance, strength):
+def _front_crown(p, g, spin, distance, strength, pet_rise=0.):
     if strength <= .001:
         return
     p.save()
-    p.translate(g.halo + QPointF(0, -distance * 10))
+    p.translate(g.halo + QPointF(0, pet_rise - distance * 10))
     p.rotate(g.halo_angle)
     rx = g.halo_radius * (1 + distance * .32)
     ry = g.visible.height() * (.023 + distance * .016)
@@ -641,7 +760,7 @@ def _front_crown(p, g, spin, distance, strength):
     p.restore()
 
 
-def paint_gate_front(p, g, t):
+def paint_gate_front(p, g, t, pet_rise=0.):
     if not 0 < t < .96:
         return
     p.save()
@@ -654,11 +773,11 @@ def paint_gate_front(p, g, t):
     if .52 < t < .82:
         settle = 1 - (1 - unit(t, .52, .82)) ** 3
         strength = smooth(unit(t, .52, .586)) * (1 - smooth(unit(t, .73, .82)))
-        _front_crown(p, g, 65 * (1 - settle), 1 - settle, strength)
+        _front_crown(p, g, 65 * (1 - settle), 1 - settle, strength, pet_rise)
     p.restore()
 
 
-def paint_resonance_front(p, g, r, xhigh):
+def paint_resonance_front(p, g, r, xhigh, pet_rise=0.):
     if not 0 < r < 1:
         return
     p.save()
@@ -670,7 +789,7 @@ def paint_resonance_front(p, g, r, xhigh):
         if not 0 < u < 1:
             continue
         start = QPointF(b.center().x() + (index - 1) * 19, b.bottom() + 20 + 4 * index)
-        target = (g.halo if index < 2 else shoulder) + QPointF(w * dx, g.visible.height() * dy)
+        target = (g.halo if index < 2 else shoulder) + QPointF(w * dx, g.visible.height() * dy + pet_rise)
         first = QPointF(start.x() - 74 - 12 * index, start.y() - 6)
         last = QPointF(target.x() + w * (.50 + .09 * index), target.y() + 16 + 22 * index)
         spline = QPainterPath(start)
@@ -684,10 +803,10 @@ def paint_resonance_front(p, g, r, xhigh):
         envelope = smooth(unit(u, 0, .18)) * (1 - smooth(unit(u, .69, 1)))
         _front_filament(p, segment, segment.pointAtPercent(0), tip, .93, envelope * .84)
     glow = smooth(unit(r, .28, .54)) * (1 - smooth(unit(r, .58, .93)))
-    _front_crown(p, g, 17 * (1 - smooth(r)), .16 * (1 - r), glow * .87)
+    _front_crown(p, g, 17 * (1 - smooth(r)), .16 * (1 - r), glow * .87, pet_rise)
     if xhigh:
         for dx, dy, lag in ((-.23, -.054, .00), (.20, .031, .05), (.285, -.018, .10), (-.11, .037, .14)):
             glow = smooth(unit(r, .33 + lag, .47 + lag)) * (1 - smooth(unit(r, .50 + lag, .78 + lag)))
-            site = g.halo + QPointF(w * dx, g.visible.height() * dy)
+            site = g.halo + QPointF(w * dx, g.visible.height() * dy + pet_rise)
             _front_star(p, site, 3.4 * glow, 5.3 * glow, glow)
     p.restore()

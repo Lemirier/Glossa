@@ -182,6 +182,17 @@ class TaskContextTests(unittest.TestCase):
             _OUTPUT_BUDGET.reset(token)
         self.assertEqual(main.model_router.config_for_mode("serious"), raw)
 
+    def test_image_only_serious_turn_preserves_full_reasoning_budget(self):
+        req = main.ChatRequest(mode="serious", attachments=[{"screenshot_number": 1, "png_base64": "AA=="}])
+
+        def capture(request, callback):
+            return main.model_router.config_for_mode(request.mode)
+
+        with patch("main._process_chat_active_impl", side_effect=capture):
+            cfg = main._process_chat_active(req)
+        self.assertEqual(cfg.max_tokens, 16384)
+        self.assertEqual(input_token_budget(cfg), 15872)
+
     def test_middle_passage_retrieval_and_original_goal_survive_many_turns(self):
         source = {"tool": "attachment", "name": "report.txt", "context": "开头资料" * 2500 + "\n中间关键证据：OrionSearch 必须联网。\n" + "结尾资料" * 2500}
         with main.source_commit_scope([source]):

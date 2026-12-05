@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from rich_text import RichTextStyle
+from rich_text import RichTextStyle, SyntaxPalette
 
 BASE_DIR = Path(__file__).resolve().parent
 TOKENS_PATH = BASE_DIR / "design" / "tokens.json"
@@ -286,15 +286,18 @@ def rich_text_style(
         code_bg = "#16202a3c"
         rule_col = "#568a9bb2"
         accent_col = "#a62232"
+        syntax = SyntaxPalette("#a82032", "#284a7a", "#286860", "#6c3f7a", "#65748a")
     elif mat_name == "carbon":
         code_bg = "#18485868"
         rule_col = "#56" + pal.brass.lstrip("#")
         accent_col = pal.ember
+        syntax = SyntaxPalette("#354f69", "#326075", "#3d625e", "#515b78", "#586674")
     else:
         # Warm toasted-caramel tea wash for code blocks (zero cold cement-grey glare!)
         code_bg = "#1e825934"
         rule_col = "#56" + pal.brass.lstrip("#")
         accent_col = "#845d3b"
+        syntax = SyntaxPalette("#78421f", "#305757", "#4b603a", "#80501f", "#6a6055")
     if surface == "history":
         return RichTextStyle(
             pixel_size=pixel_size if pixel_size is not None else 12,
@@ -302,6 +305,8 @@ def rich_text_style(
             accent=accent_col,
             code_background=code_bg,
             rule_color=rule_col,
+            syntax=syntax,
+            ink_muted=pal.ink_muted,
             center=False if center is None else bool(center),
             max_image_width=max_image_width if max_image_width is not None else 380.0,
         )
@@ -311,6 +316,8 @@ def rich_text_style(
         accent=accent_col,
         code_background=code_bg,
         rule_color=rule_col,
+        syntax=syntax,
+        ink_muted=pal.ink_muted,
         center=True if center is None else bool(center),
         max_image_width=max_image_width if max_image_width is not None else 360.0,
     )

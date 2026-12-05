@@ -58,13 +58,35 @@ function svgNode(tag, attrs = {}) {
   return el;
 }
 
-function syncConsoleMaterial(mode, temporary = false) {
-  const mat = temporary ? 'carbon' : ({ serious: 'lamplit', takeover: 'rime' }[mode] || 'daylight');
-  document.documentElement?.setAttribute?.('data-material', mat);
+const materialPicker = $('material-select');
+const materialStorageKey = 'glossa.consoleMaterial';
+let desktopMaterial = 'daylight';
+let materialPreference = 'auto';
+let statusRequest = 0;
+try {
+  const saved = localStorage.getItem(materialStorageKey);
+  if (['daylight', 'lamplit', 'sovereign'].includes(saved)) materialPreference = saved;
+} catch { /* A disabled storage area still allows choosing a material for this tab. */ }
+
+function applyMaterial() {
+  const material = materialPreference === 'auto' ? desktopMaterial : materialPreference;
+  document.documentElement?.setAttribute?.('data-material', material);
+  if (materialPicker) materialPicker.value = materialPreference;
+  updateCompanionAvatar();
+}
+
+function chooseMaterial(value) {
+  materialPreference = value;
+  try { localStorage.setItem(materialStorageKey, value); } catch {}
+  applyMaterial();
+}
+
+function updateCompanionAvatar() {
+  const mode = $('chat-mode').value;
   const avatar = $('topbar-avatar');
   if (avatar && 'src' in avatar) {
     let src;
-    if (mode === 'takeover') {
+    if (mode === 'takeover' || document.documentElement.dataset.material === 'sovereign') {
       src = '/console/assets/img/glossa_takeover_' + (state.pending ? 'thinking' : 'idle') + '.png';
     } else {
       src = (mode === 'serious' || state.pending)
@@ -543,7 +565,7 @@ function updateComposer() {
     : state.selected?.busy
       ? '这册手账正在其他窗口中生成回复。'
       : '在手账上继续书写…';
-  syncConsoleMaterial($('chat-mode').value, false);
+  updateCompanionAvatar();
 }
 
 function messageElement(message, pending = false) {
@@ -1119,92 +1141,145 @@ function tableRow(values) {
   return row;
 }
 
-function renderUsageCharts(data) {
-  const host = $('usage-charts');
-  if (!host || typeof host.replaceChildren !== 'function' || typeof document.createElementNS !== 'function') return;
-  host.replaceChildren();
-
-  // 1. 每日炉温 (Daily Stacked Bar Chart)
-  const dailyRows = (Array.isArray(data.daily) && data.daily.length) ? data.daily : [];
-  const dailyCard = node('div', null, 'chart-card');
-  dailyCard.append(
-    node('h3', '每日炉温 · Token 消耗趋势'),
-    node('p', '所选范围内最近 14 个有调用记录的日期。琥珀色为输入，朱砂色为输出，虚线表示当日存在中断调用。')
-  );
-  const svg1 = svgNode('svg', { viewBox: '0 0 360 150', class: 'chart-svg', role: 'img', 'aria-label': '每日 token 堆叠柱状图' });
-  svg1.append(svgNode('line', { x1: 24, y1: 124, x2: 348, y2: 124, stroke: '#cfb499', 'stroke-width': 1 }));
-  if (!dailyRows.length) {
-    const emptyTxt = svgNode('text', { x: 180, y: 74, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 12 });
-    emptyTxt.textContent = '暂无按日统计数据';
-    svg1.append(emptyTxt);
-  } else {
-    const maxTotal = Math.max(1, ...dailyRows.map(r => (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0)));
-    const barW = Math.min(20, Math.max(8, Math.floor(290 / dailyRows.length) - 4));
-    dailyRows.forEach((r, idx) => {
-      const inp = Number(r.input_tokens) || 0;
-      const out = Number(r.output_tokens) || 0;
-      const hIn = Math.round((inp / maxTotal) * 96);
-      const hOut = Math.round((out / maxTotal) * 96);
-      const x = 32 + idx * (barW + 5);
-      const yIn = 124 - hIn;
-      const yOut = yIn - hOut;
-      const rectIn = svgNode('rect', { x, y: yIn, width: barW, height: Math.max(2, hIn), rx: 2, fill: '#d9822b' });
-      const rectOut = svgNode('rect', {
-        x,
-        y: yOut,
-        width: barW,
-        height: Math.max(0, hOut),
-        rx: 2,
-        fill: '#c4512d',
-        ...(r.incomplete_calls ? { stroke: '#a82e1e', 'stroke-dasharray': '2,1' } : {})
-      });
-      const lbl = svgNode('text', { x: x + barW / 2, y: 138, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 8 });
-      lbl.textContent = String(r.date || '').slice(5);
-      svg1.append(rectIn, rectOut, lbl);
-    });
-  }
-  dailyCard.append(svg1);
-  host.append(dailyCard);
-
-  // 2. 生成速度曲线 (Recent Token/s Line & Scatter)
-  const measured = (data.recent || [])
-    .filter(r => r.output_tokens != null && r.eval_duration > 0)
-    .slice(0, 15)
-    .reverse();
-  const speedCard = node('div', null, 'chart-card');
-  speedCard.append(
-    node('h3', '输出流速 · 最近调用生成速度'),
-    node('p', '最近 15 次已计量调用的生成速度（token/s）与均值基准线。')
-  );
-  const svg2 = svgNode('svg', { viewBox: '0 0 360 150', class: 'chart-svg', role: 'img', 'aria-label': '生成速度折线图' });
-  svg2.append(svgNode('line', { x1: 24, y1: 124, x2: 348, y2: 124, stroke: '#cfb499', 'stroke-width': 1 }));
-  if (!measured.length) {
-    const emptyTxt = svgNode('text', { x: 180, y: 74, 'text-anchor': 'middle', fill: '#785f4e', 'font-size': 12 });
-    emptyTxt.textContent = '暂无已计量的速度样本';
-    svg2.append(emptyTxt);
-  } else {
-    const speeds = measured.map(r => (r.output_tokens * 1e9) / r.eval_duration);
-    const maxS = Math.max(10, ...speeds);
-    const avgS = speeds.reduce((a, b) => a + b, 0) / speeds.length;
-    const avgY = 120 - Math.round((avgS / maxS) * 92);
-    svg2.append(svgNode('line', { x1: 28, y1: avgY, x2: 340, y2: avgY, stroke: '#7a2e4d', 'stroke-dasharray': '4,3', 'stroke-width': 1 }));
-    const avgLabel = svgNode('text', { x: 342, y: Math.max(14, avgY - 4), 'text-anchor': 'end', fill: '#7a2e4d', 'font-size': 9 });
-    avgLabel.textContent = `均值 ${avgS.toFixed(1)} t/s`;
-    svg2.append(avgLabel);
-    const stepX = measured.length > 1 ? 300 / (measured.length - 1) : 0;
-    const pts = speeds.map((s, i) => `${32 + Math.round(i * stepX)},${120 - Math.round((s / maxS) * 92)}`);
-    if (pts.length > 1) {
-      svg2.append(svgNode('polyline', { fill: 'none', stroke: '#d96b27', 'stroke-width': 2, points: pts.join(' ') }));
-    }
-    speeds.forEach((s, i) => {
-      const cx = 32 + Math.round(i * stepX);
-      const cy = 120 - Math.round((s / maxS) * 92);
-      svg2.append(svgNode('circle', { cx, cy, r: 3.5, fill: '#c4512d', stroke: '#fffdf9', 'stroke-width': 1.2 }));
-    });
-  }
-  speedCard.append(svg2);
-  host.append(speedCard);
+function svgText(tag, text, attrs) {
+  const element = svgNode(tag, attrs);
+  element.textContent = text;
+  return element;
 }
+
+function usageTrend(rows) {
+  const card = node('section', null, 'chart-card');
+  card.append(node('h3', '近 14 日 Token 用量'));
+  const active = rows.some(row => row.calls > 0);
+  if (!active) {
+    card.append(node('p', '近 14 日还没有调用记录。', 'chart-empty'));
+    return card;
+  }
+  const legend = node('div', null, 'chart-legend');
+  legend.append(node('span', '输入 Token', 'legend-input'), node('span', '输出 Token', 'legend-output'));
+  const svg = svgNode('svg', { viewBox: '0 0 390 160', class: 'chart-svg', role: 'group',
+    'aria-label': '按日统计输入和输出 Token，用左右方向键查看各日用量' });
+  const readout = node('p', null, 'chart-readout');
+  const highest = Math.max(...rows.map(row => row.input_tokens + row.output_tokens));
+  const mid = Math.max(1, Math.ceil(highest / 2));
+  const tick = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
+  for (const [y, value] of [[18, 2 * mid], [74, mid], [130, 0]]) {
+    svg.append(svgNode('line', { x1: 48, x2: 383, y1: y, y2: y, class: 'chart-rule' }),
+      svgText('text', tick.format(value), { x: 42, y: y + 4, 'text-anchor': 'end' }));
+  }
+  const days = [];
+  const step = 335 / rows.length;
+  rows.forEach((row, i) => {
+    const x = 48 + step * i;
+    const inputH = row.input_tokens / (2 * mid) * 112;
+    const outputH = row.output_tokens / (2 * mid) * 112;
+    const detail = `${row.date} · 输入 ${fmt(row.input_tokens)} · 输出 ${fmt(row.output_tokens)} · ${fmt(row.calls)} 次调用`
+      + (row.incomplete_calls ? `（${fmt(row.incomplete_calls)} 次计数不完整）` : '');
+    const day = svgNode('g', { class: 'usage-day', role: 'img', 'aria-label': detail,
+      tabindex: i === rows.length - 1 ? 0 : -1 });
+    day.append(svgText('title', detail),
+      svgNode('rect', { x, y: 8, width: step, height: 125, rx: 2, class: 'day-target' }),
+      svgNode('rect', { x: x + step * 0.18, y: 130 - inputH, width: step * 0.64, height: inputH, class: 'bar-input' }),
+      svgNode('rect', { x: x + step * 0.18, y: 130 - inputH - outputH, width: step * 0.64, height: outputH, class: 'bar-output' }));
+    if (i === 0 || i === rows.length - 1 || i % 4 === 0 && i < rows.length - 2) {
+      day.append(svgText('text', row.date.slice(5).replace('-', '/'), { x: x + step / 2, y: 150, 'text-anchor': 'middle' }));
+    }
+    const showDay = () => { readout.textContent = detail; };
+    day.addEventListener('pointerenter', showDay);
+    day.addEventListener('pointerdown', showDay);
+    day.addEventListener('focus', () => {
+      days.forEach(el => el.setAttribute('tabindex', el === day ? '0' : '-1'));
+      showDay();
+    });
+    day.addEventListener('keydown', event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const next = i + (event.key === 'ArrowLeft' ? -1 : 1);
+      days[Math.min(days.length - 1, Math.max(0, next))].focus();
+    });
+    days.push(day);
+    svg.append(day);
+    if (i === rows.length - 1) showDay();
+  });
+  card.append(legend, svg, readout);
+  return card;
+}
+
+function usageSpeed(recent) {
+  const card = node('section', null, 'chart-card');
+  card.append(node('h3', '最近调用的生成速度'));
+  const speeds = recent.filter(row => row.output_tokens != null && row.eval_duration > 0)
+    .slice(0, 15).reverse().map(row => row.output_tokens * 1e9 / row.eval_duration);
+  if (!speeds.length) {
+    card.append(node('p', '有引擎返回生成耗时后，这里会显示输出速度。', 'chart-empty'));
+    return card;
+  }
+  const average = speeds.reduce((sum, speed) => sum + speed, 0) / speeds.length;
+  const label = `最近 ${speeds.length} 次有生成耗时的调用 · 均值 ${average.toFixed(1)} token/s`;
+  card.append(node('p', label));
+  const svg = svgNode('svg', { viewBox: '0 0 390 160', class: 'chart-svg', role: 'img', 'aria-label': label });
+  const max = Math.max(1, ...speeds);
+  const y = value => 130 - value / max * 112;
+  const points = speeds.map((speed, i) => [48 + i * 322 / Math.max(1, speeds.length - 1), y(speed)]);
+  svg.append(svgNode('line', { x1: 45, x2: 380, y1: 130, y2: 130, class: 'chart-rule' }),
+    svgText('text', '0', { x: 39, y: 134, 'text-anchor': 'end' }),
+    svgNode('line', { x1: 45, x2: 380, y1: y(average), y2: y(average), class: 'chart-average' }),
+    svgNode('polyline', { points: points.map(p => p.join(',')).join(' '), class: 'speed-line' }));
+  points.forEach(([cx, cy], i) => {
+    const dot = svgNode('circle', { cx, cy, r: 3, class: 'speed-dot' });
+    dot.append(svgText('title', `${speeds[i].toFixed(1)} token/s`));
+    svg.append(dot);
+  });
+  svg.append(svgText('text', '较早', { x: 48, y: 150 }), svgText('text', '最近', { x: 378, y: 150, 'text-anchor': 'end' }));
+  card.append(svg);
+  return card;
+}
+
+function usageModels(models, total) {
+  const panel = node('section', null, 'chart-card model-panel');
+  panel.append(node('h3', '模型用量构成'));
+  if (!models.length) {
+    panel.append(node('p', '所选时段还没有模型调用。', 'chart-empty'));
+    return panel;
+  }
+  const list = node('div', null, 'model-cards');
+  const tokens = total.input_tokens + total.output_tokens;
+  const known = new Map(models.map(row => [row.model_label, row]));
+  for (const name of ['6.2 Astra', '6.2 Sol']) {
+    if (!known.has(name)) known.set(name, { model_label: name, calls: 0, input_tokens: 0, output_tokens: 0 });
+  }
+  const rows = [...known.values()].sort((a, b) => b.input_tokens + b.output_tokens - a.input_tokens - a.output_tokens);
+  for (const row of rows) {
+    const card = node('article', null, 'model-card');
+    const count = row.input_tokens + row.output_tokens;
+    const share = tokens ? count * 100 / tokens : 0;
+    const shareLabel = tokens ? `${Number(share.toFixed(1))}%` : '—';
+    const heading = node('div', null, 'model-heading');
+    heading.append(node('h4', row.model_label), node('strong', shareLabel));
+    const svg = svgNode('svg', { viewBox: '0 0 100 5', preserveAspectRatio: 'none', class: 'model-bar', role: 'img',
+      'aria-label': `${row.model_label} 占已计 Token 的 ${shareLabel}` });
+    svg.append(svgNode('rect', { width: 100, height: 5, class: 'bar-track' }),
+      svgNode('rect', { width: share, height: 5, class: 'bar-share' }));
+    const time = row.avg_total_ms;
+    const latency = time == null ? '—' : (time < 1000 ? `${fmt(Math.round(time))} ms` : `${fmt(Number((time / 1000).toFixed(2)))} 秒`);
+    const speed = row.tokens_per_sec == null ? '—' : `${row.elapsed_speed_calls ? '≈ ' : ''}${row.tokens_per_sec.toFixed(1)} token/s`;
+    const stats = node('dl', null, 'model-stats');
+    for (const [label, value] of [['调用次数', fmt(row.calls)], ['已计 Token', fmt(count)], ['平均总耗时', latency], ['输出吞吐', speed]]) {
+      stats.append(node('dt', label), node('dd', value));
+    }
+    card.append(heading, svg, stats);
+    list.append(card);
+  }
+  panel.append(list);
+  return panel;
+}
+
+function renderUsageCharts(data) {
+  $('usage-charts').replaceChildren(usageTrend(data.trend || []), usageSpeed(data.recent),
+    usageModels(data.models || [], data.total));
+}
+
+let usageRequest = 0;
 
 async function loadUsage() {
   const current = $('usage-scope').value === 'current';
@@ -1307,10 +1382,19 @@ function renderStatusTopology(data, engine) {
   host.append(svg);
 }
 
-async function loadStatus() {
+async function readDesktopStatus() {
+  const request = ++statusRequest;
   const data = await api('/console/api/status');
+  if (request !== statusRequest) return null;
+  desktopMaterial = data.mode === 'takeover' ? 'sovereign' : data.mode === 'serious' ? 'lamplit' : data.temporary ? 'carbon' : 'daylight';
+  applyMaterial();
   connection(true, data.temporary ? '临时会话中' : '本机服务已连接');
-  syncConsoleMaterial(data.mode || 'normal', !!data.temporary);
+  return data;
+}
+
+async function loadStatus() {
+  const data = await readDesktopStatus();
+  if (!data) return;
   if (data.temporary) {
     $('status-topology')?.replaceChildren?.();
     $('status-details').replaceChildren(node('p', '请先退出临时会话，再查看普通对话的管理数据。'));
@@ -1367,8 +1451,11 @@ function renderPaletteItems(query) {
     { label: '🔍 切换到：历史检索柜', hint: '视图', run: () => showView('history') },
     { label: '📊 切换到：炉温与用量统计', hint: '视图', run: () => showView('usage') },
     { label: '🕯 切换到：炉台运行状态', hint: '视图', run: () => showView('status') },
-    { label: '☀️ 纸面材质：暖阳瓷金 (Daylight)', hint: '外观', run: () => syncConsoleMaterial('normal', false) },
-    { label: '🏮 纸面材质：暮金暖釉 (Lamplit)', hint: '外观', run: () => syncConsoleMaterial('serious', false) }
+    ...Array.from(materialPicker?.options || [], option => ({
+      label: '纸面材质 · ' + option.text + ' (' + option.value + ')',
+      hint: '外观',
+      run: () => chooseMaterial(option.value)
+    }))
   ];
   const convItems = state.rows.map(r => ({
     label: `${r.pinned ? '🌺 ' : ''}${r.title}`,
@@ -1468,7 +1555,6 @@ $('chat-mode').addEventListener('change', () => {
   if (state.selected) state.modes.set(state.selected.id, $('chat-mode').value);
   if ($('chat-mode').value !== 'serious' && state.strata.has(state.selected?.id)) setStrata(false);
   updateComposer();
-  syncConsoleMaterial($('chat-mode').value, false);
 });
 $('chat-form').addEventListener('submit', sendChat);
 $('chat-input').addEventListener('keydown', event => {
@@ -1501,6 +1587,7 @@ $('refresh-usage').addEventListener('click', run(loadUsage));
 $('usage-period').addEventListener('change', run(loadUsage));
 $('usage-scope').addEventListener('change', run(loadUsage));
 $('refresh-status').addEventListener('click', run(loadStatus));
+materialPicker?.addEventListener('change', () => chooseMaterial(materialPicker.value));
 $('reconnect').addEventListener('click', () => location.assign('/console'));
 $('open-palette')?.addEventListener?.('click', openPalette);
 $('close-palette')?.addEventListener?.('click', closePalette);
@@ -1526,8 +1613,8 @@ setInterval(async () => {
   try {
     if (state.view === 'status') await loadStatus();
     else {
-      const data = await api('/console/api/status');
-      connection(true, data.temporary ? '临时会话中' : '本机服务已连接');
+      const data = await readDesktopStatus();
+      if (!data) return;
       if (data.active_conversation_id && data.active_conversation_id !== state.active) {
         state.active = data.active_conversation_id;
         await loadList();
@@ -1547,4 +1634,6 @@ setInterval(async () => {
     connection(false);
   }
 }, 15000);
+applyMaterial();
+readDesktopStatus().catch(() => { /* The next regular status poll retries. */ });
 run(boot)();

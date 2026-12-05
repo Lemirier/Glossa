@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from PySide6.QtCore import QUrl
 from PySide6.QtGui import QTextDocument, QTextFormat
 from PySide6.QtWidgets import QApplication, QLabel
 
@@ -76,6 +77,129 @@ class RenderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_material_ink_reaches_code_and_language_headers(self):
+        from glossa_theme import get_palette, rich_text_style
+
+        for material in ("daylight", "lamplit", "carbon", "sovereign"):
+            with self.subTest(material=material):
+                style = rich_text_style(material)
+                palette = style.syntax
+                links = rich_text.CodeCopyLinks()
+                source = "def run():\n    return '😀' + 42   # 说明"
+                document = QTextDocument()
+                render_into(document, "~~~PYTHON\n" + source + "\n~~~", style, copy_links=links)
+                self.assertEqual(links.blocks, [source])
+                header = document.begin().begin().fragment()
+                self.assertEqual(header.text().strip(), "python")
+                self.assertEqual(header.charFormat().foreground().color().name(), get_palette(material).ink_muted)
+                self.assertTrue(document.begin().blockFormat().alignment() & rich_text.Qt.AlignRight)
+                for token, color in [
+                    ("def", palette.keyword), ("run", palette.function), ("'😀'", palette.string),
+                    ("42", palette.number), ("# 说明", palette.comment),
+                ]:
+                    self.assertEqual(document.find(token).charFormat().foreground().color().name(), color)
+                self.assertEqual(len({palette.keyword, palette.function, palette.string,
+                                      palette.number, palette.comment}), 5)
+        self.assertEqual(rich_text_style("sovereign").syntax, rich_text.SyntaxPalette(
+            "#a82032", "#284a7a", "#286860", "#6c3f7a", "#65748a"))
+        self.assertNotEqual(rich_text_style("daylight").syntax, rich_text_style("carbon").syntax)
+
+    def test_supported_fences_and_aliases_including_noninteractive_export(self):
+        from glossa_theme import rich_text_style
+
+        style = rich_text_style("sovereign")
+        samples = [
+            ("python py", "class Sample:", "Sample", "function"),
+            ("js javascript typescript ts", "const x = \x60abc\x60", "\x60abc\x60", "string"),
+            ("json", '{"item": true}', '"item"', "function"),
+            ("bash sh shell", "echo '#abc' # real", "# real", "comment"),
+            ("powershell ps1", "Write-Host 42", "Write-Host", "function"),
+            ("c cpp", 'const char* s = "//";', '"//"', "string"),
+            ("rust", "fn sample() {}", "fn", "keyword"),
+            ("go", "func sample() {}", "sample", "function"),
+            ("sql", "sElEcT id FROM users", "sElEcT", "keyword"),
+            ("html xml", '<tag attr="a">文本</tag>', "attr", "function"),
+            ("css", ".item { color: #2a3344; }", "#2a3344", "number"),
+            ("yaml yml", "max-count: 15 # bound", "max-count", "function"),
+        ]
+        for aliases, source, token, kind in samples:
+            for alias in aliases.split():
+                with self.subTest(language=alias):
+                    document = QTextDocument()
+                    render_into(document, f"~~~{alias}\n{source}\n~~~", style)
+                    self.assertEqual(document.begin().text(), alias)
+                    self.assertEqual(document.begin().next().text(), source)
+                    self.assertEqual(image_names(document), [])
+                    self.assertEqual(document.find(token).charFormat().foreground().color().name(),
+                                     getattr(style.syntax, kind))
+        document = QTextDocument()
+        render_into(document, "~~~unknown\ndef sample():\n~~~", style)
+        self.assertEqual(document.find("def").charFormat().foreground().style(), rich_text.Qt.NoBrush)
+
+    def test_lexer_reuses_complete_lines_and_resets_states_at_fences(self):
+        from glossa_theme import rich_text_style
+
+        rich_text.clear_render_caches()
+        self.addCleanup(rich_text.clear_render_caches)
+        style = rich_text_style("carbon")
+        text = "~~~js\n/* open\ncontinues\n~~~\n~~~js\nconst v = 1\nconsole.log(v)"
+        document = QTextDocument()
+        render_into(document, text, style)
+        self.assertEqual(document.find("continues").charFormat().foreground().color().name(), style.syntax.comment)
+        self.assertEqual(document.find("const").charFormat().foreground().color().name(), style.syntax.keyword)
+        cached = rich_text._cached_lex_line.cache_info().hits
+        render_into(document, text + ";\n~~~", style)
+        self.assertGreaterEqual(rich_text._cached_lex_line.cache_info().hits - cached, 3)
+        rich_text.clear_render_caches()
+        self.assertEqual(rich_text._cached_lex_line.cache_info().currsize, 0)
+
+    def test_code_copy_checkmark_is_local_and_last_click_controls_restore(self):
+        from glossa_frontend import CopyableAnswerEdit
+        from glossa_theme import rich_text_style
+
+        editor = CopyableAnswerEdit(None)
+        text = "~~~py\nfirst()\n~~~\n~~~py\nsecond()\n~~~"
+        style = rich_text_style("lamplit")
+        editor.render_answer(text, style)
+        original = image_names(editor.document())
+        callbacks = []
+
+        def single_shot(delay, owner, callback):
+            self.assertIs(owner, editor)
+            self.assertEqual(delay, 1200)
+            callbacks.append(callback)
+
+        with patch("glossa_frontend.QTimer.singleShot", side_effect=single_shot):
+            href = QUrl(editor.copy_links.prefix + "1")
+            editor.anchorClicked.emit(href)
+            self.assertEqual(self.app.clipboard().text(), "second()")
+            copied = image_names(editor.document())
+            self.assertEqual(copied[0], original[0])
+            self.assertNotEqual(copied[1], original[1])
+            editor.anchorClicked.emit(href)
+        editor.render_answer(text + "\n\nnext", style, streaming=True)
+        callbacks[0]()
+        self.assertEqual(image_names(editor.document()), copied)
+        callbacks[1]()
+        self.assertEqual(image_names(editor.document()), original)
+        editor.close()
+
+    def test_history_html_swaps_only_the_activated_icon(self):
+        from glossa_frontend import _activate_code_copy
+        from glossa_theme import rich_text_style
+
+        links = rich_text.CodeCopyLinks()
+        label = QLabel()
+        label.setText(render_html("~~~js\na()\n~~~\n~~~py\nb()\n~~~", rich_text_style("carbon"),
+                                  copy_links=links))
+        with patch("glossa_frontend.QTimer.singleShot") as timer:
+            _activate_code_copy(label, links, links.prefix + "1")
+        self.assertEqual(self.app.clipboard().text(), "b()")
+        self.assertEqual(label.text().count('alt="✓"'), 1)
+        self.assertEqual(label.text().count('alt="复制整段代码"'), 1)
+        timer.call_args.args[-1]()
+        self.assertEqual(label.text().count('alt="复制整段代码"'), 2)
 
     def test_formulas_become_images_when_the_renderer_is_available(self):
         if not rich_text.math_rendering_available():

@@ -19,6 +19,7 @@ from PySide6.QtGui import (
 
 from chat_modes import MODE_CYCLE, normalize_mode
 from glossa_maple import MapleCompanion
+from glossa_pet_motion import PetMotion, PetPlayback
 from glossa_sovereign_fx import SovereignEffects, smooth, unit
 
 
@@ -63,6 +64,7 @@ class GlossaAssets:
 
     character_sprites: Mapping[tuple[str, str], QImage] = field(default_factory=dict)
     character_bounds: Mapping[tuple[str, str], QRectF] = field(default_factory=dict)
+    animation_root: Path | None = None
 
     @classmethod
     def load(cls, base_dir: Path = BASE_DIR) -> "GlossaAssets":
@@ -85,6 +87,7 @@ class GlossaAssets:
         return cls(
             character_sprites=sprites,
             character_bounds=character_bounds,
+            animation_root=asset_dir / "anim",
         )
 
     def has_any_character_sprite(self) -> bool:
@@ -114,6 +117,16 @@ class GlossaRenderState:
     transition_raw_progress: float | None = None
     astra_resonance: float = 1.0
     astra_xhigh: bool = False
+    pet_stage: str | None = None
+    pet_elapsed: float | None = None
+    pet_output: float = 0.
+    pet_clip: str | None = None
+    pet_origin_elapsed: float = 0.
+    previous_pet: PetPlayback | None = None
+    previous_pet_output: float = 0.
+    drag_lean: float = 0.
+    pat_progress: float = 1.
+    drag_vertical: float = 0.
 
 
 class GlossaRenderer:
@@ -122,6 +135,8 @@ class GlossaRenderer:
     def __init__(self, assets: GlossaAssets):
         self.assets = assets
         self.maple = MapleCompanion()
+        self.pet = PetMotion(assets.animation_root, self.mode_button_rect())
+        self.pet.prepare_eyelids(assets.character_sprites)
         self.mode_hit_area = QPainterPath()
         # The outermost swaying leaf reaches 80 logical pixels from the centre.
         self.mode_hit_area.addEllipse(self.mode_button_rect().adjusted(-11, -11, 11, 11))
@@ -171,50 +186,110 @@ class GlossaRenderer:
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.setPen(Qt.NoPen)
-        t = pulse = 1.
-        if state.mode == "takeover" and not state.reduced_motion:
-            if state.previous_mode != state.mode:
-                raw = state.transition_raw_progress
-                t = max(0., min(1., state.transition_progress if raw is None else raw))
-            pulse = state.astra_resonance
+        progress = self._switch_progress(state)
+        t = progress if state.mode == "takeover" else 1.
+        leaving = state.previous_mode == "takeover" and progress < 1.
+        pulse = state.astra_resonance if state.mode == "takeover" and not state.reduced_motion else 1.
 
         layers = 0 < t < 1 or 0 < pulse < 1
+        drawing = None
+        pet_rise = 0.
         if layers:
-            self.sovereign.paint_backdrop(painter, t, pulse, state.astra_xhigh)
-        if t < 1 and not self.character_sprite_for(state.mode, state.visual_state).isNull():
-            self._draw_arrival(painter, state, t)
-        else:
-            painter.save()
-            painter.translate(0, CHARACTER_Y_OFFSET)
-            self.draw_character(painter, state)
-            painter.restore()
+            if t > .40 or 0 < pulse < 1:
+                mode, _, play, output = self._pet_playback(state)
+                drawing = self.pet.sample(mode, play, state.phase, output)
+                frame = self._arrival_frame(t) if .40 < t < 1. else self._sprite_target(1., 0.)
+                base = self._sprite_target(1., 0.)
+                halo_y = self.sovereign.geometry.halo.y()
+                pet_rise = drawing.registered_y(frame, (halo_y - base.top()) / base.height()) - halo_y
+            self.sovereign.paint_backdrop(painter, t, pulse, state.astra_xhigh, pet_rise=pet_rise)
+        if leaving:
+            self.sovereign.paint_departure(painter, progress, foreground=False)
+        self._draw_subject(painter, state, progress, drawing)
         if layers:
-            self.sovereign.paint_foreground(painter, t, pulse, state.astra_xhigh)
+            self.sovereign.paint_foreground(painter, t, pulse, state.astra_xhigh, pet_rise=pet_rise)
+        if leaving:
+            self.sovereign.paint_departure(painter, progress, foreground=True)
         self.draw_mode_button(painter, state)
 
-    def _draw_arrival(self, painter: QPainter, state: GlossaRenderState, t: float) -> None:
+    @staticmethod
+    def _switch_progress(state):
+        if state.reduced_motion or state.previous_mode == state.mode:
+            return 1.
+        raw = state.transition_raw_progress
+        return unit(state.transition_progress if raw is None else raw, 0., 1.)
+
+    def _draw_subject(self, painter, state, progress, drawing=None, *, props=1.):
+        if progress < 1. and not self.character_sprite_for(state.mode, state.visual_state).isNull():
+            if state.mode == "takeover":
+                self._draw_arrival(painter, state, progress, drawing, props)
+                return
+            if state.previous_mode == "takeover":
+                self._draw_departing_subject(painter, state, progress, props)
+                return
+        self.draw_character(painter, state, drawing, props=props)
+
+    def pet_hit_test(self, position, state):
+        """Sample the currently visible cel, including its pose and gate aperture, on a click."""
+        if self.mode_hit_area.contains(QPointF(position)) or not self.assets.has_any_character_sprite():
+            return False
+        pixel = QImage(1, 1, QImage.Format_ARGB32_Premultiplied)
+        pixel.fill(Qt.transparent)
+        with QPainter(pixel) as painter:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.translate(-math.floor(position.x()), -math.floor(position.y()))
+            self._draw_subject(painter, state, self._switch_progress(state), props=0.)
+        return pixel.pixelColor(0, 0).alpha() >= 32
+
+    def _arrival_frame(self, t):
+        u = unit(t, .40, .68)
+        settle = 1 - (1 - u) ** 3
+        offset = -18 * (1 - settle) + 1.7 * math.sin(math.pi * unit(u, .45, 1)) ** 2
+        return self._sprite_target(.96 + .04 * settle, offset)
+
+    def _draw_arrival(self, painter, state, t, drawing, props):
         if t < .26:
             retreat = smooth(unit(t, 0, .26))
-            old = self.character_sprite_for(state.previous_mode, state.previous_visual_state)
+            old_frame = self._sprite_target(1 - .04 * retreat, 0.)
             painter.save()
-            painter.translate(0, CHARACTER_Y_OFFSET)
-            self.draw_character_sprite(painter, old, 1 - retreat, state.phase, state.breath,
-                                       1 - .04 * retreat, 0.)
-            frost = .10 * math.sin(math.pi * retreat) * (1 - retreat)
-            if frost > 0 and not old.isNull():
-                self.draw_character_sprite(painter, self.sovereign.silhouette(old), frost,
-                                           state.phase, state.breath, 1 - .04 * retreat, 0.)
+            painter.setOpacity(painter.opacity() * (1 - retreat))
+            self.sovereign.paint_frosted(
+                painter, old_frame,
+                lambda p, rect: self._paint_pet(p, state, rect, previous=True, strength=props),
+                .10 * math.sin(math.pi * retreat),
+            )
             painter.restore()
         elif t > .40:
             sprite = self.character_sprite_for(state.mode, state.visual_state)
-            u = unit(t, .40, .68)
-            settle = 1 - (1 - u) ** 3
-            offset = -18 * (1 - settle) + 1.7 * math.sin(math.pi * unit(u, .45, 1)) ** 2
-            bounds = self._sprite_target(state.breath, .96 + .04 * settle, offset)
-            bounds.translate(0, CHARACTER_Y_OFFSET)
+            self.sovereign.paint_reveal(
+                painter, sprite, self._arrival_frame(t), t,
+                lambda p, rect: self._paint_pet(p, state, rect, strength=props * smooth(unit(t, .76, 1.)),
+                                                drawing=drawing),
+            )
+
+    def _draw_departing_subject(self, painter, state, t, props):
+        if t < .46:
+            close = smooth(unit(t, 0., .46))
+            # Fully open at t=0, this aperture splices exactly to the moving cel.
+            target = self._sprite_target(1. - .045 * close, -3. * close)
             painter.save()
-            self._breathe(painter, bounds, state.phase)
-            self.sovereign.paint_reveal(painter, sprite, bounds, t)
+            painter.setOpacity(painter.opacity() * (1. - .45 * close))
+            self.sovereign.paint_reveal(
+                painter, self.character_sprite_for(state.previous_mode, state.previous_visual_state),
+                target, .68 - .28 * close,
+                lambda p, rect: self._paint_pet(p, state, rect, previous=True, strength=props * (1. - close)),
+            )
+            painter.restore()
+        if t > .34:
+            # Recover the warm silhouette promptly as the last cold facet closes.
+            elapsed = unit(t, .34, 1.)
+            return_light = smooth(1. - (1. - elapsed) ** 1.7)
+            target = self._sprite_target(.983 + .017 * return_light, 4. * (1. - return_light))
+            painter.save()
+            painter.setOpacity(painter.opacity() * return_light)
+            self._paint_pet(painter, state, target, strength=props)
             painter.restore()
 
     def render_strategy(self) -> RenderStrategy:
@@ -241,91 +316,69 @@ class GlossaRenderer:
                 return image
         return QImage()
 
-    def draw_character(self, painter: QPainter, state: GlossaRenderState) -> None:
+    def _pet_playback(self, state, previous=False):
+        if previous:
+            mode, visual = normalize_mode(state.previous_mode), state.previous_visual_state
+            playback = state.previous_pet
+            output = state.previous_pet_output
+        else:
+            mode, visual = normalize_mode(state.mode), state.visual_state
+            output = state.pet_output
+            playback = None
+            if state.pet_stage is not None:
+                elapsed = state.phase if state.pet_elapsed is None else state.pet_elapsed
+                playback = PetPlayback(state.pet_stage, elapsed, state.pet_clip, state.pet_origin_elapsed)
+            elif (mode == state.previous_mode and visual != state.previous_visual_state
+                  and state.transition_progress < 1.):
+                stage = "enter_thinking" if visual == "thinking" else "exit_thinking"
+                playback = PetPlayback(stage, state.transition_progress * self.pet.duration(mode, stage))
+        if playback is None:
+            playback = PetPlayback("thinking" if visual == "thinking" else "idle", state.phase)
+        return mode, visual, playback, output
+
+    def _paint_pet(self, painter, state, frame, *, previous=False, strength=1., drawing=None):
+        mode, visual, playback, output = self._pet_playback(state, previous)
+        self.pet.paint(painter, mode, visual, playback, state.phase, output, frame,
+                       self.character_sprite_for, state.reduced_motion, strength, drawing,
+                       drag_lean=state.drag_lean, pat_progress=state.pat_progress,
+                       drag_vertical=state.drag_vertical)
+
+    def draw_character(self, painter: QPainter, state: GlossaRenderState, drawing=None, *, props=1.) -> None:
         current = self.character_sprite_for(state.mode, state.visual_state)
         if current.isNull():
+            painter.save()
+            painter.translate(0, CHARACTER_Y_OFFSET)
             self.draw_branded_fallback(painter, state)
+            painter.restore()
             return
-
-        previous = self.character_sprite_for(state.previous_mode, state.previous_visual_state)
-        changed = (state.previous_mode, state.previous_visual_state) != (
-            state.mode,
-            state.visual_state,
-        )
-        entering = state.mode == "takeover" and state.previous_mode != state.mode
-        if state.transition_progress < 1.0 and changed and not entering and not previous.isNull() and not state.reduced_motion:
+        switching = state.mode != state.previous_mode and "takeover" not in (state.mode, state.previous_mode)
+        if switching and state.transition_progress < 1. and not state.reduced_motion:
             progress = state.transition_progress
-            self.draw_character_sprite(
-                painter,
-                previous,
-                1.0 - progress,
-                state.phase,
-                state.breath,
-                1.0 - 0.018 * progress,
-                -2.0 * progress,
-            )
-            self.draw_character_sprite(
-                painter,
-                current,
-                progress,
-                state.phase,
-                state.breath,
-                0.972 + 0.028 * progress,
-                5.0 * (1.0 - progress),
-            )
+            for previous, opacity, scale, offset in (
+                (True, 1. - progress, 1. - .018 * progress, -2. * progress),
+                (False, progress, .972 + .028 * progress, 5. * (1. - progress)),
+            ):
+                if opacity > 0.:
+                    painter.save()
+                    painter.setOpacity(painter.opacity() * opacity)
+                    self._paint_pet(painter, state, self._sprite_target(scale, offset),
+                                    previous=previous, strength=props)
+                    painter.restore()
             return
-        self.draw_character_sprite(
-            painter,
-            current,
-            1.0,
-            0 if state.reduced_motion else state.phase,
-            0 if state.reduced_motion else state.breath,
-            1.0,
-            0.0,
-        )
+        self._paint_pet(painter, state, self._sprite_target(1., 0.), drawing=drawing, strength=props)
 
     @staticmethod
-    def draw_character_sprite(
-        painter: QPainter,
-        sprite: QImage,
-        opacity: float,
-        phase: float,
-        breath: float,
-        scale: float,
-        y_offset: float,
-    ) -> None:
-        if sprite.isNull() or opacity <= 0.0:
-            return
-        bounds = GlossaRenderer._sprite_target(breath, scale, y_offset)
-        painter.save()
-        painter.setOpacity(max(0.0, min(1.0, opacity)))
-        GlossaRenderer._breathe(painter, bounds, phase)
-        painter.drawImage(bounds, sprite)
-        painter.restore()
-
-    @staticmethod
-    def _sprite_target(breath: float, scale: float, y_offset: float) -> QRectF:
+    def _sprite_target(scale: float, y_offset: float) -> QRectF:
         size = CHARACTER_FRAME.width() * scale
-        bounds = QRectF(0, 0, size, size)
-        bounds.moveCenter(CHARACTER_FRAME.center() + QPointF(0., breath * .45 + y_offset))
+        bounds = QRectF(0., 0., size, size)
+        bounds.moveCenter(CHARACTER_FRAME.center() + QPointF(0., CHARACTER_Y_OFFSET + y_offset))
         return bounds
-
-    @staticmethod
-    def _breathe(painter: QPainter, bounds: QRectF, phase: float) -> None:
-        anchor = QPointF(bounds.center().x(), bounds.bottom() - 18)
-        painter.translate(anchor)
-        painter.rotate(math.sin(phase * 1.25) * 0.16)
-        painter.scale(
-            1.0 + math.sin(phase * 1.7) * 0.0025,
-            1.0 + math.sin(phase * 1.7) * 0.0035,
-        )
-        painter.translate(-anchor)
 
     @staticmethod
     def draw_branded_fallback(painter: QPainter, state: GlossaRenderState) -> None:
         """Remain visibly Glossa-branded if all character files are unavailable."""
 
-        center = QPointF(226.0, 324.0 + state.breath)
+        center = QPointF(226.0, 324.0 + (0. if state.reduced_motion else state.breath))
         glow = QRadialGradient(center, 176)
         glow.setColorAt(0.0, QColor(255, 222, 166, 112))
         glow.setColorAt(0.68, QColor(255, 136, 55, 42))

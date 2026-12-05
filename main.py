@@ -3513,14 +3513,15 @@ def _process_chat_active(
         return JSONResponse({"ok": False, "error": "invalid_reasoning_effort",
                              "reply": "当前模型不支持这个思考强度。"}, status_code=422)
     # Request-local budgets apply to both context fitting and provider fallback.
-    # Long code/explicit long-form delivery retains the configured output cap.
+    # Serious reasoning and long-form delivery can use the model's full output
+    # budget. An image-only math request has no prompt text to trigger long_delivery.
     request = req.message.strip()
     long_delivery = (
         delivers_generated_file(request)
         or requires_designated_file_delivery(request)
         or bool(re.search(r"长篇|完整代码|不少于|至少.{0,8}\d{4}|详细推导|\d{4,}\s*(?:字|词|tokens?)|[一二三四五六七八九十两]?[千万]字", request, re.I))
     )
-    budget_token = _OUTPUT_BUDGET.set(None if long_delivery else 8192)
+    budget_token = _OUTPUT_BUDGET.set(None if mode == "serious" or long_delivery else 8192)
     request_token = _ORIGINAL_REQUEST.set(request or None)
     _current_context().sync(list(_current_history()))
     tools = contextual_tools(request, mode=mode)

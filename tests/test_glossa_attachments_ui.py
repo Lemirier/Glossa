@@ -7,17 +7,52 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import requests
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage, QKeyEvent
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QSize, Qt, QUrl
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage, QKeyEvent, QPixmap, QScreen
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 import glossa_desktop
+from attachments import AttachmentPolicyError, ClipboardImage
+from glossa_snipper import ScreenSnipperOverlay, ScreenTile, crop_selection, image_to_clipboard
+
+
+class SnipCropTests(unittest.TestCase):
+    def test_fractional_pointer_at_last_physical_pixel_stays_on_scaled_screen(self):
+        overlay = ScreenSnipperOverlay(1, "carbon")
+        surface = Mock()
+        surface.geometry.return_value = QRect(-1920, 0, 960, 540)
+        surface.tile = ScreenTile(QRect(-1920, 0, 1920, 1080), QImage())
+        overlay.surfaces.append(surface)
+        self.assertEqual(overlay.desktop_point(QPointF(-960.5, 12.5)), QPoint(-1, 25))
+
+    def test_negative_origin_mixed_density_and_exact_pixel_selection(self):
+        left = QImage(4, 4, QImage.Format_RGB32)
+        left.fill(Qt.red)
+        right = QImage(8, 8, QImage.Format_RGB32)
+        right.fill(Qt.green)
+        right.setPixelColor(1, 3, QColor("blue"))
+        tiles = (ScreenTile(QRect(-4, -1, 4, 4), left), ScreenTile(QRect(0, -1, 4, 4), right))
+        image = crop_selection(tiles, QRect(-2, 0, 4, 2))
+        self.assertEqual(image.size(), QSize(8, 4))
+        self.assertEqual(image.pixelColor(3, 2), QColor("red"))
+        self.assertEqual(image.pixelColor(4, 1), QColor(Qt.green))
+        self.assertEqual(image.pixelColor(5, 1), QColor("blue"))
+        shot = image_to_clipboard(image, 7)
+        self.assertIsInstance(shot, ClipboardImage)
+        self.assertEqual(shot.name, "截图-7.png")
+        self.assertEqual(QImage.fromData(shot.png).convertToFormat(image.format()), image)
+        self.assertEqual(crop_selection(tiles, QRect(-10, -8, 8, 8)).size(), QSize(2, 1))
+        self.assertTrue(crop_selection(tiles, QRect(15, 10, 2, 3)).isNull())
+        with self.assertRaises(AttachmentPolicyError):
+            image_to_clipboard(QImage(), 1)
+        with patch("glossa_snipper.MAX_IMAGE_PIXELS", 3), self.assertRaises(AttachmentPolicyError):
+            crop_selection(tiles, QRect(0, 0, 4, 2))
 
 
 class FakeStreamResponse:
@@ -197,6 +232,105 @@ class GlossaAttachmentsUiTests(unittest.TestCase):
         self.assertEqual(decoded.size(), image.size())
         self.assertEqual(decoded.pixelColor(0, 0), image.pixelColor(0, 0))
         self.assertEqual(self.window.attachment_paths, [])
+
+    def test_snip_command_and_context_menu_share_memory_only_attachment_pipeline(self):
+        window = self.window
+        window.show_input()
+        self.app.processEvents()
+        original = QImage(self.app.primaryScreen().size(), QImage.Format_RGB32)
+        original.fill(QColor("#406184"))
+        original.setPixelColor(22, 18, QColor("red"))
+        with patch.object(QScreen, "grabWindow", return_value=QPixmap.fromImage(original)):
+            window.entry.setText("/snip")
+            QTest.keyClick(window.entry, Qt.Key_Return)
+            overlay = window._snipper
+            self.assertIsNotNone(overlay)
+            overlay.start()
+            surface, = overlay.surfaces
+            QTest.mousePress(surface, Qt.LeftButton, pos=QPoint(20, 15))
+            QTest.mouseMove(surface, QPoint(41, 32))
+            self.assertEqual(overlay.selection().size(), QSize(21, 17))
+            self.assertEqual(surface.grab().toImage().pixelColor(22, 18), QColor("red"))
+            QTest.mouseRelease(surface, Qt.LeftButton, pos=QPoint(41, 32))
+            self.assertIsNone(window._snipper)
+            shot, = window.attachment_paths
+            self.assertIsInstance(shot, ClipboardImage)
+            self.assertEqual(QImage.fromData(shot.png).pixelColor(2, 3), QColor("red"))
+            self.assertEqual(QImage.fromData(shot.png).size(), QSize(21, 17))
+            self.assertEqual(window.entry.text(), "")
+            window.entry.setText("保留草稿")
+            for method in ("right", "escape", "close"):
+                panel = glossa_desktop.GlossaContextPanel(window)
+                button = next(b for b in panel.findChildren(QPushButton) if b.text() == "框选截屏")
+                button.click()
+                overlay = window._snipper
+                overlay.start()
+                surface, = overlay.surfaces
+                if method == "escape":
+                    QTest.keyClick(surface, Qt.Key_Escape)
+                elif method == "right":
+                    QTest.mouseClick(surface, Qt.RightButton, pos=QPoint(10, 10))
+                else:
+                    surface.close()
+                self.assertIsNone(window._snipper)
+                self.assertEqual(window.attachment_paths, [shot])
+                self.assertEqual(window.entry.text(), "保留草稿")
+
+    def test_commands_use_mode_preset_and_existing_desktop_actions(self):
+        window = self.window
+        window.show_input()
+        self.app.processEvents()
+        def run(command):
+            window.entry.setFocus()
+            window.entry.setText(command)
+            QTest.keyClick(window.entry, Qt.Key_Return)
+            self.assertEqual(window.entry.text(), "")
+
+        settings = window.reasoning_control.settings
+        old_variant = settings.value("takeover/model_variant")
+        old_effort = settings.value("effort/takeover")
+        for key, value in (("takeover/model_variant", old_variant), ("effort/takeover", old_effort)):
+            if value is None:
+                self.addCleanup(settings.remove, key)
+            else:
+                self.addCleanup(settings.setValue, key, value)
+        with patch.object(window, "_post_mode_preference") as post:
+            for command, mode in (("/astra", "takeover"), ("/sol", "takeover"), ("/casual", "casual"),
+                                  ("/normal", "normal"), ("/serious", "serious")):
+                run(command)
+                self.assertEqual(window.mode, mode)
+                if mode == "takeover":
+                    self.assertEqual(window.reasoning_control.model_variant, command[1:])
+                post.assert_called_once_with(mode)
+                post.reset_mock()
+        for command, method in (("/reader", "open_answer_reader"), ("/new", "reset_chat"),
+                                ("/temp", "toggle_temporary_chat")):
+            with patch.object(window, method) as action:
+                run(command)
+                action.assert_called_once_with()
+        window.add_attachment_paths([str(self.first)])
+        run("/clear")
+        self.assertEqual(window.attachment_paths, [])
+        self.assertEqual(window.entry.input_history(), ())
+
+    def test_sent_history_isolated_between_temporary_and_ordinary_dialogues(self):
+        window = self.window
+        with patch.object(window, "_start_worker"):
+            window.entry.setText("普通对话")
+            window.send_message()
+            window.apply_reply(self.completed_result(request_id=window.active_request_id))
+            window._activate_temporary_ui("private-history")
+            self.assertEqual(window.entry.input_history(), ())
+            window.entry.setText("临时文字")
+            window.send_message()
+            self.assertEqual(window.entry.input_history(), ("临时文字",))
+            window.toggle_temporary_chat()
+            self.assertEqual(window.entry.input_history(), ())
+            window.apply_session_result({"_session_action": "exit", "ok": True, "temporary": False})
+            self.assertEqual(window.entry.input_history(), ("普通对话",))
+            window.update_conversation_identity({"conversation_id": "first"})
+            window.update_conversation_identity({"conversation_id": "second"})
+            self.assertEqual(window.entry.input_history(), ())
 
     def test_pasted_screenshot_stays_with_its_draft_across_cancel_and_session_switch(self):
         self.window.show_input()

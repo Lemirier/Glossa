@@ -18,14 +18,13 @@ from app_logging import configure_logging, get_logger
 from api_auth import api_headers
 from attachments import (
     MAX_ATTACHMENTS,
-    MAX_IMAGE_PIXELS,
     SUPPORTED_FILE_DIALOG_FILTER,
     AttachmentBatchError,
     AttachmentPolicyError,
     ClipboardImage,
     inspect_attachment_sources,
 )
-from PySide6.QtCore import QBuffer, QIODevice, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal, QUrl
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal, QUrl
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -59,6 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from chat_modes import MODE_LABELS, next_mode, normalize_mode
+from glossa_pet_motion import DragSway, OutputBeat, PetTimeline
 from glossa_renderer import (
     BASE_DIR,
     GlossaAssets,
@@ -70,9 +70,11 @@ from glossa_frontend import (
     at_latest, model_size_label, restore_scroll, scroll_snapshot,
 )
 from glossa_motion import DampedSpring, animations_enabled
-from glossa_effort import VARIANT_LABELS
+from glossa_effort import TAKEOVER_PRESETS, VARIANT_LABELS
 from glossa_maple import CYCLE_END
 from glossa_paint import LedgerSheetPainter
+from glossa_sound import play_sound
+from glossa_snipper import ScreenSnipperOverlay, image_to_clipboard
 from glossa_voice import ReplyVoiceButton
 from glossa_theme import (
     get_palette,
@@ -114,7 +116,9 @@ ELAPSED_STATUS_INTERVAL_MS = 250
 HEALTH_POLL_INTERVAL_MS = 60_000
 MODE_REQUEST_TIMEOUT = 8
 TAKEOVER_ENTRY_SECONDS = 1.42
+TAKEOVER_EXIT_SECONDS = 0.62
 ASTRA_RESONANCE_SECONDS = 0.52
+PET_PAT_SECONDS = 0.48
 ICON_PATH = BASE_DIR / "glossa_desktop_icon.ico"
 SPEECH_FRAME_PATH = BASE_DIR / "assets" / "glossa_speech_frame.png"
 def signal_full_shutdown() -> None:
@@ -1124,6 +1128,10 @@ class GlossaContextPanel(QWidget):
         demo_btn.clicked.connect(self._trigger(owner.play_maple_demo))
         layout.addWidget(demo_btn)
 
+        self.audio_btn = QPushButton(self.card)
+        self.audio_btn.clicked.connect(self._trigger(owner.toggle_desktop_audio))
+        layout.addWidget(self.audio_btn)
+
         focus_btn = QPushButton("历史与来源", self.card)
         focus_btn.clicked.connect(self._trigger(lambda: owner.show_focus("history")))
         layout.addWidget(focus_btn)
@@ -1151,6 +1159,10 @@ class GlossaContextPanel(QWidget):
         attach_btn = QPushButton("上传附件…", self.card)
         attach_btn.clicked.connect(self._trigger(owner.choose_attachments))
         layout.addWidget(attach_btn)
+
+        snip_btn = QPushButton("框选截屏", self.card)
+        snip_btn.clicked.connect(self._trigger(owner.start_screen_snip))
+        layout.addWidget(snip_btn)
 
         self.release_btn = QPushButton("立即释放显存", self.card)
         self.release_btn.clicked.connect(self._trigger(owner.release_vram))
@@ -1187,6 +1199,7 @@ class GlossaContextPanel(QWidget):
             status += " · Ctrl+Alt+G 被占用"
         self.status_label.setText(status)
         self.release_btn.setEnabled(not self.owner.busy)
+        self.audio_btn.setText("关闭桌面音效" if self.owner.audio_enabled else "开启桌面音效")
         self.dialog_btn.setText("展开对话框" if self.owner.ui_state == UiState.SILENT else "收起对话框")
         designated = designated_workspace_status()
         assigned = bool(designated.get("path"))
@@ -1274,6 +1287,7 @@ class GlossaWindow(QWidget):
             self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.renderer = GlossaRenderer(GlossaAssets.load(BASE_DIR))
         self.reasoning_control = ReasoningControl(self)
+        self.audio_enabled = self.reasoning_control.settings.value("audio/enabled", True, type=bool)
         self.reasoning_control.preset_changed.connect(self._preset_changed)
         self._position_reasoning_control()
         self.emotion = "idle"
@@ -1290,6 +1304,10 @@ class GlossaWindow(QWidget):
         self.visual_state = "normal"
         self.previous_visual_state = "normal"
         self.start_time = time.monotonic()
+        self.pet_clock = PetTimeline(self.visual_state, self.start_time)
+        self.previous_pet_clock = None
+        self.pet_output = OutputBeat()
+        self.previous_pet_output = 0.
         self.maple_started = -math.inf
         self.maple_quivered = -math.inf
         self.astra_resonance_started = -math.inf
@@ -1306,6 +1324,11 @@ class GlossaWindow(QWidget):
         self.dragging = False
         self.drag_offset = QPoint()
         self.last_global_pos = QPoint()
+        self._press_global = QPoint()
+        self._pressed_pet = False
+        self._drag_moved = False
+        self._drag_sway = DragSway()
+        self._pat_started = -math.inf
         self.velocity = QPointF(0, 0)
         self.ui_state = UiState.SILENT
         self.overlay_anchor = OverlayAnchor()
@@ -1368,6 +1391,7 @@ class GlossaWindow(QWidget):
         # Compatibility aliases used by older local integrations and tests.
         self.entry = self.conversation.entry
         self.entry.image_pasted.connect(self.add_pasted_image)
+        self.entry.command_requested.connect(self.execute_composer_command)
         self.attachment_btn = self.conversation.attachment_button
         self.send_btn = self.conversation.send_button
         self.attachment_bar = self.conversation.attachment_bar
@@ -1397,6 +1421,7 @@ class GlossaWindow(QWidget):
         self.source_page_cursor: str | None = None
         self.attachment_paths: list[Path | ClipboardImage] = []
         self._screenshot_number = 0
+        self._snipper: ScreenSnipperOverlay | None = None
         self.alternate_draft: dict | None = None
         self.sync_material()
         self.refresh_send_button()
@@ -1434,13 +1459,15 @@ class GlossaWindow(QWidget):
         mat = self.current_material()
         self.reasoning_control.apply_material(mat)
         if hasattr(self, "conversation"):
-            self.conversation.apply_material(mat)
+            self.conversation.apply_material(mat, mode=self.mode)
         if hasattr(self, "focus_panel"):
             self.focus_panel.apply_material(mat)
         if hasattr(self, "code_workspace"):
             self.code_workspace.apply_material(mat)
         if hasattr(self, "bubble"):
             self.bubble.set_material(mat)
+        if hasattr(self, "reader"):
+            self.reader.set_material(mat)
 
     def move_to_default_position(self):
         screen = QGuiApplication.primaryScreen()
@@ -2326,9 +2353,14 @@ class GlossaWindow(QWidget):
             raw_progress = max(0.0, (now - self.transition_started) / self.transition_duration)
         transition_progress = raw_progress * raw_progress * (3 - 2 * raw_progress)
         reduced_motion = not animations_enabled()
+        playback = self.pet_clock.sample(now)
+        previous_pet = (self.previous_pet_clock.sample(now)
+                        if raw_progress < 1. and self.previous_pet_clock is not None else None)
         resonance = 1.0
         if not reduced_motion and now < self.astra_resonance_started + ASTRA_RESONANCE_SECONDS:
             resonance = max(0.0, (now - self.astra_resonance_started) / ASTRA_RESONANCE_SECONDS)
+        pat_age = now - self._pat_started
+        sway = QPointF() if reduced_motion else self._drag_sway.value(now)
         return GlossaRenderState(
             phase=phase,
             breath=math.sin(phase * 2.0) * 1.0,
@@ -2346,6 +2378,16 @@ class GlossaWindow(QWidget):
             transition_raw_progress=raw_progress,
             astra_resonance=resonance,
             astra_xhigh=self._takeover_preset == ("astra", "xhigh"),
+            pet_stage=playback.stage,
+            pet_elapsed=playback.elapsed,
+            pet_clip=playback.clip,
+            pet_origin_elapsed=playback.origin_elapsed,
+            pet_output=self.pet_output.value(now),
+            previous_pet=previous_pet,
+            previous_pet_output=self.previous_pet_output,
+            drag_lean=sway.x(),
+            drag_vertical=sway.y(),
+            pat_progress=pat_age / PET_PAT_SECONDS if not reduced_motion and 0. <= pat_age < PET_PAT_SECONDS else 1.,
         )
 
     def paintEvent(self, event):
@@ -2360,6 +2402,12 @@ class GlossaWindow(QWidget):
         if now - self.maple_started >= CYCLE_END:
             self.maple_started = now
             self.update()
+
+    def toggle_desktop_audio(self):
+        self.audio_enabled = not self.audio_enabled
+        settings = self.reasoning_control.settings
+        settings.setValue("audio/enabled", self.audio_enabled)
+        settings.sync()
 
     def _on_maple(self, position: QPointF) -> bool:
         return self.renderer.mode_hit_area.contains(position)
@@ -2392,12 +2440,17 @@ class GlossaWindow(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            now = time.monotonic()
+            self._pat_started = -math.inf
+            self._pressed_pet = False
+            self._drag_moved = False
             if self._on_maple(event.position()):
                 # The mode button used to return before clearing drag inertia.
                 # After a previous fling, Glossa therefore kept moving while
                 # the user tried to reach her, which felt like cursor repulsion.
                 self.dragging = False
                 self.velocity = QPointF(0, 0)
+                self._drag_sway.release(now)
                 self.toggle_serious_mode()
                 event.accept()
                 return
@@ -2405,6 +2458,10 @@ class GlossaWindow(QWidget):
             self.velocity = QPointF(0, 0)
             self.drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self.last_global_pos = event.globalPosition().toPoint()
+            self._press_global = self.last_global_pos
+            state = self._render_state(now)
+            self._pressed_pet = not state.reduced_motion and self.renderer.pet_hit_test(event.position(), state)
+            self._drag_sway.begin(now)
             self.setCursor(QCursor(Qt.ClosedHandCursor))
             event.accept()
 
@@ -2420,15 +2477,23 @@ class GlossaWindow(QWidget):
             # Mouse release can be lost when another top-level overlay gains
             # focus. Never let later no-button moves keep towing the window.
             self.dragging = False
+            self._pressed_pet = False
+            self._drag_sway.release(time.monotonic())
             self.velocity = QPointF(0, 0)
             self.keep_role_on_available_screen()
             self.reposition_overlays(recompute_side=True)
 
         if self.dragging and left_button_held:
             global_pos = event.globalPosition().toPoint()
+            if not self._drag_moved:
+                if (global_pos - self._press_global).manhattanLength() < QApplication.startDragDistance():
+                    event.accept()
+                    return
+                self._drag_moved = True
             self.move(global_pos - self.drag_offset)
             delta = global_pos - self.last_global_pos
             self.velocity = QPointF(delta.x(), delta.y())
+            self._drag_sway.move(delta, time.monotonic())
             if abs(delta.x()) > 1:
                 self.bubble.impulse_pendulum(-delta.x() * 3.5)
             self.last_global_pos = global_pos
@@ -2440,6 +2505,15 @@ class GlossaWindow(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
+            now = time.monotonic()
+            distance = (event.globalPosition().toPoint() - self._press_global).manhattanLength()
+            if (self.dragging and self._pressed_pet and not self._drag_moved
+                    and distance < QApplication.startDragDistance()
+                    and self.renderer.pet_hit_test(event.position(), self._render_state(now))):
+                # The frame clock starts the gesture once Qt's double-click window closes.
+                self._pat_started = now + QApplication.doubleClickInterval() / 1000.
+            self._pressed_pet = False
+            self._drag_sway.release(now)
             self.dragging = False
             # Stop exactly where the user releases Glossa.  Carrying the last
             # drag delta into tick() makes the window keep sliding away from
@@ -2465,6 +2539,8 @@ class GlossaWindow(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._pressed_pet = False
+            self._pat_started = -math.inf
             if self._on_maple(event.position()):
                 event.accept()
                 return
@@ -2492,6 +2568,7 @@ class GlossaWindow(QWidget):
             event.accept()
             return
         self.shutting_down = True
+        self._cancel_screen_snip()
         self.bubble.voice_button.stop(wait=True)
         if self.temporary_mode:
             self._chat_generation += 1
@@ -2657,15 +2734,42 @@ class GlossaWindow(QWidget):
         self.update()
 
     def toggle_serious_mode(self):
-        if self.session_switching:
+        self._select_chat_mode(next_mode(self.mode))
+
+    def _select_chat_mode(self, target_mode: str, variant: str | None = None):
+        if self.session_switching or (target_mode == self.mode and variant == self.reasoning_control.model_variant):
             return
-        target_mode = next_mode(self.mode)
-        self.set_mode_visual(target_mode)
+        if target_mode != self.mode:
+            self.set_mode_visual(target_mode)
+            play_sound("sovereign_enter" if target_mode == "takeover" else "maple_switch", enabled=self.audio_enabled)
+            self.maple_quivered = time.monotonic()
+        if variant and variant != self.reasoning_control.model_variant:
+            # The slider persists the choice and submits the final preset once.
+            index = TAKEOVER_PRESETS.index((variant, self.reasoning_control.effort))
+            self.reasoning_control.slider.setValue(index)
+            return
         self.current_model_name = self._selected_takeover_model() if target_mode == "takeover" else self.mode_models.get(target_mode, "")
-        self.maple_quivered = time.monotonic()
         self.update_mode_tooltip()
         if not self.mode_switching:
             self._post_mode_preference(target_mode)
+
+    def execute_composer_command(self, command: str):
+        if self.session_switching:
+            return
+        if command in ("/astra", "/sol"):
+            self._select_chat_mode("takeover", command[1:])
+        elif command in ("/casual", "/normal", "/serious"):
+            self._select_chat_mode(command[1:])
+        elif command == "/temp":
+            self.toggle_temporary_chat()
+        elif command == "/new":
+            self.reset_chat()
+        elif command == "/reader":
+            self.open_answer_reader()
+        elif command == "/snip":
+            self.start_screen_snip()
+        elif command == "/clear":
+            self._load_composer_draft({})
 
     def _selected_takeover_model(self):
         variant = self.reasoning_control.model_variant
@@ -2683,6 +2787,8 @@ class GlossaWindow(QWidget):
         variant, effort = self.reasoning_control.model_variant, self.reasoning_control.effort
         previous = self._takeover_preset
         self._takeover_preset = (variant, effort)
+        if previous and previous[0] != "astra" and variant == "astra":
+            play_sound("astra_resonance", enabled=self.audio_enabled)
         if variant != "astra":
             self.astra_resonance_started = -math.inf
         elif (previous and previous != self._takeover_preset
@@ -2863,15 +2969,43 @@ class GlossaWindow(QWidget):
         if len(self.attachment_paths) >= MAX_ATTACHMENTS:
             self.show_attachment_error(AttachmentPolicyError("too_many_attachments", name="截图"))
             return
-        if image.width() * image.height() > MAX_IMAGE_PIXELS:
-            self.show_attachment_error(AttachmentPolicyError("image_too_large", name="截图"))
+        try:
+            shot = image_to_clipboard(image, self._screenshot_number + 1)
+        except AttachmentPolicyError as error:
+            self.show_attachment_error(error)
             return
-        buffer = QBuffer()
-        if image.isNull() or not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, "PNG"):
-            self.show_attachment_error(AttachmentPolicyError("read_failed", name="截图"))
+        self.add_clipboard_image(shot)
+
+    def add_clipboard_image(self, shot: ClipboardImage):
+        if self.session_switching or self.shutting_down:
             return
         self._screenshot_number += 1
-        self.add_attachment_paths([ClipboardImage(self._screenshot_number, bytes(buffer.data()))])
+        if shot.number != self._screenshot_number:
+            shot = ClipboardImage(self._screenshot_number, shot.png)
+        self.add_attachment_paths([shot])
+
+    def start_screen_snip(self):
+        if self.shutting_down or self.session_switching or self._snipper is not None:
+            return
+        if len(self.attachment_paths) >= MAX_ATTACHMENTS:
+            self.show_attachment_error(AttachmentPolicyError("too_many_attachments", name="截图"))
+            return
+        overlay = ScreenSnipperOverlay(self._screenshot_number + 1, self.current_material(), self)
+        self._snipper = overlay
+        overlay.captured.connect(self.add_clipboard_image)
+        overlay.failed.connect(self.show_attachment_error)
+        overlay.finished.connect(self._snip_finished)
+        # Allow the command/menu surface to leave the desktop before freezing it.
+        QTimer.singleShot(80, overlay, overlay.start)
+
+    def _snip_finished(self):
+        if self._snipper is not None:
+            self._snipper.deleteLater()
+            self._snipper = None
+
+    def _cancel_screen_snip(self):
+        if self._snipper is not None:
+            self._snipper.cancel()
 
     def show_attachment_error(self, error: AttachmentPolicyError):
         if self.busy:
@@ -3023,6 +3157,8 @@ class GlossaWindow(QWidget):
         self._start_worker(worker, name="glossa-session-change")
 
     def _clear_temporary_ui(self):
+        self._cancel_screen_snip()
+        self.entry.replace_input_history()
         self.reader.clear_turn()
         self.turn = DesktopTurn()
         self.reply_history = ReplyHistory()
@@ -3053,6 +3189,7 @@ class GlossaWindow(QWidget):
                 "turn_store": self.turn_store, "bubble": self.bubble_text,
                 "reply_history": self.reply_history,
                 "draft": self.entry.text(), "attachments": list(self.attachment_paths),
+                "input_history": self.entry.input_history(),
                 "alternate_draft": self.alternate_draft,
                 "last_reply": self.last_reply_data, "evidence": self.last_turn_evidence,
                 "unread": self.unread_message, "mode": self.mode, "model": self.current_model_name,
@@ -3093,6 +3230,7 @@ class GlossaWindow(QWidget):
         for name in ("memory", "core_memory"):
             self.focus_panel.pages[name].setEnabled(True)
         self.entry.setText(str(normal.get("draft") or ""))
+        self.entry.replace_input_history(normal.get("input_history", ()))
         self.attachment_paths = list(normal.get("attachments") or [])
         self._set_alternate_draft(normal.get("alternate_draft"))
         self.refresh_attachment_bar()
@@ -3161,6 +3299,8 @@ class GlossaWindow(QWidget):
             self.active_conversation_id = str(cid)
             self.active_conversation_title = str(data.get("conversation_title") or self.active_conversation_title or "未命名对话")
             if switched:
+                self._cancel_screen_snip()
+                self.entry.replace_input_history()
                 self._set_alternate_draft(None)
                 self.reader.clear_turn()
                 self.reply_history = ReplyHistory()
@@ -3199,6 +3339,8 @@ class GlossaWindow(QWidget):
                 for item in selected_paths
             ]
 
+        if not payload.get("reset"):
+            self.entry.record_sent_text(original)
         self.send_payload(payload, draft=self._take_composer_draft())
 
     def _composer_draft(self) -> dict:
@@ -3444,6 +3586,7 @@ class GlossaWindow(QWidget):
         if self.turn.stop_pending and event_type == "status" and not str(event.get("phase")).startswith("cancel"):
             return
         if event_type == "reset":
+            self.pet_output.set(0., time.monotonic())
             self.stream_partial_text = ""
             self.set_bubble("")
             if not self.turn.stop_pending:
@@ -3454,6 +3597,7 @@ class GlossaWindow(QWidget):
             delta = str(event.get("delta") or "")
             if not delta:
                 return
+            self.pet_output.set(1., time.monotonic())
             if not self.turn.stop_pending:
                 self.turn.stage = ""
                 self.conversation.status_strip.set_stage("")
@@ -3659,6 +3803,8 @@ class GlossaWindow(QWidget):
         restored_draft = self.turn.finish(data, delivery)
         reply = self.turn.body
         new_conversation = bool(data.get("ok") and data.get("new_conversation"))
+        if data.get("ok") and (new_conversation or reset_requested):
+            self.entry.replace_input_history()
         if new_conversation:
             self.update_conversation_identity(data, receiving_reply=True)
             self.code_workspace.clear_content()
@@ -3678,13 +3824,13 @@ class GlossaWindow(QWidget):
         self.conversation.set_busy(False)
         self.conversation.status_strip.set_pause_pending(False)
         self.conversation.status_strip.set_evidence(evidence)
-        self.conversation.status_strip.set_mode_model(mode, used_model)
+        self.conversation.status_strip.set_mode_model(mode, used_model, display_mode=self.mode)
         latency_seconds = max(0, int(data.get("latency_ms") or 0)) / 1000
-        self.conversation.status_strip.finish_timing(
-            round(latency_seconds),
-            completed=bool(data.get("ok")) and delivery == "completed" and not error
-                      and not reset_requested and not new_conversation,
-        )
+        completed = (bool(data.get("ok")) and delivery == "completed" and not error
+                     and not reset_requested and not new_conversation)
+        self.conversation.status_strip.finish_timing(round(latency_seconds), completed=completed)
+        if completed and data.get("reply"):
+            play_sound("reply_done", enabled=self.audio_enabled)
         self.set_bubble(reply, follow_tail=bool(request_id and data.get("ok") and not reset_requested and not new_conversation))
         if cancelled:
             self.conversation.status_strip.set_stage("已停止生成 · 本轮未写入记忆")
@@ -3757,7 +3903,13 @@ class GlossaWindow(QWidget):
             self.sync_material()
             return
         self.previous_mode = self.mode
+        self._pat_started = -math.inf
+        self._pressed_pet = False
         self.previous_visual_state = self.visual_state
+        now = time.monotonic()
+        self.previous_pet_clock = self.pet_clock
+        self.previous_pet_output = self.pet_output.value(now)
+        self.pet_clock = PetTimeline(self.visual_state, now)
         self.mode = normalized
         self.reasoning_control.set_mode(normalized)
         # set_mode restores the saved selection with its signals blocked.
@@ -3779,8 +3931,8 @@ class GlossaWindow(QWidget):
         if normalized == "takeover":
             self.transition_duration = TAKEOVER_ENTRY_SECONDS
         elif self.previous_mode == "takeover":
-            self.transition_duration = 0.42
-        self.transition_started = time.monotonic()
+            self.transition_duration = TAKEOVER_EXIT_SECONDS
+        self.transition_started = now
         self.sync_material()
         self.update()
 
@@ -3788,17 +3940,13 @@ class GlossaWindow(QWidget):
         if state == self.visual_state:
             return
         now = time.monotonic()
-        # A reply can start or finish mid-entrance. Reveal the new pose while
-        # keeping the original outgoing sprite and the gate's continuous clock.
-        takeover_transition = (
-            self.previous_mode != self.mode and "takeover" in (self.previous_mode, self.mode)
-            and now < self.transition_started + self.transition_duration
-        )
-        if not takeover_transition:
+        # Request gestures and mode entrances have independent playheads.
+        if now >= self.transition_started + self.transition_duration:
             self.previous_mode = self.mode
             self.previous_visual_state = self.visual_state
-            self.transition_duration = 0.32
-            self.transition_started = now
+        self.pet_clock.request(state, now, self.mode, self.renderer.pet.duration,
+                               reduced_motion=not animations_enabled())
+        self.pet_output.set(0., now)
         self.visual_state = state
         self.update()
 

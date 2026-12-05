@@ -20,6 +20,7 @@ Images are named by ``data:`` URIs, so the same document can be exported with
 from __future__ import annotations
 
 import base64
+import keyword
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -91,6 +92,15 @@ PROSE_FAMILIES = [
 
 
 @dataclass(frozen=True)
+class SyntaxPalette:
+    keyword: str
+    function: str
+    string: str
+    number: str
+    comment: str
+
+
+@dataclass(frozen=True)
 class RichTextStyle:
     """How one surface wants rich text to look."""
 
@@ -103,6 +113,8 @@ class RichTextStyle:
     max_image_width: float = 380.0
     font_family: str = "Palatino Linotype"
     font_families: tuple[str, ...] = tuple(PROSE_FAMILIES)
+    syntax: SyntaxPalette | None = None
+    ink_muted: str | None = None
 
 
 @dataclass
@@ -126,6 +138,9 @@ class CodeCopyLinks:
         self.marker = "GlossaCopy" + uuid4().hex + "X"
         self.prefix = "glossa-copy:/" + self.marker + "/"
         self.blocks: list[str] = []
+        self.feedback: dict[int, object] = {}
+        self.headers: dict[int, int] = {}
+        self.icon_color = ""
 
     def activate(self, link: str | QUrl) -> bool:
         href = link.toString() if isinstance(link, QUrl) else link
@@ -149,7 +164,7 @@ def looks_rich(text: str) -> bool:
 # Source preparation: protect code, lift formulas out, keep line breaks.
 
 
-def _protect_code(text: str, stash: list[str], code: list[str], marker: str = "") -> str:
+def _protect_code(text: str, stash: list[str], code: list[str], marker: str = "", *, named_only=False) -> str:
     lines = text.split("\n")
     out: list[str] = []
     next_line = 0
@@ -168,13 +183,13 @@ def _protect_code(text: str, stash: list[str], code: list[str], marker: str = ""
             line_count = contents.count("\n") + int(bool(contents) and not contents.endswith("\n"))
             if end - start == line_count + 2:
                 contents = contents.removesuffix("\n")
-            if marker:
+            if marker and (token.info.strip() or not named_only):
                 prefix = block[0][:block[0].index(token.markup)]
                 continuation = re.sub(r"[^>\s]", " ", prefix)
                 block.insert(1, continuation + marker + str(len(code)))
         else:
             contents = contents.removesuffix("\n")
-            if marker:
+            if marker and not named_only:
                 # Keep a list bullet on the header and indent its continuation.
                 first = contents.partition("\n")[0]
                 if first and block[0].endswith(first):
@@ -274,12 +289,12 @@ def _restore_code(text: str, stash: list[str]) -> str:
     return _TOKEN.sub(restore, text)
 
 
-def prepare(text: str, *, code_marker: str = "") -> _Prepared:
+def prepare(text: str, *, code_marker: str = "", named_only=False) -> _Prepared:
     stash: list[str] = []
     spans: list[_MathSpan] = []
     code: list[str] = []
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    working = _protect_code(normalized, stash, code, code_marker)
+    working = _protect_code(normalized, stash, code, code_marker, named_only=named_only)
     working = _lift_math(working, spans)
     working = _separate_tables(working)
     working = _hard_breaks(working)
@@ -519,8 +534,151 @@ def _is_code_block(block: QTextBlock) -> bool:
     ) or fmt.nonBreakableLines()
 
 
+_DIALECTS = {
+    alias: family for family, aliases in {
+        "python": "python py", "js": "javascript js ts typescript", "json": "json",
+        "sh": "bash sh shell", "ps1": "powershell ps1", "c": "c cpp", "rust": "rust",
+        "go": "go", "sql": "sql", "html": "html xml", "css": "css", "yaml": "yaml yml",
+    }.items() for alias in aliases.split()
+}
+_KEYWORDS = {
+    family: frozenset(words.split()) for family, words in {
+        "python": " ".join(keyword.kwlist + keyword.softkwlist),
+        "js": "as async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function if implements import in instanceof interface let new null of private protected public readonly return static super switch this throw true try type typeof undefined var void while yield string number boolean",
+        "json": "true false null",
+        "sh": "if then else elif fi for in do done while until case esac function select time local export readonly return break continue",
+        "ps1": "begin break catch class continue do else elseif end enum exit filter finally for foreach function if in param process return switch throw trap try until using while",
+        "c": "auto bool break case catch char class const constexpr continue default delete do double else enum extern false float for goto if include inline int long namespace new nullptr private protected public return short signed sizeof static struct switch template this throw true try typedef typename union unsigned using virtual void volatile while",
+        "rust": "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return Self self static struct super trait true type unsafe use where while",
+        "go": "break case chan const continue default defer else fallthrough false for func go goto if import interface map nil package range return select struct switch true type var",
+        "sql": "add all alter and as asc begin between by case commit create cross delete desc distinct drop else end exists false from full group having in inner insert into is join left like limit not null offset on or order outer over primary right select set table then true union unique update values when where with",
+        "html": "", "css": "important inherit initial unset none", "yaml": "true false null yes no",
+    }.items()
+}
+_DECLARATIONS = {"class", "def", "enum", "fn", "func", "function", "interface", "struct", "trait", "type"}
+_SHELL_BUILTINS = {"alias", "cd", "echo", "printf", "read", "set", "source", "test", "unset"}
+_CALL = re.compile(r"\s*\(")
+_KEY = re.compile(r"\s*:")
+_ATTRIBUTE = re.compile(r"\s*=")
+# Each entry carries the closing delimiter and the colour to use across lines.
+_DELIMITERS = {
+    "/*": ("*/", "comment"), "<!--": ("-->", "comment"), "<#": ("#>", "comment"),
+    "'''": ("'''", "string"), '"""': ('"""', "string"), "`": ("`", "string"),
+}
+
+
+@lru_cache(maxsize=len(_KEYWORDS))
+def _lexer(family: str) -> re.Pattern:
+    rules = {}
+    starts = {
+        "python": ["'''", '"""'], "js": ["/*", "`"], "c": ["/*"], "rust": ["/*"],
+        "go": ["/*", "`"], "css": ["/*"], "sql": ["/*"], "ps1": ["<#"], "html": ["<!--"],
+    }.get(family, ())
+    if starts:
+        rules["multi"] = "|".join(map(re.escape, starts))
+    if family in {"python", "sh", "ps1", "yaml"}:
+        rules["comment"] = r"\#.*"
+    elif family in {"js", "c", "rust", "go"}:
+        rules["comment"] = r"//.*"
+    elif family == "sql":
+        rules["comment"] = r"--.*"
+    if family == "html":
+        rules["tag"] = r"</?[\w:.-]+|<![\w-]+"
+    if family == "css":
+        rules["hex"] = r"#[0-9a-fA-F]{3,8}\b"
+        rules["selector"] = r"[@.#][a-zA-Z_-][\w-]*"
+    rules["string"] = r'''"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?'''
+    if family == "rust":  # A lifetime such as 'a is not a character literal.
+        rules["string"] = r'''"(?:\\.|[^"\\])*"?''' + r"|'(?:\\.|[^'\\])'"
+    rules["number"] = r"(?<!\w)(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    rules["word"] = r"[^\W\d][\w-]*" if family in {"css", "yaml", "ps1", "html"} else r"[^\W\d]\w*"
+    return re.compile("|".join(f"(?P<{name}>{pattern})" for name, pattern in rules.items()))
+
+
+def _lex_line(family: str, line: str, pending: str):
+    """Return non-overlapping character ranges and the delimiter carried to the next line."""
+    runs = []
+    pos = 0
+    previous_end, previous_word = -1, ""
+    scanner = _lexer(family)
+    while pos < len(line):
+        if pending:
+            start, kind = pos, "multi"
+        else:
+            match = scanner.search(line, pos)
+            if not match:
+                break
+            start, pos = match.span()
+            kind, word = match.lastgroup, match.group()
+            if kind == "multi":
+                pending = word
+            elif kind == "word":
+                name = word.lower() if family in {"sql", "ps1", "yaml"} else word
+                declaration = previous_word in _DECLARATIONS and line[previous_end:start].isspace()
+                previous_end, previous_word = pos, name
+                if name in _KEYWORDS[family]:
+                    kind = "keyword"
+                elif (declaration or _CALL.match(line, pos)
+                      or family in {"css", "yaml"} and _KEY.match(line, pos)
+                      or family == "html" and _ATTRIBUTE.match(line, pos)
+                      or family == "sh" and name in _SHELL_BUILTINS
+                      or family == "ps1" and "-" in name):
+                    kind = "function"
+                else:
+                    continue
+            elif kind == "string" and family in {"json", "yaml"} and _KEY.match(line, pos):
+                kind = "function"
+            elif kind in {"tag", "selector"}:
+                kind = "keyword"
+            elif kind == "hex":
+                kind = "number"
+        if kind == "multi":
+            end, kind = _DELIMITERS[pending]
+            close = line.find(end, pos)
+            if kind == "string":
+                # An escaped delimiter inside a template or triple-quoted string stays literal.
+                while close >= 0:
+                    back = close
+                    while back > 0 and line[back - 1] == "\\":
+                        back -= 1
+                    if (close - back) % 2 == 0:
+                        break
+                    close = line.find(end, close + 1)
+            if close < 0:
+                runs.append((start, len(line), kind))
+                break
+            pos = close + len(end)
+            pending = ""
+        runs.append((start, pos, kind))
+    return tuple(runs), pending
+
+
+# During streaming only the unfinished line usually changes. Cache by line and
+# incoming lexical state, independently of material, font size and document.
+_cached_lex_line = lru_cache(maxsize=1024)(_lex_line)
+
+
+def _highlight_line(block, family, pending, formats):
+    line = block.text()
+    lexer = _cached_lex_line if len(line) <= 4096 else _lex_line
+    runs, pending = lexer(family, line, pending)
+    cursor = QTextCursor(block)
+    position = block.position()
+    # Qt cursor offsets count UTF-16 code units. Most lines need no conversion.
+    offsets = None
+    if len(line) != block.length() - 1:
+        offsets = [0]
+        for char in line:
+            offsets.append(offsets[-1] + (2 if ord(char) > 0xffff else 1))
+    for start, end, kind in runs:
+        cursor.setPosition(position + (offsets[start] if offsets else start))
+        cursor.setPosition(position + (offsets[end] if offsets else end), QTextCursor.KeepAnchor)
+        cursor.mergeCharFormat(formats[kind])
+    return pending
+
+
 @lru_cache(maxsize=12)
-def copy_icon(color: str) -> QImage:
+def copy_icon(color: str, copied: bool = False) -> QImage:
     """Two sheets, with padding for a 24-pixel click target at any display scale."""
     image = QImage(72, 72, QImage.Format_ARGB32_Premultiplied)
     image.fill(Qt.transparent)
@@ -528,35 +686,61 @@ def copy_icon(color: str) -> QImage:
     painter.scale(3, 3)
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(QPen(QColor(color), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.drawLine(6, 14, 6, 5)
-    painter.drawLine(6, 5, 14, 5)
-    painter.drawRoundedRect(QRectF(9, 8, 10, 12), 1.5, 1.5)
+    if copied:
+        painter.drawLine(5, 12, 10, 17)
+        painter.drawLine(10, 17, 19, 6)
+    else:
+        painter.drawLine(6, 14, 6, 5)
+        painter.drawLine(6, 5, 14, 5)
+        painter.drawRoundedRect(QRectF(9, 8, 10, 12), 1.5, 1.5)
     painter.end()
     return image
 
 
 @lru_cache(maxsize=12)
-def _copy_icon_uri(color: str) -> str:
-    return _png_uri(copy_icon(color))
+def _copy_icon_uri(color: str, copied: bool = False) -> str:
+    return _png_uri(copy_icon(color, copied))
 
 
-def _add_copy_icons(document: QTextDocument, links: CodeCopyLinks, source_blocks: list[str], style: RichTextStyle) -> None:
+def _decorate_code(document: QTextDocument, marker: str, source_blocks: list[str], style: RichTextStyle,
+                   links: CodeCopyLinks | None) -> None:
     # Markers identify adjacent blocks, including two with the same language.
     # Keep source text separately because the Qt importer expands literal tabs.
     headers = []
-    links.blocks = source_blocks
-    for block in _iter_blocks(document):
-        marker = block.text().strip()
-        if not marker.startswith(links.marker):
-            continue
-        index = marker[len(links.marker):]
-        if index.isascii() and index.isdigit() and len(index) < 10 and int(index) < len(source_blocks):
-            headers.append((block, int(index)))
-    if not headers:
+    if links:
+        for index in list(links.feedback):
+            if (index >= len(links.blocks) or index >= len(source_blocks)
+                    or not source_blocks[index].startswith(links.blocks[index])):
+                del links.feedback[index]
+        links.blocks = source_blocks
+        links.headers.clear()
+        links.icon_color = style.accent
+    if not source_blocks:
         return
-    uri = _copy_icon_uri(style.accent)
-    document.addResource(QTextDocument.ImageResource, QUrl(uri), copy_icon(style.accent))
-    for block, index in reversed(headers):
+    formats = {}
+    if style.syntax:
+        for kind in ("keyword", "function", "string", "number", "comment"):
+            char_format = QTextCharFormat()
+            char_format.setForeground(QColor(getattr(style.syntax, kind)))
+            formats[kind] = char_format
+    pending = ""
+    previous_family = ""
+    for block in _iter_blocks(document):
+        language = block.blockFormat().stringProperty(QTextFormat.Property.BlockCodeLanguage).lower()
+        family = _DIALECTS.get(language, "")
+        if family != previous_family:
+            pending = ""
+        previous_family = family
+        text = block.text().strip()
+        if text.startswith(marker):
+            index = text[len(marker):]
+            if index.isascii() and index.isdigit() and len(index) < 10 and int(index) < len(source_blocks):
+                headers.append((block, int(index), language[:40]))
+                pending = ""
+                continue
+        if family and formats:
+            pending = _highlight_line(block, family, pending, formats)
+    for block, index, language in reversed(headers):
         cursor = QTextCursor(block)
         cursor.setPosition(block.position() + block.length() - 1, QTextCursor.KeepAnchor)
         cursor.removeSelectedText()
@@ -566,16 +750,60 @@ def _add_copy_icons(document: QTextDocument, links: CodeCopyLinks, source_blocks
         fmt.setBottomMargin(0)
         fmt.setTopMargin(3)
         cursor.setBlockFormat(fmt)
+        href = links.prefix + str(index) if links and source_blocks[index] else ""
+        if language:
+            label = QTextCharFormat()
+            label.setFontFamilies(CODE_FAMILIES)
+            _set_pixel_size(label, max(10, style.pixel_size - 4))
+            label.setForeground(QColor(style.ink_muted or style.color))
+            if href:
+                label.setAnchor(True)
+                label.setAnchorHref(href)
+                label.setFontUnderline(False)
+                label.setToolTip("复制整段代码")
+            cursor.insertText(language + ("\u00a0" if links else ""), label)
+        if not links:
+            continue
+        links.headers[index] = block.blockNumber()
+        copied = index in links.feedback
+        uri = _copy_icon_uri(style.accent, copied)
+        document.addResource(QTextDocument.ImageResource, QUrl(uri), copy_icon(style.accent, copied))
         icon = QTextImageFormat()
         icon.setName(uri)
         icon.setWidth(24)
         icon.setHeight(24)
-        icon.setProperty(QTextFormat.ImageAltText, "复制整段代码")
-        if source_blocks[index]:
+        icon.setProperty(QTextFormat.ImageAltText, "✓" if copied else "复制整段代码")
+        if href:
             icon.setToolTip("复制整段代码")
             icon.setAnchor(True)
-            icon.setAnchorHref(links.prefix + str(index))
+            icon.setAnchorHref(href)
         cursor.insertImage(icon)
+
+
+def update_copy_icon(document: QTextDocument, links: CodeCopyLinks, index: int) -> None:
+    """Swap just this image, preserving selection, scroll position and ongoing fades."""
+    if index not in links.headers:
+        return
+    block = document.findBlockByNumber(links.headers[index])
+    if not block.isValid():
+        return
+    it = block.begin()
+    while not it.atEnd():
+        fragment = it.fragment()
+        it += 1
+        fmt = fragment.charFormat()
+        if fmt.isImageFormat() and fmt.anchorHref() == links.prefix + str(index):
+            copied = index in links.feedback
+            uri = _copy_icon_uri(links.icon_color, copied)
+            document.addResource(QTextDocument.ImageResource, QUrl(uri), copy_icon(links.icon_color, copied))
+            icon = fmt.toImageFormat()
+            icon.setName(uri)
+            icon.setProperty(QTextFormat.ImageAltText, "✓" if copied else "复制整段代码")
+            cursor = QTextCursor(document)
+            cursor.setPosition(fragment.position())
+            cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.KeepAnchor)
+            cursor.setCharFormat(icon)
+            return
 
 
 def _insert_formula(
@@ -640,7 +868,8 @@ _PLACED_CACHE: "OrderedDict[tuple, tuple[QImage, str, float, float]]" = OrderedD
 
 
 def clear_render_caches() -> None:
-    """Remove private formula text and rendered images on session exit."""
+    """Remove private code, formula text and rendered images on session exit."""
+    _cached_lex_line.cache_clear()
     _IMAGE_CACHE.clear()
     _PLACED_CACHE.clear()
 
@@ -835,9 +1064,12 @@ def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, sca
     if not looks_rich(text):
         if copy_links is not None:
             copy_links.blocks.clear()
+            copy_links.headers.clear()
+            copy_links.feedback.clear()
         document.setPlainText(text)
         return False
-    prepared = prepare(text, code_marker=copy_links.marker if copy_links else "")
+    marker = copy_links.marker if copy_links else "GlossaCode" + uuid4().hex + "X"
+    prepared = prepare(text, code_marker=marker, named_only=copy_links is None)
     features = (
         QTextDocument.MarkdownFeature.MarkdownDialectGitHub
         | QTextDocument.MarkdownFeature.MarkdownNoHTML
@@ -845,9 +1077,14 @@ def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, sca
     document.setIndentWidth(max(14, style.pixel_size + 4))
     document.setMarkdown(prepared.markdown, features)
     display_blocks = _replace_math(document, prepared, style, max(RASTER_SCALE_MIN, scale))
-    _style_document(document, style, display_blocks)
-    if copy_links is not None:
-        _add_copy_icons(document, copy_links, prepared.code, style)
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    try:
+        _style_document(document, style, display_blocks)
+        if prepared.code or copy_links:
+            _decorate_code(document, marker, prepared.code, style, copy_links)
+    finally:
+        cursor.endEditBlock()
     return True
 
 

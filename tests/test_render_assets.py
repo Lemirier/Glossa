@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -9,13 +10,17 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 import glossa_desktop
+import glossa_pet_motion as pet_motion
+from glossa_pet_motion import PetClips
 from glossa_renderer import (
+    CHARACTER_FRAME,
     CHARACTER_SPRITE_FILES,
+    CHARACTER_Y_OFFSET,
     GLOSSA_ASSET_DIR,
     GLOSSA_SPEECH_BUBBLE_PATH,
     GlossaAssets,
@@ -171,6 +176,112 @@ class RenderAssetTests(unittest.TestCase):
             with self.subTest(t=t):
                 self.assertEqual(self.render_sovereign_layers(renderer, t=t), blank)
 
+    def test_act_two_has_brighter_hairline_edges_on_a_dark_desktop(self):
+        from glossa_sovereign_fx import _draw_gate_cavity, _front_slash
+
+        geometry = GlossaRenderer(self.assets).sovereign.geometry
+        # Measure only the upper blade and paired rims, clear of the central
+        # star and the crown. Pre-refinement integrated luma: 26570 and 83998.
+        for paint, t, original in ((_front_slash, .262, 26570), (_draw_gate_cavity, .36, 83998)):
+            with self.subTest(paint=paint.__name__):
+                image = QImage(520, 660, QImage.Format_ARGB32_Premultiplied)
+                image.fill(QColor("#10141f"))
+                with QPainter(image) as painter:
+                    painter.setRenderHint(QPainter.Antialiasing)
+                    paint(painter, geometry, t)
+                light = 0.
+                red_pixels = 0
+                for y in range(208, 336):
+                    for x in range(80, 380):
+                        c = image.pixelColor(x, y)
+                        light += (.2126 * max(0, c.red() - 16) + .7152 * max(0, c.green() - 20)
+                                  + .0722 * max(0, c.blue() - 31))
+                        red_pixels += c.red() > max(90, 2 * c.green())
+                self.assertGreater(light / original, 1.29)
+                self.assertLess(light / original, 1.36)
+                self.assertLess(red_pixels, .01 * 128 * 300)
+
+    def test_frost_folds_in_and_warm_ripples_follow_the_local_form(self):
+        renderer = GlossaRenderer(self.assets)
+        blank = QImage(520, 660, QImage.Format_ARGB32_Premultiplied)
+        blank.fill(0)
+
+        def layer(t, front):
+            frame = blank.copy()
+            with QPainter(frame) as painter:
+                renderer.sovereign.paint_departure(painter, t, foreground=front)
+            return frame
+
+        from glossa_sovereign_fx import _front_feather
+        with patch("glossa_sovereign_fx._front_feather", wraps=_front_feather) as feathers:
+            cold = layer(.16, True)
+        self.assertEqual(feathers.call_count, 9)
+        self.assert_transparent_edges(cold)
+        self.assertNotEqual(cold, blank)
+        self.assertEqual(cold, layer(.16, True))
+        contracted = layer(.34, True)
+        self.assertEqual(contracted.copy(0, 0, 520, 350), blank.copy(0, 0, 520, 350))
+        self.assertNotEqual(cold.copy(0, 0, 520, 350), blank.copy(0, 0, 520, 350))
+        self.assertNotEqual(contracted, blank)
+        self.assertEqual(layer(0., True), blank)
+        self.assertEqual(layer(.46, True), blank)
+        self.assertEqual(layer(.34, False), blank)
+        warm = layer(.64, False)
+        self.assertNotEqual(warm, blank)
+        self.assert_transparent_edges(warm)
+        self.assertTrue(any(
+            c.alpha() > 50 and c.red() > c.green() > c.blue()
+            for y in range(420, 570)
+            for x in range(200, 455)
+            for c in (warm.pixelColor(x, y),)
+        ))
+        self.assertEqual(layer(1., False), blank)
+
+    def test_departure_exact_endpoints_local_forms_and_reduced_motion(self):
+        renderer = GlossaRenderer(self.assets)
+        prior = GlossaRenderState(mode="takeover", previous_mode="takeover", phase=.7)
+        for target in ("casual", "normal", "serious"):
+            with self.subTest(target=target):
+                state = replace(prior, mode=target)
+                local = replace(state, previous_mode=target)
+                expected = self.render_offscreen(renderer, local)
+                self.assertEqual(self.render_offscreen(renderer, replace(state, transition_progress=0.)),
+                                 self.render_offscreen(renderer, prior))
+                self.assertEqual(self.render_offscreen(renderer, state), expected)
+                still = self.render_offscreen(renderer, replace(local, reduced_motion=True))
+                for t in (.18, .40, .72):
+                    moving = replace(state, transition_raw_progress=t, transition_progress=t*t*(3-2*t))
+                    frame = self.render_offscreen(renderer, moving)
+                    self.assertNotEqual(frame, expected)
+                    self.assert_transparent_edges(frame)
+                    self.assertEqual(self.render_offscreen(renderer, replace(moving, reduced_motion=True)), still)
+
+    def test_pet_hit_test_uses_visible_pose_and_excludes_gate_and_mode_button(self):
+        image = QImage(96, 96, QImage.Format_ARGB32_Premultiplied)
+        image.fill(0)
+        with QPainter(image) as painter:
+            painter.fillRect(29, 23, 38, 47, QColor("white"))
+        renderer = GlossaRenderer(GlossaAssets(character_sprites={("normal", "normal"): image}))
+        state = GlossaRenderState(reduced_motion=True)
+        middle = QPointF(227, 464)
+        self.assertTrue(renderer.pet_hit_test(middle, state))
+        self.assertFalse(renderer.pet_hit_test(QPointF(70, 464), state))
+        self.assertFalse(renderer.pet_hit_test(renderer.mode_button_rect().center(), state))
+        gate = replace(state, mode="takeover", reduced_motion=False, transition_raw_progress=.32)
+        self.assertFalse(renderer.pet_hit_test(middle, gate))
+        self.assertTrue(renderer.pet_hit_test(middle, replace(gate, reduced_motion=True)))
+
+        # A registered animation plate may move the body away from its static portrait.
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        clip = base / "normal" / "idle"
+        clip.mkdir(parents=True)
+        (clip / "manifest.json").write_text('{"offset_y": 110}', encoding="utf-8")
+        self.assertTrue(image.save(str(clip / "1.png")))
+        animated = GlossaRenderer(replace(renderer.assets, animation_root=base))
+        shifted = replace(state, reduced_motion=False)
+        self.assertFalse(animated.pet_hit_test(QPointF(227, 405), shifted))
+        self.assertTrue(animated.pet_hit_test(QPointF(227, 597), shifted))
+
     def assert_transparent_edges(self, image):
         width, height = image.width(), image.height()
         for x, y, w, h in ((0, 0, width, 1), (0, height - 1, width, 1),
@@ -312,9 +423,205 @@ class RenderAssetTests(unittest.TestCase):
                         clock.return_value += .55
                         self.assertEqual(widget._render_state(clock()).astra_resonance, 1.)
                 widget.set_mode_visual("normal")
-                self.assertAlmostEqual(widget.transition_duration, .42)
+                self.assertAlmostEqual(widget.transition_duration, .62)
+                self.assertAlmostEqual(widget._render_state(clock() + .31).transition_raw_progress, .5)
                 widget.set_mode_visual("takeover")
                 self.assertEqual(widget._render_state(clock() + .26).astra_resonance, 1.)
+
+    def test_four_modes_animate_each_stage_inside_the_pet_area(self):
+        renderer = GlossaRenderer(self.assets)
+        button = renderer.mode_button_rect().toAlignedRect()
+        empty = QImage(button.size(), QImage.Format_ARGB32_Premultiplied)
+        empty.fill(0)
+        # Draw the character and effects alone so the moving companion cannot pass a motion test.
+        with patch.object(renderer, "draw_mode_button"):
+            for mode in ("casual", "normal", "serious", "takeover"):
+                seen = []
+                for stage, pose, times in (
+                    ("idle", "normal", (.33, 1.76)),
+                    ("enter_thinking", "thinking", (.11, .31)),
+                    ("thinking", "thinking", (.51, 2.37)),
+                    ("exit_thinking", "normal", (.10, .29)),
+                ):
+                    for t in times:
+                        with self.subTest(mode=mode, stage=stage, time=t):
+                            state = GlossaRenderState(mode=mode, previous_mode=mode, visual_state=pose,
+                                                      pet_stage=stage, pet_elapsed=t, phase=t + 2.)
+                            image = self.render_offscreen(renderer, state)
+                            self.assertTrue(self.has_visible_pixels(image))
+                            self.assertNotIn(image, seen)
+                            self.assert_transparent_edges(image)
+                            self.assertEqual(image.copy(button), empty)
+                            seen.append(image)
+                            if stage == "thinking":
+                                output = self.render_offscreen(renderer, replace(state, pet_output=1.))
+                                self.assertNotEqual(output, image)
+
+    def test_reduced_motion_snaps_to_the_requested_static_sprite(self):
+        renderer = GlossaRenderer(self.assets)
+        for mode in ("casual", "normal", "serious", "takeover"):
+            for pose, stages in (("normal", ("idle", "exit_thinking")),
+                                 ("thinking", ("enter_thinking", "thinking"))):
+                settled = GlossaRenderState(mode=mode, previous_mode=mode, visual_state=pose,
+                                            reduced_motion=True)
+                reference = self.render_offscreen(renderer, settled)
+                # Compare with the original painted pose, independently of either animation track.
+                original = QImage(reference.size(), reference.format())
+                original.fill(0)
+                with QPainter(original) as painter:
+                    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                    painter.drawImage(CHARACTER_FRAME.translated(0, CHARACTER_Y_OFFSET),
+                                      self.assets.character_sprites[mode, pose])
+                self.assertEqual(reference.copy(0, 0, 350, 660), original.copy(0, 0, 350, 660))
+                for stage in stages:
+                    with self.subTest(mode=mode, stage=stage):
+                        for t in (.01, .24, 4.2):
+                            frame = self.render_offscreen(renderer, replace(
+                                settled, pet_stage=stage, pet_elapsed=t, phase=t, breath=3., pet_output=1.,
+                            ))
+                            self.assertEqual(frame, reference)
+
+    def test_pet_clips_numeric_order_orientation_manifest_and_missing_frames(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first = self.opaque_image("#ff0000")
+        with QPainter(first) as painter:
+            painter.fillRect(0, 0, 48, 96, QColor("#0000ff"))
+        last = self.opaque_image("#00ff00")
+        for mode in ("casual", "normal", "serious", "takeover"):
+            folder = root / mode / "thinking"
+            folder.mkdir(parents=True)
+            self.assertTrue(first.save(str(folder / "2.png")))
+            self.assertTrue(last.save(str(folder / "10.webp"), quality=100))
+        metadata = {"fps": 4, "loop": False, "flip_horizontal": True, "scale": .8, "offset_y": 7.}
+        target = root / "takeover" / "enter_thinking"
+        target.mkdir()
+        (target / "manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
+        self.assertTrue(first.save(str(target / "1.png")))
+        self.assertTrue(last.save(str(target / "2.png")))
+        broken = root / "takeover" / "idle"
+        broken.mkdir()
+        (broken / "1.png").write_bytes(b"invalid frame")
+
+        clips = PetClips(root)
+        for mode in ("casual", "normal", "serious", "takeover"):
+            with self.subTest(mode=mode):
+                duration = clips.duration(mode, "thinking")
+                self.assertGreater(duration, 0.)
+                image, _, _ = clips.frame(mode, "thinking", 0.)
+                self.assertEqual(image.pixelColor(4, 30), QColor("blue" if mode == "takeover" else "red"))
+                later, _, _ = clips.frame(mode, "thinking", duration * .75)
+                self.assertGreater(later.pixelColor(4, 30).green(), 240)
+                self.assertEqual(clips.frame(mode, "thinking", duration + .001)[0], image)
+        self.assertAlmostEqual(clips.duration("takeover", "enter_thinking"), .5)
+        image, scale, offset = clips.frame("takeover", "enter_thinking", 0.)
+        self.assertEqual((image.pixelColor(4, 30), scale, offset), (QColor("red"), .8, 7.))
+        self.assertEqual(clips.frame("takeover", "enter_thinking", 3.)[0].pixelColor(4, 30), QColor("#00ff00"))
+        self.assertIsNone(clips.frame("takeover", "idle", 0.))
+        self.assertIsNone(clips.frame("takeover", "exit_thinking", 0.))
+
+    def test_loading_an_animation_directory_overrides_only_its_clip(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = base / "assets" / "glossa"
+        folder = root / "anim" / "normal" / "thinking"
+        folder.mkdir(parents=True)
+        for (mode, pose), image in self.character_images().items():
+            self.assertTrue(image.save(str(root / CHARACTER_SPRITE_FILES[mode, pose])))
+        plate = self.opaque_image("#03ea71")
+        self.assertTrue(plate.save(str(folder / "0001.png")))
+        assets = GlossaAssets.load(base)
+        renderer = GlossaRenderer(assets)
+        baseline = GlossaRenderer(replace(assets, animation_root=None))
+        state = GlossaRenderState(visual_state="thinking", pet_stage="thinking", pet_elapsed=.43)
+        frame = self.render_offscreen(renderer, state)
+        self.assertEqual(frame.pixelColor(226, 467), plate.pixelColor(0, 0))
+        # Missing clips keep their full procedural path, including the artwork and effects.
+        state = replace(state, visual_state="normal", pet_stage="idle")
+        with self.subTest(stage="idle"):
+            self.assertEqual(self.render_offscreen(renderer, state), self.render_offscreen(baseline, state))
+        state = replace(state, visual_state="thinking", pet_stage="thinking", reduced_motion=True)
+        self.assertEqual(self.render_offscreen(renderer, state), self.render_offscreen(baseline, state))
+
+    def test_oversized_authored_plate_feathers_window_edges_and_preserves_the_control(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / "casual" / "idle"
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text('{"scale": 4}', encoding="utf-8")
+        self.assertTrue(self.opaque_image().save(str(folder / "1.png")))
+        renderer = GlossaRenderer(replace(self.assets, animation_root=root))
+        state = GlossaRenderState(mode="casual", previous_mode="casual", pet_stage="idle")
+        button = renderer.mode_button_rect().toAlignedRect()
+        with patch.object(renderer, "draw_mode_button"):
+            for dpr in (1, 2):
+                with self.subTest(dpr=dpr):
+                    plate = QImage(520 * dpr, 660 * dpr, QImage.Format_ARGB32_Premultiplied)
+                    plate.setDevicePixelRatio(dpr)
+                    plate.fill(0)
+                    with QPainter(plate) as painter:
+                        renderer.render(painter, state)
+                    self.assert_transparent_edges(plate)
+                    for at in (lambda d: (d, 200), lambda d: (519-d, 200),
+                               lambda d: (200, d), lambda d: (200, 659-d)):
+                        levels = [plate.pixelColor(x*dpr, y*dpr).alpha()
+                                  for x, y in map(at, (0, 4, 8, 12, 16))]
+                        self.assertEqual((levels[0], levels[-1]), (0, 255))
+                        self.assertTrue(all(a < b for a, b in zip(levels, levels[1:])), levels)
+                    empty = plate.copy(button.x()*dpr, button.y()*dpr, button.width()*dpr, button.height()*dpr)
+                    expected = empty.copy()
+                    expected.fill(0)
+                    self.assertEqual(empty, expected)
+
+    def test_widget_pet_clock_uses_mode_or_clip_duration_and_handles_a_short_reply(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        anim = directory / "anim"
+        # These intentionally differ from the procedural timings in both directions.
+        for clip, count in (("enter_thinking", 3), ("exit_thinking", 8)):
+            folder = anim / "normal" / clip
+            folder.mkdir(parents=True)
+            (folder / "manifest.json").write_text('{"fps": 10}', encoding="utf-8")
+            for index in range(count):
+                self.assertTrue(self.opaque_image().save(str(folder / f"{index:04}.png")))
+        with (
+            patch("glossa_frontend.resolve_data_dir", return_value=directory),
+            patch.object(glossa_desktop, "TurnStore", return_value=glossa_desktop.TurnStore(directory)),
+            patch.object(GlossaAssets, "load", return_value=replace(self.assets, animation_root=anim)),
+            patch.object(glossa_desktop.GlossaWindow, "_start_worker"),
+            patch.object(glossa_desktop.GlobalHotkey, "enable", return_value=False),
+            patch.object(glossa_desktop, "animations_enabled", return_value=True),
+        ):
+            widget = glossa_desktop.GlossaWindow()
+            self.addCleanup(widget.deleteLater)
+            for timer in (widget.frame_timer, widget.health_timer, widget.elapsed_timer):
+                timer.stop()
+            with patch("glossa_desktop.time.monotonic", return_value=widget.start_time + 3.) as clock:
+                for mode, duration in (("normal", .30), ("casual", .56), ("serious", .60), ("takeover", .68)):
+                    with self.subTest(mode=mode):
+                        widget.set_mode_visual(mode)
+                        clock.return_value += 2.
+                        widget.set_visual_state("thinking")
+                        self.assertEqual(widget._render_state(clock() + duration - .01).pet_stage, "enter_thinking")
+                        clock.return_value += duration + .01
+                        self.assertEqual(widget._render_state(clock()).pet_stage, "thinking")
+                        widget.set_visual_state("normal")
+                        self.assertEqual(widget._render_state(clock() + .10).pet_stage, "exit_thinking")
+                        if mode == "normal":
+                            self.assertEqual(widget._render_state(clock() + .79).pet_stage, "exit_thinking")
+                        clock.return_value += .81 if mode == "normal" else .53
+                        self.assertEqual(widget._render_state(clock()).pet_stage, "idle")
+                # Interrupt during the visible aperture. At one timestamp each command must
+                # preserve both the gate's playhead and every pixel currently on the stage.
+                widget.set_mode_visual("serious")
+                clock.return_value += 1.
+                widget.set_mode_visual("takeover")
+                gate_start = clock()
+                with patch.object(widget.renderer, "draw_mode_button"):
+                    for dt, goal in ((.71, "thinking"), (.16, "normal"), (.08, "thinking")):
+                        clock.return_value += dt
+                        before = self.render_offscreen(widget.renderer, widget._render_state(clock()))
+                        widget.set_visual_state(goal)
+                        state = widget._render_state(clock())
+                        self.assertAlmostEqual(state.transition_raw_progress, (clock() - gate_start) / 1.42)
+                        self.assertEqual(self.render_offscreen(widget.renderer, state), before)
+                self.assertEqual(widget._render_state(clock() + 2.).pet_stage, "thinking")
 
     def test_widget_composes_renderer_with_frozen_state_snapshot(self):
         with (
@@ -342,6 +649,120 @@ class RenderAssetTests(unittest.TestCase):
             "draw_bubble",
         ):
             self.assertFalse(hasattr(glossa_desktop.GlossaWindow, name), name)
+
+    def test_sovereign_lid_handoff_is_continuous_at_point_four(self):
+        idle = self.opaque_image("#000000")
+        thinking = self.opaque_image("#ffffff")
+        frame = QRectF(15, 15, 120, 120)
+        def sample(mix):
+            pose = replace(pet_motion.pose_at_rest("takeover", "normal"), mix=mix)
+            result = QImage(150, 150, QImage.Format_ARGB32_Premultiplied)
+            result.fill(0)
+            with QPainter(result) as p:
+                images = (idle, thinking) if mix < .5 else (thinking, idle)
+                pet_motion.paint_pose_sprite(p, images[0], frame, pose, images[1])
+            return result.pixelColor(81, 61)
+        colors = [sample(t) for t in (.399, .4, .42, .46, .49, .52)]
+        self.assertEqual(colors[0], colors[1])
+        levels = [color.red() for color in colors[1:]]
+        self.assertEqual((levels[0], levels[-1]), (0, 255))
+        self.assertTrue(all(a < b for a, b in zip(levels, levels[1:])), levels)
+        self.assertTrue(all(color.alpha() == 255 for color in colors))
+
+    def test_local_sleeves_change_at_the_velocity_peak_with_registered_feet(self):
+        for mode, enter, leave in (("casual", .335, .34), ("normal", .425, .38)):
+            for stage, peak in (("enter_thinking", enter), ("exit_thinking", leave)):
+                with self.subTest(mode=mode, stage=stage):
+                    poses = [pet_motion.pose_motion(mode, stage, peak + dt, 1.)
+                             for dt in (-.018, 0., .018)]
+                    wrist = [p.wrist_mix for p in poses]
+                    self.assertEqual((wrist[0], wrist[2]), (0., 1.) if stage == "enter_thinking" else (1., 0.))
+                    self.assertAlmostEqual(wrist[1], .5)
+                    for pose in poses:
+                        one = pet_motion.pose_point(CHARACTER_FRAME, pose, .5, .90, "normal")
+                        two = pet_motion.pose_point(CHARACTER_FRAME, pose, .5, .90, "thinking")
+                        self.assertEqual(one, two)
+
+    def test_blink_cycles_and_after_mirroring_registration_on_both_poses(self):
+        # Independent bounds are on the source canvas after the desktop mirror.
+        regions = {"casual": ((432, 327, 124, 151), (573, 343, 157, 161)),
+                   "normal": ((408, 347, 145, 139), (568, 366, 168, 144)),
+                   "serious": ((417, 400, 141, 127), (563, 400, 169, 131)),
+                   "takeover": ((568, 421, 190, 108),)}
+        for mode, boxes in regions.items():
+            period = pet_motion._BLINK_PERIOD[mode]
+            duration = .26 if mode == "takeover" else .15
+            lower, upper = (6.8, 9.2) if mode == "takeover" else (4., 6.)
+            self.assertTrue(lower <= period <= upper)
+            phase = period - .55 * duration
+            self.assertEqual(pet_motion._blink_amount(mode, phase), 1.)
+            self.assertEqual(pet_motion._blink_amount(mode, period - duration - .001), 0.)
+            self.assertEqual(pet_motion._blink_amount(mode, period + .001), 0.)
+            for sprite in ("normal", "thinking"):
+                with self.subTest(mode=mode, sprite=sprite):
+                    original = self.assets.character_sprites[mode, sprite]
+                    cache = {}
+                    blink = pet_motion._blink_sprite(original, mode, sprite, phase, cache)
+                    self.assertEqual(blink, pet_motion._blink_sprite(original, mode, sprite, phase + period, cache))
+                    restored = blink.copy()
+                    with QPainter(restored) as painter:
+                        painter.setCompositionMode(QPainter.CompositionMode_Source)
+                        for bounds in boxes:
+                            rect = QRectF(*bounds)
+                            self.assertNotEqual(blink.copy(*bounds), original.copy(*bounds))
+                            painter.drawImage(rect, original, rect)
+                    self.assertEqual(restored, original)
+                    if mode == "takeover" and sprite == "thinking":
+                        # The already half-shut red eye keeps its painted black lash.
+                        diff = max(abs(blink.pixelColor(x, y).red() - original.pixelColor(x, y).red())
+                                   for x in range(594, 735, 2) for y in range(458, 513, 2))
+                        self.assertTrue(0 < diff < 45, diff)
+
+    def test_blink_obeys_authored_and_reduced_motion_precedence(self):
+        render = GlossaRenderer(self.assets)
+        state = GlossaRenderState(mode="casual", previous_mode="casual", pet_stage="idle",
+                                  phase=pet_motion._BLINK_PERIOD["casual"] - .08)
+        cel = self.opaque_image(), 1., 0.
+        with patch("glossa_pet_motion._blink_sprite", side_effect=AssertionError("unexpected procedural blink")):
+            self.render_offscreen(render, replace(state, reduced_motion=True))
+            with patch.object(render.pet.clips, "frame", return_value=cel):
+                self.render_offscreen(render, state)
+            def only_idle(_mode, stage, _elapsed):
+                return cel if stage == "idle" else None
+            with patch.object(render.pet.clips, "frame", side_effect=only_idle):
+                self.render_offscreen(render, replace(state, pet_stage="enter_thinking", pet_elapsed=.28))
+
+    def test_drag_and_pat_render_on_the_pet_and_settle_exactly(self):
+        from PIL import Image
+
+        renderer = GlossaRenderer(self.assets)
+        frame = CHARACTER_FRAME.translated(0, CHARACTER_Y_OFFSET)
+        button = renderer.mode_button_rect().toAlignedRect()
+        with patch.object(renderer, "draw_mode_button"):
+            for mode in ("casual", "normal", "serious", "takeover"):
+                with self.subTest(mode=mode):
+                    base = GlossaRenderState(mode=mode, previous_mode=mode, phase=.61)
+                    before = self.render_offscreen(renderer, base)
+                    left = self.render_offscreen(renderer, replace(base, drag_lean=-.9))
+                    right = self.render_offscreen(renderer, replace(base, drag_lean=.9))
+                    down = self.render_offscreen(renderer, replace(base, drag_vertical=1.))
+                    up = self.render_offscreen(renderer, replace(base, drag_vertical=-1.))
+                    down_top = Image.fromqimage(down).getbbox()[1]
+                    up_top = Image.fromqimage(up).getbbox()[1]
+                    self.assertGreater((up_top - down_top) if mode == "takeover" else (down_top - up_top), 0)
+                    pat = self.render_offscreen(renderer, replace(base, pat_progress=.31))
+                    self.assertNotEqual(left.copy(frame.toAlignedRect()), right.copy(frame.toAlignedRect()))
+                    self.assertNotEqual(pat, before)
+                    with patch("glossa_pet_motion._pat_glints"):
+                        body_only = self.render_offscreen(renderer, replace(base, pat_progress=.31))
+                    self.assertNotEqual(pat, body_only)
+                    self.assertNotEqual(body_only, before)
+                    self.assertEqual(before, self.render_offscreen(renderer, replace(base, pat_progress=0.)))
+                    for image in (left, right, down, up, pat):
+                        self.assertEqual(image.copy(button), before.copy(button))
+                    still = replace(base, reduced_motion=True)
+                    self.assertEqual(self.render_offscreen(renderer, still), self.render_offscreen(
+                        renderer, replace(still, pat_progress=.31, drag_lean=.9, drag_vertical=.9)))
 
     def test_only_current_identity_assets_and_previews_remain(self):
         base = Path(glossa_desktop.BASE_DIR)

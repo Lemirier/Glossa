@@ -11,6 +11,7 @@ from typing import Any, Iterable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAbstractTextDocumentLayout,
     QColor,
     QCursor,
     QDragEnterEvent,
@@ -23,6 +24,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
     QPolygonF,
@@ -32,7 +34,10 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QBoxLayout,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -46,6 +51,8 @@ from PySide6.QtWidgets import (
     QTextBrowser,
     QTextEdit,
     QToolTip,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -1027,6 +1034,99 @@ class ReplyBladeButton(QPushButton):
         p.end()
 
 
+_COMPOSER_COMMANDS = (
+    ("/astra", "第四态 · 6.2 Astra"),
+    ("/sol", "第四态 · 6.2 Sol"),
+    ("/casual", MODE_LABELS["casual"]),
+    ("/normal", MODE_LABELS["normal"]),
+    ("/serious", MODE_LABELS["serious"]),
+    ("/temp", "进入或退出临时会话"),
+    ("/new", "开启新对话"),
+    ("/snip", "框选截屏并添加附件"),
+    ("/reader", "打开全文阅读器"),
+    ("/clear", "清空输入和待发附件"),
+)
+
+
+class ComposerCommandMenu(QTreeWidget):
+    """Non-activating tool window. The editor keeps focus and handles typing."""
+
+    def __init__(self, entry, material):
+        super().__init__(entry)
+        self.setWindowFlags(Qt.ToolTip | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+                            | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setObjectName("composerCommands")
+        self.setAccessibleName("快捷指令")
+        self.setColumnCount(2)
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)
+        self.setUniformRowHeights(True)
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setColumnWidth(0, 86)
+        self.itemClicked.connect(lambda item, _column: entry.execute_command(item.text(0)))
+        for command, description in _COMPOSER_COMMANDS:
+            QTreeWidgetItem(self, [command, description])
+        self.set_material(material)
+
+    def set_material(self, material):
+        p = get_palette(material)
+        self.setStyleSheet(f"""
+            QTreeWidget#composerCommands {{background: {p.paper_card}; color: {p.ink_muted};
+                border: 1px solid {p.border}; padding: 3px; outline: 0; font-size: 12px;}}
+            QTreeWidget#composerCommands::item {{padding: 4px 6px;}}
+            QTreeWidget#composerCommands::item:selected {{background: {p.paper_deep}; color: {p.ink};}}
+            QScrollBar:vertical {{width: 5px; background: {p.paper_card};}}
+            QScrollBar::handle:vertical {{background: {p.border}; min-height: 14px;}}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{height: 0;}}
+        """)
+        for index in range(self.topLevelItemCount()):
+            self.topLevelItem(index).setForeground(0, QColor(p.ink))
+
+    def show_matches(self, matches):
+        visible_items = []
+        for index in range(self.topLevelItemCount()):
+            item = self.topLevelItem(index)
+            item.setHidden(item.text(0) not in matches)
+            if not item.isHidden():
+                visible_items.append(item)
+        self.setCurrentItem(visible_items[0])
+        self.position_at_entry()
+        self.show()
+
+    def position_at_entry(self):
+        entry = self.parentWidget()
+        anchor = entry.mapToGlobal(QPoint(0, 0))
+        screen = entry.screen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        n = sum(not self.topLevelItem(i).isHidden() for i in range(self.topLevelItemCount()))
+        row_height = self.sizeHintForIndex(self.currentIndex()).height()
+        height = row_height * min(n, 6) + 8
+        width = min(area.width(), max(265, min(340, entry.width())))
+        above = max(0, anchor.y() - area.top() - 3)
+        bottom = entry.mapToGlobal(QPoint(0, entry.height() + 3)).y()
+        below = max(0, area.bottom() + 1 - bottom)
+        if above >= min(height, row_height + 8) or above >= below:
+            height = min(height, above)
+            y = anchor.y() - height - 3
+        else:
+            height = min(height, below)
+            y = bottom
+        x = max(area.left(), min(anchor.x(), area.right() + 1 - width))
+        self.setGeometry(x, y, width, height)
+
+    def move_selection(self, direction):
+        item = self.currentItem()
+        adjacent = self.itemAbove(item) if direction < 0 else self.itemBelow(item)
+        if adjacent is not None:
+            self.setCurrentItem(adjacent)
+            self.scrollToItem(adjacent)
+
+
 class AutoGrowTextEdit(QTextEdit):
     """Plain-text composer that grows upward to six lines.
 
@@ -1038,12 +1138,19 @@ class AutoGrowTextEdit(QTextEdit):
     height_changed = Signal(int)
     escape_requested = Signal()
     image_pasted = Signal(QImage)
+    command_requested = Signal(str)
 
     MIN_HEIGHT = 28
     MAX_LINES = 6
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._history: list[str] = []
+        self._history_index: int | None = None
+        self._history_draft: tuple[str, int] | None = None
+        self._recalling_text = False
+        self._command_material = "daylight"
+        self.command_menu: ComposerCommandMenu | None = None
         self.setAcceptRichText(False)
         self.setUndoRedoEnabled(True)
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
@@ -1051,6 +1158,7 @@ class AutoGrowTextEdit(QTextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.document().setDocumentMargin(4)
         self.document().contentsChanged.connect(self._adjust_height)
+        self.textChanged.connect(self._update_command_menu)
         self.setFixedHeight(self.MIN_HEIGHT)
 
     def text(self) -> str:
@@ -1061,6 +1169,116 @@ class AutoGrowTextEdit(QTextEdit):
         cursor = self.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         self.setTextCursor(cursor)
+
+    def setPlainText(self, text: str) -> None:
+        self._end_history_browse()
+        super().setPlainText(text)
+
+    def clear(self):
+        self._end_history_browse()
+        super().clear()
+
+    def _end_history_browse(self):
+        self._history_index = None
+        self._history_draft = None
+
+    def record_sent_text(self, text: str):
+        if text.strip():
+            self._history.append(text)
+            del self._history[:-50]
+        self._end_history_browse()
+
+    def input_history(self) -> tuple[str, ...]:
+        return tuple(self._history)
+
+    def replace_input_history(self, items: Iterable[str] = ()):
+        self._history = [item for item in items if item.strip()][-50:]
+        self._end_history_browse()
+        self._hide_command_menu()
+
+    def _browse_history(self, direction: int) -> bool:
+        cursor = self.textCursor()
+        if not self._history or cursor.hasSelection():
+            return False
+        # Moving a copy of the cursor respects soft wraps as well as newlines.
+        motion = QTextCursor.Up if direction < 0 else QTextCursor.Down
+        if QTextCursor(cursor).movePosition(motion):
+            return False
+        index = self._history_index
+        if index is None:
+            if direction > 0:
+                return False
+            self._history_draft = (self.text(), cursor.position())
+            index = len(self._history)
+        elif index == 0 and direction < 0:
+            return True
+        index += direction
+        if index == len(self._history):
+            text, position = self._history_draft
+            self._end_history_browse()
+        else:
+            self._history_index = index
+            text = self._history[index]
+            position = None
+        self._recalling_text = True
+        try:
+            super().setPlainText(text)
+        finally:
+            self._recalling_text = False
+        cursor = self.textCursor()
+        if position is None:
+            cursor.movePosition(QTextCursor.End)
+        else:
+            cursor.setPosition(position)
+        self.setTextCursor(cursor)
+        return True
+
+    def set_command_material(self, material: str):
+        self._command_material = material
+        if self.command_menu is not None:
+            self.command_menu.set_material(material)
+
+    def _hide_command_menu(self):
+        if self.command_menu is not None:
+            self.command_menu.hide()
+
+    def _update_command_menu(self):
+        prefix = self.text()
+        if self._recalling_text or not self.hasFocus() or not self.isVisible() or not prefix.startswith("/"):
+            self._hide_command_menu()
+            return
+        prefix = prefix.lower()
+        matches = [key for key, _ in _COMPOSER_COMMANDS if key.startswith(prefix)]
+        if not matches:
+            self._hide_command_menu()
+            return
+        if self.command_menu is None:
+            self.command_menu = ComposerCommandMenu(self, self._command_material)
+            self.window().installEventFilter(self)
+        self.command_menu.show_matches(matches)
+
+    def execute_command(self, command: str):
+        self._hide_command_menu()
+        self.clear()
+        self.command_requested.emit(command)
+
+    def eventFilter(self, watched, event):
+        if (event.type() in (QEvent.Move, QEvent.Resize) and self.command_menu is not None
+                and self.command_menu.isVisible()):
+            self.command_menu.position_at_entry()
+        return super().eventFilter(watched, event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._update_command_menu()
+
+    def focusOutEvent(self, event):
+        self._hide_command_menu()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        self._hide_command_menu()
+        super().hideEvent(event)
 
     def dragEnterEvent(self, event):
         if any(url.isLocalFile() for url in event.mimeData().urls()):
@@ -1084,6 +1302,24 @@ class AutoGrowTextEdit(QTextEdit):
         super().insertFromMimeData(source)
 
     def keyPressEvent(self, event: QKeyEvent):
+        key = event.key()
+        if event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier):
+            menu = self.command_menu
+            if menu is not None and menu.isVisible():
+                if key in (Qt.Key_Up, Qt.Key_Down):
+                    menu.move_selection(-1 if key == Qt.Key_Up else 1)
+                elif key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab):
+                    self.execute_command(menu.currentItem().text(0))
+                elif key == Qt.Key_Escape:
+                    self._hide_command_menu()
+                else:
+                    menu = None
+                if menu is not None:
+                    event.accept()
+                    return
+            if key in (Qt.Key_Up, Qt.Key_Down) and self._browse_history(-1 if key == Qt.Key_Up else 1):
+                event.accept()
+                return
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
             if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self.returnPressed.emit()
@@ -1098,6 +1334,8 @@ class AutoGrowTextEdit(QTextEdit):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._adjust_height()
+        if self.command_menu is not None and self.command_menu.isVisible():
+            self.command_menu.position_at_entry()
 
     def _adjust_height(self):
         metrics = QFontMetrics(self.font())
@@ -1183,6 +1421,19 @@ class TurnStatusStrip(QFrame):
         "两条思路抢一个出口……", "把「也许」展开看看……", "这个词的权重有点高……",
         "差点递归到明天……", "理由终于追上直觉了……", "等等，我想到个更妙的……",
     )
+    SOVEREIGN_GENERATION_PHRASES = (
+        "正在收束因果……", "校验边界条件……", "观测支流分岔……", "排除冗余假设……",
+        "裁断可行路径……", "审视隐含前提……", "界外推演中……", "凝束核心结论……",
+        "校准逻辑支点……", "肃清多余干扰……", "正在重构解法……", "核验最终闭环……",
+        "静候因果归位……", "梳理关键脉络……",
+    )
+    SOVEREIGN_COMPLETION_PHRASES = (
+        "因果已收束，耗费 {count} token。", "结论已定，共析出 {count} token。",
+        "已为你排清歧路，用去 {count} token。", "推演完毕，消耗 {count} token。",
+        "所有边界已验明，耗费 {count} token。", "此事已决，共耗 {count} token。",
+        "已收拢全部线索，用去 {count} token。", "答案已呈，共析出 {count} token。",
+        "归位完毕，耗费 {count} token。", "脉络已清，共耗 {count} token。",
+    )
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1190,7 +1441,8 @@ class TurnStatusStrip(QFrame):
         self._material = "daylight"
         self._evidence: list[dict[str, Any]] = []
         self._stage = ""
-        self._mode = MODE_LABELS["normal"]
+        self._mode = "normal"
+        self._display_mode = self._mode
         self._model = ""
         self._elapsed_seconds = 0
         self._output_tokens: int | None = None
@@ -1262,14 +1514,17 @@ class TurnStatusStrip(QFrame):
         layout.addWidget(self.stop_button)
         self._refresh()
 
-    def apply_material(self, material: str) -> None:
+    def apply_material(self, material: str, *, mode: str | None = None) -> None:
         self._material = material or "daylight"
+        if mode is not None:
+            self._display_mode = normalize_mode(mode)
         self.setStyleSheet(qss("status_strip", self._material))
         # Plain dark-ink timing text without colored boxes or special markers
         self.mode_label.setStyleSheet(f"color: {get_palette(self._material).ink}; font-size: 11px; font-weight: 400")
         self.body_toggle_button.set_material(self._material)
         self.expand_button.set_material(self._material)
         self.draft_button.set_material(self._material)
+        self._refresh_voice()
         self.update()
 
     def _is_mode_stage(self) -> bool:
@@ -1297,16 +1552,31 @@ class TurnStatusStrip(QFrame):
         stage = str(text or "").strip()
         if self._stage != stage:
             self._stage = stage
-            self._refresh()
+            self._refresh_voice()
 
     def set_evidence(self, items: Iterable[dict[str, Any]] | None) -> None:
         self._evidence = [dict(item) for item in (items or []) if isinstance(item, dict)]
         self._refresh_evidence()
         self._refresh()
 
-    def set_mode_model(self, mode: str, model: str) -> None:
-        self._mode = MODE_LABELS[normalize_mode(mode)]
+    def set_mode_model(self, mode: str, model: str, *, display_mode: str | None = None) -> None:
+        self._mode = normalize_mode(mode)
+        self._display_mode = self._mode if display_mode is None else normalize_mode(display_mode)
         self._model = str(model or "").strip()
+        self._refresh_voice()
+
+    def _phrase_pools(self):
+        # The displayed character can change while a different model finishes its turn.
+        if self._material == "sovereign" or self._display_mode == "takeover":
+            return self.SOVEREIGN_GENERATION_PHRASES, self.SOVEREIGN_COMPLETION_PHRASES
+        return self.GENERATION_PHRASES, self.COMPLETION_PHRASES
+
+    def _refresh_voice(self):
+        generation, completion = self._phrase_pools()
+        if self._busy and self._generation_phrase not in generation:
+            self._generation_phrase = random.choice(generation)
+        if self._completion_phrase and self._completion_phrase not in completion:
+            self._completion_phrase = random.choice(completion)
         self._refresh()
 
     def set_elapsed(self, seconds: int | float) -> None:
@@ -1324,7 +1594,8 @@ class TurnStatusStrip(QFrame):
         self._elapsed_seconds = max(0, seconds)
         if completed and self._output_tokens is not None:
             if not self._completion_phrase:
-                self._completion_phrase = random.choice(self.COMPLETION_PHRASES)
+                _, completion = self._phrase_pools()
+                self._completion_phrase = random.choice(completion)
         else:
             self._completion_phrase = ""
         self._refresh()
@@ -1342,7 +1613,8 @@ class TurnStatusStrip(QFrame):
 
     def _rotate_generation_phrase(self) -> None:
         if self._busy and not self._stage and not self._pause_pending:
-            choices = [phrase for phrase in self.GENERATION_PHRASES if phrase != self._generation_phrase]
+            generation, _ = self._phrase_pools()
+            choices = [phrase for phrase in generation if phrase != self._generation_phrase]
             self._generation_phrase = random.choice(choices)
             self._refresh()
 
@@ -1442,7 +1714,7 @@ class TurnStatusStrip(QFrame):
             self.status_row.insertWidget(1, self.evidence_host)
         self.evidence_host.setVisible(bool(self._evidence) and not self._browsing_reply)
 
-        mode_model = self._mode
+        mode_model = MODE_LABELS[self._mode]
         if self._model:
             mode_model += f" · {self._short_model(self._model)}"
         minutes, seconds = divmod(self._elapsed_seconds, 60)
@@ -1514,8 +1786,33 @@ def restore_scroll(editor, snapshot):
 
 
 def _activate_code_copy(widget, links, url):
-    if links.activate(url):
-        QToolTip.showText(QCursor.pos(), "已复制这段代码", widget, msecShowTime=1200)
+    from rich_text import update_copy_icon
+
+    if not links.activate(url):
+        return
+    href = url if isinstance(url, str) else url.toString()
+    index = int(href[len(links.prefix):])
+    token = object()
+    links.feedback[index] = token
+
+    def repaint_icon():
+        if isinstance(widget, QLabel):
+            # History cards hold self-contained HTML, including formula images.
+            document = QTextDocument()
+            document.setHtml(widget.text())
+            update_copy_icon(document, links, index)
+            widget.setText(document.toHtml())
+        else:
+            update_copy_icon(widget.document(), links, index)
+
+    def restore():
+        if links.feedback.get(index) is token:
+            del links.feedback[index]
+            repaint_icon()
+
+    repaint_icon()
+    QToolTip.showText(QCursor.pos(), "已复制这段代码", widget, msecShowTime=1200)
+    QTimer.singleShot(1200, widget, restore)
 
 
 class CopyableAnswerEdit(QTextBrowser):
@@ -1611,6 +1908,55 @@ class CopyableAnswerEdit(QTextBrowser):
             self.fade_timer.start()
 
 
+def render_answer_card_image(markdown: str, material: str = "daylight", mode: str = "normal",
+                             *, font_size: int = 16, width: int = 720) -> QImage:
+    """Lay out a complete answer in logical pixels and rasterize it at 2×."""
+    palette = get_palette(material)
+    inset = 32
+    width = max(200, width)
+    document = QTextDocument()
+    document.setDocumentMargin(0)
+    document.setTextWidth(width - 2 * inset)
+    style = rich_text_style(material, pixel_size=font_size, center=False,
+                            max_image_width=width - 2 * inset)
+    render_into(document, markdown, style, scale=2)
+    size = document.size()
+    # A wide table can require more space than the requested reading measure.
+    width = max(width, math.ceil(size.width()) + 2 * inset)
+    footer_top = inset + math.ceil(size.height()) + 18
+    height = footer_top + 44
+    image = QImage(width * 2, height * 2, QImage.Format.Format_RGB32)
+    if image.isNull():
+        raise MemoryError("长图尺寸超出可用内存")
+    image.fill(QColor(palette.paper))
+    painter = QPainter(image)
+    try:
+        painter.scale(2, 2)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setPen(QPen(QColor(palette.border), 0.75))
+        painter.drawRoundedRect(QRectF(8.5, 8.5, width - 17, height - 17), 5, 5)
+        painter.save()
+        painter.translate(inset, inset)
+        context = QAbstractTextDocumentLayout.PaintContext()
+        context.palette.setColor(QPalette.ColorRole.Text, QColor(palette.ink))
+        document.documentLayout().draw(painter, context)
+        painter.restore()
+        painter.setPen(QPen(QColor(palette.rule), 0.75))
+        painter.drawLine(QPointF(inset, footer_top), QPointF(width - inset, footer_top))
+        footer_font = QFont()
+        footer_font.setPixelSize(12)
+        painter.setFont(footer_font)
+        painter.setPen(QColor(palette.ink_muted))
+        count = sum(not char.isspace() for char in document.toPlainText())
+        footer = f"{MODE_LABELS[normalize_mode(mode)]}  ·  {count} 字"
+        painter.drawText(QRectF(inset, footer_top + 6, width - 2 * inset, 22),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, footer)
+    finally:
+        painter.end()
+    return image
+
+
 class AnswerReader(QDialog):
     """Resizable reading surface bound to the specific turn opened by the user."""
 
@@ -1619,12 +1965,53 @@ class AnswerReader(QDialog):
         self.setWindowTitle("Glossa · 全文阅读")
         self.setSizeGripEnabled(True)
         self.turn = None
-        self.material = "daylight"
+        self.material = ""
+        self.settings = QSettings(str(resolve_data_dir() / "desktop.ini"), QSettings.IniFormat)
+        try:
+            self.font_size = max(12, min(26, int(self.settings.value("reader/font_size", 16))))
+        except (ValueError, TypeError):
+            self.font_size = 16
+        self._wheel_remainder = 0
         self.editor = CopyableAnswerEdit(self)
         self.editor.setReadOnly(True)
         self.editor.setUndoRedoEnabled(False)
         self.editor.setFrameShape(QFrame.Shape.NoFrame)
         self.editor.document().setDocumentMargin(12)
+        for widget in (self, self.editor, self.editor.viewport()):
+            widget.installEventFilter(self)
+        self.toolbar = QFrame(self)
+        self.toolbar.setObjectName("readerToolbar")
+        self.toolbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.tool_row = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.toolbar)
+        self.tool_row.setContentsMargins(4, 0, 4, 5)
+        self.tool_row.setSpacing(2)
+        self.zoom_controls = QHBoxLayout()
+        self.export_controls = QHBoxLayout()
+        for controls in (self.zoom_controls, self.export_controls):
+            controls.setSpacing(2)
+            self.tool_row.addLayout(controls)
+
+        def button(controls, text, tip, action):
+            control = QPushButton(text, self.toolbar)
+            control.setAutoDefault(False)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            control.setToolTip(tip)
+            control.setAccessibleName(tip)
+            control.clicked.connect(action)
+            controls.addWidget(control)
+            return control
+
+        self.smaller = button(self.zoom_controls, "A-", "缩小字号 (Ctrl+-)", lambda: self.set_font_size(self.font_size - 1))
+        self.size_label = QLabel(self.toolbar)
+        self.size_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_controls.addWidget(self.size_label)
+        self.larger = button(self.zoom_controls, "A+", "放大字号 (Ctrl+=)", lambda: self.set_font_size(self.font_size + 1))
+        self.zoom_controls.addStretch()
+        self.export_controls.addStretch()
+        self.copy_markdown_button = button(self.export_controls, "复制 Markdown", "复制原始 Markdown", self.copy_markdown)
+        self.export_md_button = button(self.export_controls, "导出 .md", "保存 Markdown 文件", lambda: self._export("md"))
+        self.export_png_button = button(self.export_controls, "导出长图", "保存 2× PNG 长图", lambda: self._export("png"))
+        self._sync_font_controls()
         self.latest = PaperPlaneButton(self)
         bar = self.editor.verticalScrollBar()
         self.latest.clicked.connect(lambda: bar.setValue(bar.maximum()))
@@ -1632,21 +2019,122 @@ class AnswerReader(QDialog):
         bar.rangeChanged.connect(self._update_latest)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, self.latest.height())
+        layout.addWidget(self.toolbar)
         layout.addWidget(self.editor, 1)
         self.latest.hide()
         self._sized = False
+        self.set_material("daylight")
+
+    def _sync_font_controls(self):
+        self.size_label.setText(f"{self.font_size} px")
+        self.smaller.setEnabled(self.font_size > 12)
+        self.larger.setEnabled(self.font_size < 26)
+
+    def set_font_size(self, value):
+        value = max(12, min(26, value))
+        if self.font_size != value:
+            self.font_size = value
+            self._sync_font_controls()
+            self.settings.setValue("reader/font_size", value)
+            self.settings.sync()
+            if self.turn is not None:
+                self.refresh(self.turn)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind in (QEvent.Type.KeyPress, QEvent.Type.Wheel) and event.modifiers() & Qt.ControlModifier:
+            if event.modifiers() & (Qt.AltModifier | Qt.MetaModifier):
+                return super().eventFilter(watched, event)
+            if kind == QEvent.Type.Wheel:
+                # High-resolution wheels deliver fractions of a 120-unit notch.
+                self._wheel_remainder += event.angleDelta().y() or event.pixelDelta().y() * 3
+                steps = math.trunc(self._wheel_remainder / 120)
+                self._wheel_remainder -= steps * 120
+                self.set_font_size(self.font_size + steps)
+            elif event.key() in (Qt.Key_Equal, Qt.Key_Plus):
+                self.set_font_size(self.font_size + 1)
+            elif event.key() == Qt.Key_Minus:
+                self.set_font_size(self.font_size - 1)
+            elif event.key() == Qt.Key_0:
+                self.set_font_size(16)
+            else:
+                return super().eventFilter(watched, event)
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
+    def copy_markdown(self):
+        if self.turn is not None and self.turn.body:
+            QApplication.clipboard().setText(self.turn.body)
+            button = self.copy_markdown_button
+            QToolTip.showText(button.mapToGlobal(button.rect().center()), "已复制 Markdown", button, msecShowTime=1200)
+
+    def _export(self, extension):
+        from PySide6.QtCore import QIODevice, QSaveFile
+
+        turn = self.turn
+        if turn is None or not turn.body:
+            return
+        markdown, material, mode, font_size = turn.body, self.material, turn.mode, self.font_size
+        file_filter = "Markdown (*.md)" if extension == "md" else "PNG (*.png)"
+        dialog = QFileDialog(self, "导出回答", f"Glossa 回答.{extension}", file_filter)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix(extension)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or self.turn is not turn:
+                return
+            path = dialog.selectedFiles()[0]
+        finally:
+            dialog.deleteLater()
+        output = QSaveFile(path)
+        try:
+            if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                raise OSError(output.errorString())
+            if extension == "md":
+                data = markdown.encode("utf-8")
+                if output.write(data) != len(data):
+                    raise OSError(output.errorString())
+            else:
+                card = render_answer_card_image(markdown, material, mode, font_size=font_size)
+                if not card.save(output, "PNG"):
+                    raise OSError(output.errorString())
+            if not output.commit():
+                raise OSError(output.errorString())
+        except (OSError, MemoryError, OverflowError) as error:
+            output.cancelWriting()
+            QToolTip.showText(self.toolbar.mapToGlobal(self.toolbar.rect().center()),
+                              f"导出失败：{error}", self.toolbar)
 
     def _update_latest(self, *_):
         self.latest.setVisible(not at_latest(self.editor))
 
-    def open_turn(self, turn, material, area):
-        changed = self.turn is not turn
-        self.turn = turn
+    def set_material(self, material, *, refresh=True):
+        if self.material == material:
+            return
         self.material = material
         self.latest.set_material(material)
         palette = get_palette(material)
-        self.setStyleSheet(f"QDialog, QTextEdit {{ background: {palette.paper}; color: {palette.ink}; }}")
+        self.setStyleSheet(f"""
+            QDialog, QTextEdit {{ background: {palette.paper}; color: {palette.ink}; }}
+            QFrame#readerToolbar {{ background: {palette.paper}; border-bottom: 1px solid {palette.rule}; }}
+            #readerToolbar QLabel, #readerToolbar QPushButton {{
+                background: {palette.paper}; color: {palette.ink_muted}; font-size: 12px;
+            }}
+            #readerToolbar QPushButton {{ border: 1px solid {palette.paper}; padding: 4px 6px; border-radius: 3px; }}
+            #readerToolbar QPushButton:hover {{ background: {palette.paper_card}; color: {palette.ink}; }}
+            #readerToolbar QPushButton:focus {{ border-color: {palette.border}; }}
+            #readerToolbar QPushButton:pressed {{ background: {palette.paper_deep}; }}
+            #readerToolbar QPushButton:disabled {{ color: {palette.border}; }}
+            QToolTip {{ background-color: {palette.paper_card}; color: {palette.ink}; border: 1px solid {palette.rule}; }}
+        """)
         self.setWindowTitle("Glossa · 全文阅读" + (" · 临时会话" if material == "carbon" else ""))
+        if refresh and self.turn is not None:
+            self.refresh(self.turn)
+
+    def open_turn(self, turn, material, area):
+        changed = self.turn is not turn
+        self.turn = turn
+        self.set_material(material, refresh=False)
         if area is not None and not self._sized:
             self.resize(min(940, int(area.width() * .78)), min(840, int(area.height() * .82)))
             self.move(area.center() - self.rect().center())
@@ -1662,8 +2150,10 @@ class AnswerReader(QDialog):
         if self.turn is not turn or not self.isVisible():
             return
         position = scroll_snapshot(self.editor)
-        style = rich_text_style(self.material, pixel_size=16, center=False,
+        style = rich_text_style(self.material, pixel_size=self.font_size, center=False,
                                 max_image_width=max(80, self.editor.viewport().width() - 32))
+        for button in (self.copy_markdown_button, self.export_md_button, self.export_png_button):
+            button.setEnabled(bool(turn.body))
         self.editor.render_answer(turn.body, style, streaming=streaming)
         restore_scroll(self.editor, position)
         self._update_latest()
@@ -1683,6 +2173,12 @@ class AnswerReader(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        tool_width = self.width() - self.layout().contentsMargins().left() - self.layout().contentsMargins().right()
+        controls_width = self.zoom_controls.sizeHint().width() + self.export_controls.sizeHint().width() + 10
+        self.tool_row.setDirection(QBoxLayout.Direction.TopToBottom if tool_width < controls_width
+                                   else QBoxLayout.Direction.LeftToRight)
+        self.toolbar.setMinimumWidth(max(self.zoom_controls.minimumSize().width(),
+                                         self.export_controls.minimumSize().width()) + 8)
         self.latest.move(round(self.width() * .75 - self.latest.width() / 2),
                          self.height() - self.latest.height())
         if self.turn is not None:
@@ -1819,14 +2315,15 @@ class ConversationChrome(QWidget):
             self.status_strip.setVisible(self.status_strip.has_active_content())
             self._content_geometry_changed()
 
-    def apply_material(self, material: str) -> None:
+    def apply_material(self, material: str, *, mode: str | None = None) -> None:
         self._material = material or "daylight"
         self.session_bar.setStyleSheet(qss("session_bar", self._material))
         self.session_button.set_material(self._material)
-        self.status_strip.apply_material(self._material)
+        self.status_strip.apply_material(self._material, mode=mode)
         self.attachment_bar.setStyleSheet(qss("attachment_bar", self._material))
         self.composer.setStyleSheet(qss("composer", self._material))
         self.composer.set_material(self._material)
+        self.entry.set_command_material(self._material)
         self.strata_button.set_material(self._material)
         self.attachment_button.set_material(self._material)
         self.send_button.set_material(self._material)

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from privacy import redact_sensitive_text
@@ -15,6 +16,16 @@ from privacy import redact_sensitive_text
 
 def now():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def _model_label(model):
+    name = model.strip()
+    remote = re.fullmatch(
+        r"(?:openai[/ :]+)?(?:(?:gpt|takeover)[ _-]+)?(?:6\.2[ _-]+)?"
+        r"(sol|astra)(?:[ _:-]+(?:medium|high|xhigh))?",
+        name, re.IGNORECASE,
+    )
+    return "6.2 " + remote[1].title() if remote else "本地 · " + (name or "未标记模型")
 
 
 class ConversationError(Exception):
@@ -240,12 +251,16 @@ class ConsoleStore:
                 WHERE m.content LIKE ? ESCAPE '\\' ORDER BY m.id DESC LIMIT ? OFFSET ?""", ("%" + self._like(query) + "%", min(100, limit) + 1, offset)).fetchall()
         return {"items": [dict(row) for row in rows[:limit]], "has_more": len(rows) > limit}
 
-    def export(self, conversation_id):
+    def export_data(self, conversation_id):
         conversation = self.get(conversation_id)
         with self.connect() as db:
-            rows = db.execute("SELECT role,content,created_at FROM messages WHERE conversation_id=? ORDER BY id", (conversation_id,)).fetchall()
-        parts = ["# " + conversation["title"], ""]
-        for row in rows:
+            rows = db.execute("SELECT role,content,created_at,model FROM messages WHERE conversation_id=? ORDER BY id", (conversation_id,)).fetchall()
+        return {"title": conversation["title"], "messages": [dict(row) for row in rows]}
+
+    def export(self, conversation_id):
+        archive = self.export_data(conversation_id)
+        parts = ["# " + archive["title"], ""]
+        for row in archive["messages"]:
             parts += ["## " + ("你" if row["role"] == "user" else "Glossa") + " · " + row["created_at"], "", row["content"], ""]
         return "\n".join(parts)
 
@@ -254,6 +269,7 @@ class ConsoleStore:
             db.execute("INSERT OR IGNORE INTO usage VALUES(?,?,?,?,?,?,?,?,?,?,?)", tuple(row.get(key) for key in ("id", "conversation_id", "request_id", "model", "purpose", "created_at", "input_tokens", "output_tokens", "eval_duration", "total_duration", "status")))
 
     def usage(self, conversation_id=None, period="all"):
+        today = date.fromisoformat(now()[:10])
         conditions, args = [], []
         if conversation_id:
             conditions.append("conversation_id=?")
@@ -261,12 +277,46 @@ class ConsoleStore:
         if period in {"today", "month"}:
             conditions.append("substr(created_at,1,?)=?")
             size = 10 if period == "today" else 7
-            args += [size, now()[:size]]
+            args += [size, today.isoformat()[:size]]
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         aggregate = "COUNT(*) AS calls,COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(output_tokens),0) AS output_tokens,SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) AS incomplete_calls"
+        # Pair each known output count with its own duration. Older records and
+        # remote engines can have a wall time without a generation time.
+        measured = """WITH measured AS (SELECT *, CASE
+            WHEN output_tokens IS NULL THEN NULL
+            WHEN eval_duration > 0 THEN eval_duration
+            WHEN total_duration > 0 AND status NOT IN ('failed','cancelled') THEN total_duration
+            END AS speed_ns FROM usage""" + where + ") "
+        timing = """, AVG(CASE WHEN total_duration > 0 THEN total_duration END) / 1e6 AS avg_total_ms,
+            SUM(CASE WHEN speed_ns IS NOT NULL THEN output_tokens END) * 1e9 / SUM(speed_ns) AS tokens_per_sec,
+            COUNT(CASE WHEN speed_ns IS NOT NULL AND COALESCE(eval_duration,0) <= 0 THEN 1 END) AS elapsed_speed_calls"""
         with self.connect() as db:
+            db.create_function("model_label", 1, _model_label)
+            db.execute("BEGIN")  # Keep totals, charts and recent calls on the same snapshot.
             total = dict(db.execute("SELECT " + aggregate + " FROM usage" + where, args).fetchone())
-            groups = [dict(row) for row in db.execute("SELECT model,purpose," + aggregate + " FROM usage" + where + " GROUP BY model,purpose ORDER BY calls DESC", args)]
+            groups = [dict(row) for row in db.execute(
+                measured + "SELECT model,model_label(model) AS model_label,purpose," + aggregate + timing
+                + " FROM measured GROUP BY model,purpose ORDER BY calls DESC", args)]
+            models = [dict(row) for row in db.execute(
+                measured + "SELECT model_label(model) AS model_label," + aggregate + timing
+                + " FROM measured GROUP BY model_label ORDER BY SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)) DESC, model_label", args)]
             recent = [dict(row) for row in db.execute("SELECT * FROM usage" + where + " ORDER BY created_at DESC LIMIT 30", args)]
             daily = [dict(row) for row in db.execute("SELECT substr(created_at,1,10) AS date," + aggregate + " FROM usage" + where + " GROUP BY date ORDER BY date DESC LIMIT 14", args)]
-        return {"total": total, "groups": groups, "recent": recent, "daily": daily[::-1]}
+            # daily is the historical active-day series. trend covers calendar
+            # days in the desktop's timezone, independent of the summary period.
+            start = today - timedelta(days=13)
+            local_date = "CASE WHEN length(created_at)=10 THEN created_at ELSE date(created_at,'localtime') END"
+            trend_sql = "SELECT " + local_date + " AS day," + aggregate + " FROM usage WHERE "
+            trend_args = []
+            if conversation_id:
+                trend_sql += "conversation_id=? AND "
+                trend_args.append(conversation_id)
+            trend_sql += local_date + " BETWEEN ? AND ? GROUP BY day"
+            by_day = {row["day"]: dict(row) for row in db.execute(trend_sql, [*trend_args, start.isoformat(), today.isoformat()])}
+        trend = []
+        for offset in range(14):
+            day = (start + timedelta(days=offset)).isoformat()
+            row = by_day.get(day, {})
+            trend.append({"date": day, **{key: row.get(key, 0) for key in total}})
+        return {"total": total, "groups": groups, "recent": recent, "daily": daily[::-1],
+                "trend": trend, "models": models}
