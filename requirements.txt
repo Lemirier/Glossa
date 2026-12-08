@@ -16,3 +16,5 @@ openpyxl>=3.1,<4
 python-pptx>=1.0,<2
 ziamath>=0.13,<1
 pyflakes>=3,<4
+Flask>=3.1,<4
+qrcode[pil]>=8,<9

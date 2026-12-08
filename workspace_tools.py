@@ -7,7 +7,7 @@ from designated_workspace import DESIGNATED_TOOL_NAMES, designated_workspace_sta
 from temporary_session import privacy_active
 
 
-WORKSPACE_TOOL_NAMES = DESIGNATED_TOOL_NAMES
+WORKSPACE_TOOL_NAMES = DESIGNATED_TOOL_NAMES | {"workspace_test"}
 
 
 def execute_workspace_tool(tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any] | None:

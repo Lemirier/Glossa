@@ -328,10 +328,10 @@ def math_rendering_available() -> bool:
     if _load_ziamath() is None:
         return False
     try:
-        from PySide6.QtSvg import QSvgRenderer  # noqa: F401, PLC0415
+        from PySide6.QtSvg import QSvgRenderer  # noqa: PLC0415
     except ImportError:
         return False
-    return True
+    return QSvgRenderer is not None
 
 
 @dataclass(frozen=True)
@@ -356,8 +356,10 @@ def _png_uri(image: QImage) -> str:
     return "data:image/png;base64," + base64.b64encode(bytes(data)).decode("ascii")
 
 
-def _render_formula(tex: str, *, display: bool, size: float, color: str, scale: float) -> _MathImage | None:
-    key = (tex, display, round(size, 2), color, round(scale, 2))
+def _render_formula(tex: str, *, display: bool, size: float, color: str, scale: float,
+                    families: tuple[str, ...]) -> _MathImage | None:
+    has_cjk = bool(_CJK.search(tex))
+    key = (tex, display, round(size, 2), color, round(scale, 2), families if has_cjk else ())
     if key in _IMAGE_CACHE:
         _IMAGE_CACHE.move_to_end(key)
         return _IMAGE_CACHE[key]
@@ -368,7 +370,12 @@ def _render_formula(tex: str, *, display: bool, size: float, color: str, scale: 
         try:
             from PySide6.QtSvg import QSvgRenderer  # noqa: PLC0415
 
-            svg = ziamath.Latex(tex, size=size, color=color, inline=not display).svg()
+            if has_cjk:
+                from rich_math_cjk import render_svg
+
+                svg = render_svg(tex, inline=not display, size=size, color=color, cjk=_CJK, families=families)
+            else:
+                svg = ziamath.Latex(tex, size=size, color=color, inline=not display).svg()
             match = _VIEWBOX.search(svg)
             renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
             if match and renderer.isValid():
@@ -397,13 +404,13 @@ def _render_formula(tex: str, *, display: bool, size: float, color: str, scale: 
     return result
 
 
-def _split_cjk(tex: str) -> list[tuple[str, str]] | None:
+def _split_cjk(tex: str) -> list[tuple[str, str]]:
     """Split top-level Chinese text out of a formula.
 
     The bundled math font has no CJK glyphs.  ``\\text{总和} = x`` therefore
     becomes [("text", "总和"), ("math", "= x")], rendered as real text plus a
     formula.  Chinese nested inside a structure (a fraction, an environment)
-    cannot be split and returns None.
+    stays inside a single math image so its layout is preserved.
     """
     if not _CJK.search(tex):
         return [("math", tex)]
@@ -465,7 +472,7 @@ def _split_cjk(tex: str) -> list[tuple[str, str]] | None:
             depth = max(0, depth - 1)
         if _CJK.match(char):
             if depth or env_depth:
-                return None
+                return [("math", tex)]
             flush_math()
             run = re.match(f"(?:{_CJK.pattern}|\\s)+", tex[index:])
             pieces.append(("text", run.group(0).strip()))
@@ -816,22 +823,22 @@ def _insert_formula(
 ) -> None:
     pieces = _split_cjk(span.tex)
     rendered: list[tuple[str, object]] = []
-    if pieces is not None:
-        for kind, value in pieces:
-            if kind == "text":
-                rendered.append(("text", value))
-                continue
-            image = _render_formula(
-                value,
-                display=span.display,
-                size=style.pixel_size * MATH_SCALE,
-                color=style.color,
-                scale=scale,
-            )
-            if image is None:
-                rendered = []
-                break
-            rendered.append(("image", image))
+    for kind, value in pieces:
+        if kind == "text":
+            rendered.append(("text", value))
+            continue
+        image = _render_formula(
+            value,
+            display=span.display,
+            size=style.pixel_size * MATH_SCALE,
+            color=style.color,
+            scale=scale,
+            families=style.font_families or (style.font_family,),
+        )
+        if image is None:
+            rendered = []
+            break
+        rendered.append(("image", image))
     if not rendered:
         code = QTextCharFormat(base_format)
         code.setFontFamilies(CODE_FAMILIES)

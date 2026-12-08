@@ -62,6 +62,8 @@ DESIGNATED_TOOL_NAMES = frozenset({
 })
 
 _MESSAGES = {
+    "one_folder_per_operation": "一次操作只能使用一个已授权文件夹，请对不同目录分别调用。",
+    "folder_edit_only": "额外文件夹仅授权读取、写入、新建和副本测试。",
     "empty_path": "请输入文件夹路径。",
     "invalid_path": "这个路径无效。",
     "not_absolute": "请输入完整的文件夹路径，例如 D:\\Projects\\Demo。",
@@ -134,14 +136,19 @@ def store_path() -> Path:
 
 # Freeze the project selected at the start of a chat across all its tool steps.
 _REQUEST_ROOT = ContextVar("glossa_request_workspace", default=None)
+_REQUEST_EXTRAS = ContextVar("glossa_request_extra_folders", default=None)
 
 
 @contextmanager
 def designated_workspace_scope():
-    token = _REQUEST_ROOT.set(designated_workspace_status()["path"])
+    from computer_permissions import permission_turn
+    token = _REQUEST_ROOT.set(_read_store())
+    extras = _REQUEST_EXTRAS.set(tuple(_stored_extras()))
     try:
-        yield
+        with permission_turn():
+            yield
     finally:
+        _REQUEST_EXTRAS.reset(extras)
         _REQUEST_ROOT.reset(token)
 
 
@@ -241,25 +248,34 @@ def _validate_folder(path_text: str) -> Path:
     return resolved
 
 
-def _read_store() -> str:
+def _settings() -> dict:
     path = store_path()
     if not path.is_file():
-        return ""
+        return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError) as exc:
         LOGGER.warning("designated_workspace_store_unreadable error=%s", exc.__class__.__name__)
-        return ""
-    if not isinstance(payload, dict):
-        return ""
-    return str(payload.get("path") or "").strip()
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
-def _write_store(folder: str) -> None:
+def _read_store() -> str:
+    return str(_settings().get("path") or "").strip()
+
+
+def _stored_extras() -> list[str]:
+    paths = _settings().get("additional_paths", [])
+    return [p for p in paths if isinstance(p, str) and p] if isinstance(paths, list) else []
+
+
+def _write_store(folder: str, extras=None) -> None:
     target = store_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(json.dumps({"path": folder}, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = {"path": folder, "additional_paths": [p for p in (_stored_extras() if extras is None else extras)
+                                                    if Path(p) != Path(folder)]}
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         os.replace(temporary, target)
     finally:
@@ -270,10 +286,14 @@ def _write_store(folder: str) -> None:
 
 
 def designated_workspace_status() -> dict[str, Any]:
-    stored = _read_store()
+    from computer_permissions import turn_folders
+    temporary = turn_folders()
+    stored = _read_store() or next(iter(temporary), "")
+    extras = [p for p in dict.fromkeys([*_stored_extras(), *temporary]) if p != stored]
     if not stored:
         return {
             "path": "",
+            "additional_paths": extras,
             "available": False,
             "error": None,
             "message": "",
@@ -290,6 +310,7 @@ def designated_workspace_status() -> dict[str, Any]:
             code = "designated_workspace_missing"
         return {
             "path": stored,
+            "additional_paths": extras,
             "available": False,
             "error": code,
             "message": _message(code),
@@ -298,6 +319,7 @@ def designated_workspace_status() -> dict[str, Any]:
         }
     return {
         "path": str(folder),
+        "additional_paths": extras,
         "available": True,
         "error": None,
         "message": "",
@@ -311,6 +333,24 @@ def designated_root() -> Path | None:
     if not status.get("available") or not status.get("path"):
         return None
     return Path(str(status["path"]))
+
+
+def change_extra_folder(path_text: str, *, remove=False) -> dict:
+    primary = _read_store()
+    if not primary and not remove:
+        return set_designated_workspace(path_text)
+    try:
+        extras = _stored_extras()
+        if remove:
+            extras = [p for p in extras if Path(p) != Path(path_text)]
+        else:
+            folder = str(_validate_folder(path_text))
+            if folder != primary and folder not in extras:
+                extras.append(folder)
+        _write_store(primary, extras)
+        return {"ok": True, **designated_workspace_status()}
+    except (DesignatedWorkspaceError, OSError, ValueError) as exc:
+        return {"ok": False, "message": _message(str(exc))}
 
 
 def set_designated_workspace(path_text: str) -> dict[str, Any]:
@@ -376,18 +416,10 @@ def _argument_paths(args: dict[str, Any]) -> list[str]:
 
 
 def absolute_path_inside_designated(path_text: str) -> bool:
-    root = designated_root()
-    if root is None:
-        return False
     try:
         supplied = _expand_path(path_text)
-    except DesignatedWorkspaceError:
-        return False
-    if not supplied.is_absolute():
-        return False
-    try:
-        return contains_path(root, supplied.resolve(strict=False))
-    except OSError:
+        return supplied.is_absolute() and contains_path(_open_workspace([path_text]).root, supplied)
+    except (DesignatedWorkspaceError, OSError, ValueError):
         return False
 
 
@@ -754,14 +786,41 @@ class DesignatedWorkspace:
         )
 
 
-def _open_workspace() -> DesignatedWorkspace:
+def _open_workspace(paths=()) -> DesignatedWorkspace:
     status = designated_workspace_status()
-    if not status["available"]:
-        raise DesignatedWorkspaceError(status["error"] or "designated_workspace_not_set")
     selected = _REQUEST_ROOT.get()
-    if selected is not None and selected != status["path"]:
+    if selected is not None and selected != _read_store():
         raise DesignatedWorkspaceError("designated_workspace_changed")
-    return DesignatedWorkspace(Path(status["path"]))
+    from computer_permissions import turn_folders
+    initial = _REQUEST_EXTRAS.get()
+    extras = [p for p in status["additional_paths"] if initial is None or p in initial or p in turn_folders()]
+    roots = [Path(status["path"])] if status["available"] else []
+    for stored in extras:
+        try:
+            folder = _validate_folder(stored)
+            if folder == Path(stored):
+                roots.append(folder)
+        except DesignatedWorkspaceError:
+            continue
+    if not roots:
+        raise DesignatedWorkspaceError(status["error"] or "designated_workspace_not_set")
+    matched = set()
+    for raw in paths:
+        path = _expand_path(raw)
+        if path.is_absolute():
+            choices = [r for r in roots if contains_path(r, path)]
+            if not choices:
+                raise DesignatedWorkspaceError("path_outside_workspace")
+            matched.add(max(choices, key=lambda r: len(r.parts)))
+        elif status["available"]:
+            matched.add(Path(status["path"]))
+        else:
+            raise DesignatedWorkspaceError("designated_workspace_missing")
+    if len(matched) > 1:
+        raise DesignatedWorkspaceError("one_folder_per_operation")
+    if not matched and not status["available"]:
+        raise DesignatedWorkspaceError("designated_workspace_missing")
+    return DesignatedWorkspace(next(iter(matched), roots[0]))
 
 
 def paths_confined_to_designated(args: dict[str, Any] | None) -> bool:
@@ -769,18 +828,10 @@ def paths_confined_to_designated(args: dict[str, Any] | None) -> bool:
     texts = _argument_paths(values)
     if not texts:
         return False
-    root = designated_root()
-    if root is None:
-        return False
     try:
+        workspace = _open_workspace(texts)
         for raw in texts:
-            supplied = _expand_path(raw)
-            if supplied.is_absolute():
-                candidate = supplied.resolve(strict=False)
-            else:
-                candidate = (root / supplied).resolve(strict=False)
-            if not contains_path(root, candidate) or sensitive_path_reason(candidate):
-                return False
+            workspace.resolve(raw, allow_root=True)
     except (DesignatedWorkspaceError, OSError, ValueError):
         return False
     return True
@@ -789,7 +840,15 @@ def paths_confined_to_designated(args: dict[str, Any] | None) -> bool:
 def execute_designated_tool(tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
     values = args if isinstance(args, dict) else {}
     try:
-        workspace = _open_workspace()
+        paths = _argument_paths(values)
+        if tool_name == "workspace_test":
+            if values.get("workdir"):
+                paths = [values["workdir"]]
+            elif isinstance(values.get("files"), list):
+                paths = [p for p in values["files"] if isinstance(p, str)]
+        workspace = _open_workspace(paths)
+        if tool_name in {"workspace_move", "workspace_delete"} and workspace.root != Path(_read_store()):
+            raise DesignatedWorkspaceError("folder_edit_only")
         if tool_name == "workspace_auto_save":
             return workspace.save_generated(values)
         if tool_name == "workspace_list":
@@ -798,6 +857,16 @@ def execute_designated_tool(tool_name: str, args: dict[str, Any] | None = None) 
             return workspace.read_path(values)
         if tool_name == "workspace_write":
             return workspace.write_files(values)
+        if tool_name == "workspace_test":
+            from project_check import run_check
+            try:
+                return run_check(workspace, values)
+            except ValueError as exc:
+                return {"ok": False, "tool": tool_name, "error": "test_input_invalid",
+                        "reply": f"测试输入无效：{exc}", "pass_to_model": True}
+            except (OSError, ImportError) as exc:
+                return {"ok": False, "tool": tool_name, "error": "test_unavailable",
+                        "reply": f"未取得运行结果：{exc}", "pass_to_model": True}
         if tool_name == "workspace_mkdir":
             return workspace.make_directory(values)
         if tool_name == "workspace_move":

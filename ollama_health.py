@@ -205,7 +205,7 @@ class OllamaHealthProbe:
             if endpoint_key in endpoint_results:
                 continue
             provider, base_url = endpoint_key
-            if provider == "llamacpp":
+            if provider in ("llamacpp", "basalt"):
                 names = {req.model_name for req in requirements if req.provider == provider and
                          all(path.is_file() for path in runtime_files(req.model_name))}
                 endpoint_results[endpoint_key] = {"provider": provider, "base_url": "local", "reachable": bool(names),

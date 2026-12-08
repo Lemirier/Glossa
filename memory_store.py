@@ -171,6 +171,8 @@ class MemoryStore:
         self,
         snapshot: Iterable[dict[str, str]],
         summary: str,
+        *,
+        expected_summary: str | None = None,
     ) -> bool:
         """Atomically replace the summary and consume its exact source prefix.
 
@@ -190,13 +192,16 @@ class MemoryStore:
             return False
         cleaned, _ = redact_sensitive_text(str(summary or ""))
         cleaned = cleaned.strip()[:MAX_SUMMARY_CHARS]
-        if not cleaned:
+        if not cleaned and expected_summary != "":
             return False
         with self._lock:
             current = self._read_jsonl(self.pending_path)
             if len(current) < len(expected) or current[: len(expected)] != expected:
                 return False
             payload = dict(self._summary_payload_locked())
+            current_summary, _ = redact_sensitive_text(str(payload.get("summary") or ""))
+            if expected_summary is not None and current_summary.strip()[:MAX_SUMMARY_CHARS] != expected_summary:
+                return False
             payload["summary"] = cleaned
             payload["updated_at"] = _now_iso()
             payload["messages_summarized"] = int(payload.get("messages_summarized") or 0) + len(expected)

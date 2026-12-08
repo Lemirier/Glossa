@@ -438,14 +438,18 @@ def prepare_attachments(
     vision_describer: VisionDescriber | None = None,
     ocr_extractor: OcrExtractor | None = None,
     direct_image: bool = False,
+    max_chars_per_file: int | None = None,
+    max_total_chars: int | None = None,
 ) -> tuple[PreparedAttachment, ...]:
     sources = inspect_attachment_sources(raw_paths)
     if not sources:
         return ()
 
+    per_file_cap = MAX_ATTACHMENT_CONTEXT_CHARS if max_chars_per_file is None else max(1, int(max_chars_per_file))
+    total_cap = MAX_TOTAL_ATTACHMENT_CONTEXT_CHARS if max_total_chars is None else max(1, int(max_total_chars))
     fair_limit = min(
-        MAX_ATTACHMENT_CONTEXT_CHARS,
-        max(1, MAX_TOTAL_ATTACHMENT_CONTEXT_CHARS // len(sources)),
+        per_file_cap,
+        max(1, total_cap // len(sources)),
     )
     prepared: list[PreparedAttachment] = []
     errors: list[AttachmentPolicyError] = []

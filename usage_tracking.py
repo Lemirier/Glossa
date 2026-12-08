@@ -6,6 +6,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from decimal import Decimal
 
 from app_logging import get_logger
 from cancellation import RequestCancelled
@@ -32,6 +33,14 @@ class LiveOutputTokens:
         self.estimated = set()
         self.next_publish = 0.0
         self.last_published = None
+        self.openai_costs: list[Decimal | None] = []
+
+    def estimated_cost_usd(self) -> str | None:
+        # Missing usage on even one attempt makes a per-turn total unknown.
+        if not self.openai_costs or None in self.openai_costs:
+            return None
+        total = sum(self.openai_costs, Decimal(0))
+        return format(total.normalize(), "f")
 
     def update(self, count, *, cumulative=False, estimated=False):
         call = _call.get()
@@ -82,7 +91,9 @@ def usage_scope(conversation_id=None, request_id=None, private=False):
 def report_metrics(event, *, publish=True):
     target = _call.get()
     if target is not None and isinstance(event, dict):
-        for source, dest in (("prompt_eval_count", "input_tokens"), ("eval_count", "output_tokens"), ("eval_duration", "eval_duration"), ("total_duration", "total_duration")):
+        for source, dest in (("prompt_eval_count", "input_tokens"), ("eval_count", "output_tokens"),
+                             ("reasoning_tokens", "reasoning_tokens"), ("eval_duration", "eval_duration"),
+                             ("total_duration", "total_duration")):
             value = event.get(source)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 target[dest] = value
@@ -90,12 +101,20 @@ def report_metrics(event, *, publish=True):
                     progress.update(value, cumulative=True)
 
 
+def record_first_text():
+    row = _call.get()
+    if row is not None and row["first_text_duration"] is None:
+        row["first_text_duration"] = time.monotonic_ns() - row["started_ns"]
+
+
 @contextmanager
 def usage_call(model, purpose="chat"):
     scope = _scope.get()
-    row = {"id": uuid.uuid4().hex, "conversation_id": scope.get("conversation_id"), "request_id": scope.get("request_id"), "model": model, "purpose": purpose, "created_at": datetime.now().astimezone().isoformat(timespec="milliseconds"), "input_tokens": None, "output_tokens": None, "eval_duration": None, "total_duration": None, "status": "incomplete"}
+    row = {"id": uuid.uuid4().hex, "conversation_id": scope.get("conversation_id"), "request_id": scope.get("request_id"),
+           "model": model, "purpose": purpose, "created_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+           "input_tokens": None, "output_tokens": None, "reasoning_tokens": None, "eval_duration": None,
+           "first_text_duration": None, "total_duration": None, "started_ns": time.monotonic_ns(), "status": "incomplete"}
     token = _call.set(row)
-    started = time.monotonic_ns()
     try:
         yield
     except RequestCancelled:
@@ -108,6 +127,7 @@ def usage_call(model, purpose="chat"):
         if row["input_tokens"] is not None and row["output_tokens"] is not None:
             row["status"] = "measured"
     finally:
+        started = row.pop("started_ns")
         if row["total_duration"] is None:
             row["total_duration"] = time.monotonic_ns() - started
         _call.reset(token)

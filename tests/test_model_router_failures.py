@@ -64,81 +64,18 @@ class RawStreamResponse:
 
 
 class ModelRouterFallbackTests(unittest.TestCase):
-    def test_serious_mode_provider_failure_falls_back_large_to_medium(self):
+    def test_failure_only_calls_selected_mode(self):
         model_router = router()
+        for mode in ("normal", "serious"):
+            with self.subTest(mode=mode), patch.object(model_router, "call_provider",
+                    side_effect=requests.ConnectionError("offline")) as provider:
+                with self.assertRaises(ModelRouterError) as raised:
+                    model_router.generate([{"role": "user", "content": "现在呢"}], str.strip, mode=mode)
+                provider.assert_called_once()
+                self.assertEqual(raised.exception.code, "provider_unreachable")
+                self.assertEqual(provider.call_args.args[0].tier, model_router.tier_for_mode(mode))
 
-        def provider(cfg, _messages, _keep_alive):
-            if cfg.tier == "large":
-                raise requests.ConnectionError("large offline")
-            return response_payload("medium recovered")
-
-        with patch.object(model_router, "call_provider", side_effect=provider) as call:
-            output = model_router.generate(
-                [{"role": "user", "content": "answer"}],
-                str.strip,
-                mode="serious",
-            )
-
-        self.assertEqual(call.call_count, 2)
-        self.assertEqual(output.model_tier, "medium")
-        self.assertEqual(output.model_name, "medium-test")
-        self.assertEqual(output.fallback_from, "large-test")
-        self.assertEqual(
-            [(item["tier"], item["status"]) for item in output.attempts],
-            [("large", "failed"), ("medium", "ok")],
-        )
-
-    def test_normal_mode_provider_failure_falls_back_medium_to_large(self):
-        model_router = router()
-
-        def provider(cfg, _messages, _keep_alive):
-            if cfg.tier == "medium":
-                raise requests.ConnectionError("medium offline")
-            return response_payload("large recovered")
-
-        with patch.object(model_router, "call_provider", side_effect=provider) as call:
-            output = model_router.generate(
-                [{"role": "user", "content": "answer"}],
-                str.strip,
-                mode="normal",
-            )
-
-        self.assertEqual(call.call_count, 2)
-        self.assertEqual(output.model_tier, "large")
-        self.assertEqual(output.model_name, "large-test")
-        self.assertEqual(output.fallback_from, "medium-test")
-        self.assertEqual(
-            [(item["tier"], item["status"]) for item in output.attempts],
-            [("medium", "failed"), ("large", "ok")],
-        )
-
-    def test_all_quality_rejections_exhaust_both_models_with_stable_code(self):
-        model_router = router()
-        bad = response_payload("still unusable")
-
-        with patch.object(model_router, "call_provider", return_value=bad) as call:
-            with self.assertRaises(ModelRouterError) as raised:
-                model_router.generate(
-                    [{"role": "user", "content": "answer"}],
-                    str.strip,
-                    mode="serious",
-                    output_validator=lambda _output: False,
-                    quality_retry_instruction="try again",
-                )
-
-        self.assertEqual(call.call_count, 4)
-        self.assertEqual(raised.exception.code, "response_quality")
-        self.assertEqual(
-            [(item["tier"], item["status"], item["error"]) for item in raised.exception.attempts],
-            [
-                ("large", "rejected", "response_quality"),
-                ("large", "rejected", "response_quality"),
-                ("medium", "rejected", "response_quality"),
-                ("medium", "rejected", "response_quality"),
-            ],
-        )
-
-    def test_network_exception_classes_have_stable_codes_after_full_fallback(self):
+    def test_network_exception_classes_have_stable_codes_on_first_failure(self):
         cases = (
             (requests.Timeout, "provider_timeout"),
             (requests.HTTPError, "provider_http_error"),
@@ -162,11 +99,11 @@ class ModelRouterFallbackTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, expected_code)
                 self.assertEqual(
                     [item["error"] for item in raised.exception.attempts],
-                    [expected_code, expected_code],
+                    [expected_code],
                 )
                 self.assertEqual(
                     [item["tier"] for item in raised.exception.attempts],
-                    ["medium", "large"],
+                    ["medium"],
                 )
 
 

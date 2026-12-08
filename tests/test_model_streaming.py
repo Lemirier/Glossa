@@ -70,7 +70,7 @@ def native_call(name: str, arguments) -> tuple[dict, ...]:
 class ModelStreamingTests(unittest.TestCase):
     def test_qwen4_summary_switches_and_native_usage_for_both_engines(self):
         cfg = ModelRouter().config_for_mode("serious")
-        for provider in ("llamacpp", "strata"):
+        for provider in ("llamacpp", "basalt", "strata"):
             cfg = replace(cfg, provider=provider)
             self.assertEqual(cfg.llama_template_kwargs("none"), {"enable_thinking": False, "reasoning_effort": "off"})
             self.assertEqual(cfg.llama_template_kwargs("medium"), {"reasoning_effort": "high"})
@@ -159,7 +159,7 @@ class ModelStreamingTests(unittest.TestCase):
         self.assertIsInstance(messages[0]["tool_calls"][0]["function"]["arguments"], dict)
         self.assertNotIn("tool_call_id", messages[1])
 
-    def test_inkling_chat_profile_binds_to_actual_provider_on_fallback(self):
+    def test_inkling_chat_profile_binds_to_selected_provider(self):
         router = ModelRouter()
         instructions = router.config_for_mode("normal").chat_instructions
         self.assertIn("本地 AI 助手", instructions)
@@ -172,8 +172,6 @@ class ModelStreamingTests(unittest.TestCase):
 
             def record(cfg, messages, *args):
                 seen[cfg.tier] = [dict(item) for item in messages]
-                if len(seen) == 1:
-                    raise ConnectionError("first provider unavailable")
                 return ProviderStreamResult(content="答复")
 
             with (
@@ -184,8 +182,8 @@ class ModelStreamingTests(unittest.TestCase):
             ):
                 result = router.generate(original, str.strip, mode=mode, structured=False)
                 self.assertEqual(result.text, "答复")
-                self.assertEqual(seen["large"], original)
-                self.assertEqual(seen["medium"][0]["content"], "共享规则和用户记忆\n\n" + instructions)
+                expected = original[0]["content"] + ("\n\n" + instructions if mode == "normal" else "")
+                self.assertEqual(seen[router.tier_for_mode(mode)][0]["content"], expected)
                 self.assertEqual(original[0]["content"], "共享规则和用户记忆")
 
     def test_inkling_reply_rules_do_not_enter_memory_summarization(self):
@@ -451,50 +449,17 @@ class ModelStreamingTests(unittest.TestCase):
             next(index for index, item in enumerate(fitted) if item.get("role") == "tool"),
         )
 
-    def test_native_generation_rejects_unoffered_tool_and_falls_back(self):
-        router = ModelRouter()
-        bad = ProviderStreamResult(
-            content="",
-            tool_calls=native_call(
-                "workspace_delete",
-                {"area": "root", "path": "victim.txt"},
-            ),
-        )
-        good = ProviderStreamResult(content="备用模型正常回答。")
-
-        with patch.object(router, "call_provider", side_effect=[bad, good]) as call:
-            output = router.generate(
-                [{"role": "user", "content": "读取 notes.txt"}],
-                str.strip,
-                mode="serious",
-                structured=False,
-                tools=[native_tool("file_read")],
-            )
-
-        self.assertEqual(call.call_count, 2)
-        self.assertEqual(output.model_tier, "medium")
-        self.assertEqual(output.fallback_from, router.configs["large"].model_name)
-        self.assertEqual(output.attempts[0]["error"], "provider_invalid_tool_call")
-
-    def test_native_generation_rejects_invalid_arguments_and_falls_back(self):
-        router = ModelRouter()
-        bad = ProviderStreamResult(
-            content="",
-            tool_calls=native_call("file_read", {"analyze": True}),
-        )
-        good = ProviderStreamResult(content="备用模型正常回答。")
-
-        with patch.object(router, "call_provider", side_effect=[bad, good]):
-            output = router.generate(
-                [{"role": "user", "content": "读取 notes.txt"}],
-                str.strip,
-                mode="serious",
-                structured=False,
-                tools=[native_tool("file_read")],
-            )
-
-        self.assertEqual(output.model_tier, "medium")
-        self.assertEqual(output.attempts[0]["error"], "provider_invalid_tool_call")
+    def test_invalid_native_call_reports_detail_without_switching_models(self):
+        for name, args in (("workspace_delete", {"path": "victim.txt"}), ("file_read", {"analyze": True})):
+            router = ModelRouter()
+            bad = ProviderStreamResult(content="", tool_calls=native_call(name, args))
+            with self.subTest(tool=name), patch.object(router, "call_provider", return_value=bad) as provider:
+                with self.assertRaises(ModelRouterError) as raised:
+                    router.generate([{"role": "user", "content": "现在呢"}], str.strip, mode="serious",
+                                    structured=False, tools=[native_tool("file_read")])
+                provider.assert_called_once()
+                self.assertEqual(raised.exception.code, "provider_invalid_tool_call")
+                self.assertTrue(raised.exception.attempts[0]["detail"])
 
     def test_native_generation_with_no_tools_rejects_any_tool_call(self):
         router = ModelRouter()
@@ -693,6 +658,9 @@ class ModelStreamingTests(unittest.TestCase):
         shared = "huihui_ai/Qwen3.8-abliterated:27b-q3_K"
         serious = router.config_for_mode("serious")
         self.assertEqual((serious.provider, serious.model_name, serious.context_length, serious.thinking),
+                         ("basalt", "Qwen4-35B-A3B-NVFP4", 262144, "xhigh"))
+        backup = router.configs["large_llamacpp"]
+        self.assertEqual((backup.provider, backup.model_name, backup.context_length, backup.thinking),
                          ("llamacpp", "Qwen4-35B-A3B-UD-IQ4_XS", 32768, "xhigh"))
         self.assertGreater(serious.context_length, serious.max_tokens)
         self.assertEqual(router.config_for_mode("casual").model_name, shared)
@@ -703,7 +671,6 @@ class ModelStreamingTests(unittest.TestCase):
         )
         self.assertTrue(router.vision_shares_chat_weights())
 
-        self.assertEqual(router.fallback_chain("casual"), ["casual"])
 
     def test_thinking_level_string_is_sent_to_ollama_unchanged(self):
         router = ModelRouter()
@@ -752,46 +719,23 @@ class ModelStreamingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_thinking_setting(bad, "large")
 
-    def test_strata_fallback_and_image_requests_keep_the_native_serious_model(self):
+    def test_strata_failure_and_image_requests_keep_the_native_serious_model(self):
         router = ModelRouter()
         good = ProviderStreamResult(content="回答")
         events = []
         prompt = {"role": "user", "content": "请回答"}
         token = _STRATA_REQUESTED.set(True)
         self.addCleanup(_STRATA_REQUESTED.reset, token)
-        with patch.object(router, "call_provider", side_effect=[ModelRouterError("Strata 断开"), good]) as call:
-            result = router.generate([prompt], str.strip, mode="serious", structured=False, event_callback=events.append)
-        attempts = [attempt.args[0] for attempt in call.call_args_list]
-        self.assertEqual([a.provider for a in attempts], ["strata", "llamacpp"])
-        self.assertEqual(attempts[0].model_name, attempts[1].model_name)
-        self.assertEqual(result.provider, "llamacpp")
-        self.assertIn("第三档默认引擎", next(e["message"] for e in events if e.get("phase") == "fallback"))
+        with patch.object(router, "call_provider", side_effect=ModelRouterError("Strata 断开")) as call:
+            with self.assertRaises(ModelRouterError):
+                router.generate([prompt], str.strip, mode="serious", structured=False, event_callback=events.append)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[0].provider, "strata")
+        self.assertFalse(any(e.get("phase") == "fallback" for e in events))
         with patch.object(router, "call_provider", return_value=good) as call:
             router.generate([{**prompt, "images": ["test-image"]}], str.strip, mode="serious", structured=False)
         self.assertEqual(call.call_count, 1)
-        self.assertEqual(call.call_args.args[0].provider, "llamacpp")
-
-    def test_same_weight_fallback_says_reasoning_changed_not_model(self):
-        router = ModelRouter()
-        router.configs["medium"] = replace(router.configs["large"], tier="medium", thinking="medium")
-        events: list[dict] = []
-        bad = ProviderStreamResult(content="", done_reason="length", truncated=True)
-        good = ProviderStreamResult(content="调整推理强度后得到了答案。")
-
-        with patch.object(router, "call_provider", side_effect=[bad, bad, good]):
-            router.generate(
-                [{"role": "user", "content": "请回答"}],
-                str.strip,
-                mode="serious",
-                structured=False,
-                output_validator=lambda candidate: bool(candidate.text.strip()),
-                event_callback=events.append,
-            )
-
-        fallback = [item for item in events if item.get("phase") == "fallback"]
-        self.assertEqual(len(fallback), 1)
-        self.assertNotIn("切换模型", fallback[0]["message"])
-        self.assertIn("深度思考 → 思考", fallback[0]["message"])
+        self.assertEqual(call.call_args.args[0].provider, "basalt")
 
     def test_shared_vision_model_keeps_chat_keep_alive(self):
         router = ModelRouter()
@@ -865,10 +809,30 @@ class ModelStreamingTests(unittest.TestCase):
                 out = router.generate(messages, str.strip, mode="serious", structured=False, reasoning_effort=position)
                 payload = post.call_args.kwargs["json"]
                 self.assertEqual(out.text, "42")
-                self.assertEqual(payload["model"], "Qwen4-35B-A3B-UD-IQ4_XS")
+                self.assertEqual(payload["model"], "Qwen4-35B-A3B-NVFP4")
+                self.assertEqual(payload["repetition_penalty"], 1.0)
+                self.assertEqual(payload["penalty_last_n"], 256)
+                self.assertNotIn("repeat_penalty", payload)
                 self.assertEqual(payload["chat_template_kwargs"]["reasoning_effort"], level)
                 self.assertEqual(count.call_args.args[2]["messages"], payload["messages"])
                 self.assertEqual(payload["messages"][0]["content"][0]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo=")
+
+    def test_basalt_prompt_tokens_accounts_for_inline_images(self):
+        url = "http://127.0.0.1:1234/v1/chat/completions"
+        headers = {"Authorization": "Bearer test"}
+        payload = {
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                {"type": "text", "text": "看图"},
+            ]}],
+        }
+        template, tokens = Mock(), Mock()
+        template.json.return_value = {"prompt": "rendered"}
+        tokens.json.return_value = {"tokens": [1, 2, 3, 4, 5]}
+        with patch("model_router.post_stream_with_cancellation", side_effect=[template, tokens]):
+            total = llama_prompt_tokens(url, headers, payload, (1, 5))
+        self.assertGreater(total, 5)
 
     def test_incomplete_inkling_tool_stream_cannot_publish_a_call(self):
         response = Mock()
@@ -937,43 +901,13 @@ class ModelStreamingTests(unittest.TestCase):
         self.assertTrue(output.workspace["truncated"])
         self.assertEqual(output.attempts[-1]["status"], "truncated")
 
-    def test_empty_truncated_native_answer_retries_then_falls_back(self):
+    def test_empty_truncated_native_answer_reports_output_limit_immediately(self):
         router = ModelRouter()
-        hidden_only = ProviderStreamResult(
-            content="<think>PRIVATE-ONLY",
-            done_reason="length",
-            truncated=True,
-        )
-        fallback = ProviderStreamResult(content="备用模型给出了可见答案。")
-        events: list[dict] = []
-
-        with patch.object(
-            router,
-            "call_provider",
-            side_effect=[hidden_only, hidden_only, fallback],
-        ) as call:
-            output = router.generate(
-                [{"role": "user", "content": "请给出答案"}],
-                lambda value: value.replace("<think>PRIVATE-ONLY", "").strip(),
-                mode="serious",
-                structured=False,
-                tools=None,
-                output_validator=lambda candidate: bool(candidate.text.strip()),
-                event_callback=events.append,
-            )
-
-        self.assertEqual(call.call_count, 3)
-        self.assertEqual(output.model_tier, "medium")
-        self.assertEqual(output.text, "备用模型给出了可见答案。")
-        self.assertNotIn(TRUNCATION_NOTICE, output.text)
-        self.assertEqual(
-            [item.get("reason") for item in events if item.get("type") == "reset"],
-            ["quality_retry", "fallback"],
-        )
-
-    def test_normal_mode_can_fallback_up_to_large(self):
-        router = ModelRouter()
-        self.assertEqual(router.fallback_chain("medium"), ["medium", "large"])
+        with patch.object(router, "call_provider", return_value=ProviderStreamResult("", "length", True)) as provider:
+            with self.assertRaises(ModelRouterError) as raised:
+                router.generate([{"role": "user", "content": "请回答"}], str.strip, mode="serious", structured=False)
+        provider.assert_called_once()
+        self.assertEqual(raised.exception.code, "output_limit")
 
     def test_default_medium_thinking_output_budget_is_8192(self):
         self.assertEqual(ModelRouter().configs["medium"].max_tokens, 8192)

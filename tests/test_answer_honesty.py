@@ -108,6 +108,33 @@ class ExplicitLookupTests(unittest.TestCase):
             with self.subTest(request=request):
                 self.assertIsNone(main.explicit_lookup_query(request))
 
+    def test_takeover_explicit_search_bypasses_both_local_shortcuts(self):
+        from tests.test_takeover_provider import ResponsesStream, completed, reply
+        search = {"type": "web_search_call", "status": "completed", "action": {"type": "search"}}
+        for question in ("/web_search Python 最新版本", "联网查询 Python 最新版本", "查一下 Python 最新版本"):
+            with (self.subTest(question=question), patch("model_router.read_openai_api_key", return_value="test"),
+                  patch("desktop_tools.web_search") as desktop, patch("main.execute_model_tool") as local,
+                  patch("requests.post", return_value=ResponsesStream(
+                      completed([search, reply("根据最新报道，新版本已经发布。")]))) as post):
+                request = self.client.post("/chat", json={"message": question, "mode": "takeover"}, headers=self.headers)
+                self.assertTrue(request.json()["searched_web"])
+                self.assertNotIn(main.UNVERIFIED_SOURCE_NOTICE, request.json()["reply"])
+                post.assert_called_once()
+                self.assertEqual(post.call_args.kwargs["json"]["tool_choice"], {"type": "web_search"})
+                desktop.assert_not_called()
+                local.assert_not_called()
+
+    def test_takeover_respects_search_opt_out_and_global_setting(self):
+        from tests.test_takeover_provider import ResponsesStream, completed, reply
+        for question, enabled in (("不要联网，直接解释递归", True), ("现在的天气怎么样", False)):
+            with (self.subTest(question=question), patch("model_router.read_openai_api_key", return_value="test"),
+                  patch.object(main.web_tools_provider, "config", replace(main.web_tools_provider.config, enabled=enabled)),
+                  patch("requests.post", return_value=ResponsesStream(completed([reply("递归包含基本情形和递归步骤。")]))) as post):
+                result = self.client.post("/chat", json={"message": question, "mode": "takeover"}, headers=self.headers)
+                self.assertTrue(result.json()["ok"])
+                tools = post.call_args.kwargs["json"]["tools"]
+                self.assertFalse(any(t["type"] == "web_search" or t.get("name") in {"web_search", "web_fetch"} for t in tools))
+
     def test_explicit_lookup_searches_before_the_model_can_answer_from_memory(self):
         search_result = {
             "ok": True,

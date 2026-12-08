@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
 from collections import deque
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +25,37 @@ from usage_tracking import configure_sink, report_metrics, usage_call, usage_sco
 
 
 class ConsoleStoreTests(unittest.TestCase):
+    def test_legacy_usage_keeps_unknown_reasoning_and_rates_use_paired_samples(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            with closing(sqlite3.connect(root / "console.sqlite3")) as db, db:
+                db.execute("""CREATE TABLE usage (id TEXT PRIMARY KEY, conversation_id TEXT, request_id TEXT,
+                    model TEXT, purpose TEXT, created_at TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                    eval_duration INTEGER, total_duration INTEGER, status TEXT)""")
+                db.execute("""INSERT INTO usage VALUES
+                    ('old','A',NULL,'m','chat','2026-12-01',17,20,NULL,4000000000,'measured')""")
+            store = ConsoleStore(root)
+            historical = store.usage("A")["models"][0]
+            self.assertIsNone(historical["reasoning_tokens"])
+            self.assertIsNone(historical["generation_tokens_per_sec"])
+            self.assertEqual(historical["total_tokens_per_sec"], 5)
+            sample = dict(model="m", conversation_id="A", purpose="chat", created_at="2026-12-02",
+                          input_tokens=10, output_tokens=40, eval_duration=1_000_000_000,
+                          first_text_duration=500_000_000, total_duration=2_000_000_000, status="measured")
+            store.add_usage(dict(sample, id="new", reasoning_tokens=12))
+            store.add_usage(dict(sample, id="zero", reasoning_tokens=0))
+            store.add_usage(dict(sample, id="failed", output_tokens=100, status="failed"))
+            store.add_usage(dict(sample, id="other", conversation_id="B", reasoning_tokens=35))
+            usage = ConsoleStore(root).usage("A")
+            self.assertEqual(usage["total"]["output_tokens"], 200)
+            for row in (usage["total"], usage["models"][0], usage["groups"][0]):
+                self.assertEqual((row["reasoning_tokens"], row["reasoning_calls"], row["calls"]), (12, 2, 4))
+            for row in (usage["models"][0], usage["groups"][0]):
+                self.assertEqual(row["generation_tokens_per_sec"], 40)
+                self.assertEqual(row["total_tokens_per_sec"], 12.5)
+                self.assertEqual(row["avg_first_text_ms"], 500)
+            self.assertIsNone(usage["recent"][-1]["first_text_duration"])
+
     def test_migration_is_idempotent_backs_up_and_keeps_archive_separate(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

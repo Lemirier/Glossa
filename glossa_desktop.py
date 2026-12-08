@@ -45,6 +45,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QComboBox,
+    QInputDialog,
+    QMessageBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -88,6 +91,7 @@ from identity import API_BASE_URL, DISPLAY_NAME, SHUTDOWN_EVENT_NAME, WINDOW_TIT
 from rich_text import PROSE_FAMILIES, RichTextStyle, clear_render_caches, copy_icon
 from temporary_session import private_logs, privacy_active
 from designated_workspace import (
+    change_extra_folder,
     clear_designated_workspace,
     designated_workspace_status,
     set_designated_workspace,
@@ -1010,13 +1014,31 @@ class GlossaWorkspace(QWidget):
             self.hide()
 
 
+def pick_control_window(parent):
+    from window_control import windows, select_window
+    items = windows()
+    if not items:
+        QMessageBox.information(parent, "选择应用窗口", "当前没有可操作的普通应用窗口。")
+        return None
+    labels = [f"{i + 1}. {item[2]}" for i, item in enumerate(items)]
+    label, ok = QInputDialog.getItem(parent, "选择应用窗口", "允许 Glossa 点击客户区、向普通文本框输入", labels, 0, False)
+    if not ok:
+        return None
+    hwnd, pid, _ = items[labels.index(label)]
+    try:
+        return select_window(hwnd, pid)
+    except (OSError, RuntimeError, ValueError) as exc:
+        QMessageBox.information(parent, "窗口不可用", str(exc))
+        return None
+
+
 class DesignatedWorkspaceDialog(QDialog):
     """Ask for one folder Glossa may both read and modify."""
 
     def __init__(self, owner: "GlossaWindow"):
         super().__init__(owner)
         self.notice = ""
-        self.setWindowTitle("指定工作区")
+        self.setWindowTitle("工作区与窗口权限")
         self.setModal(True)
         self.setMinimumWidth(460)
         mat = owner.current_material() if hasattr(owner, "current_material") else "daylight"
@@ -1025,8 +1047,7 @@ class DesignatedWorkspaceDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
         hint = QLabel(
-            "选择所有项目和生成代码的保存文件夹。Glossa 可以修改其中的文件，其他位置只读。"
-            "凭据、私钥和系统目录不会放开。删除会先移到该文件夹里的 Glossa回收站。",
+            "相对路径保存在主工作区。Glossa 也可以通过完整路径读写你添加的其他文件夹。",
             self,
         )
         hint.setObjectName("hintLabel")
@@ -1039,6 +1060,16 @@ class DesignatedWorkspaceDialog(QDialog):
         if status.get("path"):
             self.path_edit.setText(str(status["path"]))
         layout.addWidget(self.path_edit)
+        self.extra_paths = QComboBox(self)
+        self.extra_paths.addItems(status.get("additional_paths", []))
+        layout.addWidget(self.extra_paths)
+        extra_row = QHBoxLayout()
+        for label, handler in (("添加文件夹", self.add_folder), ("移除所选文件夹", self.remove_folder),
+                               ("选择窗口", self.assign_window), ("撤销窗口授权", self.release_window)):
+            button = QPushButton(label, self)
+            button.clicked.connect(handler)
+            extra_row.addWidget(button)
+        layout.addLayout(extra_row)
 
         self.error_label = QLabel("", self)
         self.error_label.setObjectName("errorLabel")
@@ -1052,7 +1083,7 @@ class DesignatedWorkspaceDialog(QDialog):
         browse.clicked.connect(self.browse)
         confirm = QPushButton("确定", self)
         confirm.clicked.connect(self.confirm)
-        clear = QPushButton("取消指定", self)
+        clear = QPushButton("清除常用目录", self)
         clear.clicked.connect(self.clear_assignment)
         cancel = QPushButton("关闭", self)
         cancel.clicked.connect(self.reject)
@@ -1062,6 +1093,35 @@ class DesignatedWorkspaceDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(confirm)
         layout.addLayout(buttons)
+
+    def refresh_folders(self, result):
+        if not result.get("ok"):
+            self.error_label.setText(result.get("message", "目录设置失败。"))
+            return
+        self.path_edit.setText(result["path"])
+        self.extra_paths.clear()
+        self.extra_paths.addItems(result["additional_paths"])
+        self.error_label.setText("目录权限已更新。")
+
+    def add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "添加可读写文件夹")
+        if folder:
+            self.refresh_folders(change_extra_folder(folder))
+
+    def remove_folder(self):
+        if path := self.extra_paths.currentText():
+            self.refresh_folders(change_extra_folder(path, remove=True))
+
+    def assign_window(self):
+        from computer_permissions import set_manual_window
+        if choice := pick_control_window(self):
+            set_manual_window(choice)
+            self.error_label.setText(f"已授权 {choice['exe']} 窗口，直到撤销、窗口关闭或桌宠重启。")
+
+    def release_window(self):
+        from computer_permissions import set_manual_window
+        set_manual_window(None)
+        self.error_label.setText("窗口授权已撤销。")
 
     def browse(self):
         current = self.path_edit.text().strip()
@@ -1437,6 +1497,11 @@ class GlossaWindow(QWidget):
         self.health_timer = QTimer(self)
         self.health_timer.timeout.connect(self.refresh_health_async)
         self.health_timer.start(HEALTH_POLL_INTERVAL_MS)
+        from computer_permissions import set_manual_window
+        set_manual_window(None)
+        self.permission_timer = QTimer(self)
+        self.permission_timer.timeout.connect(self.check_permission_requests)
+        self.permission_timer.start(750)
 
         self.global_hotkey = GlobalHotkey(parent=self)
         self.global_hotkey.activated.connect(self.handle_global_hotkey)
@@ -3113,6 +3178,39 @@ class GlossaWindow(QWidget):
         else:
             self.conversation.status_strip.set_stage(dialog.notice)
 
+    def check_permission_requests(self):
+        from computer_permissions import answer_request, pending_request, request_active
+        if self.shutting_down or QApplication.activeModalWidget():
+            return
+        request = pending_request()
+        if not request:
+            return
+        self.permission_timer.stop()
+        try:
+            folder = request["capability"] == "folder"
+            action = "读写你选择的文件夹" if folder else "点击你选择的窗口、向普通文本框输入"
+            box = QMessageBox(self)
+            box.setWindowTitle("Glossa 申请本轮权限")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(f"本轮允许 Glossa {action}？\n\n你的任务\n{request['task']}\n\n"
+                        f"模型申请的目标\n{request['target']}\n\n模型给出的理由\n{request['reason']}")
+            allow = box.addButton("选择文件夹并允许" if folder else "选择窗口并允许", QMessageBox.ButtonRole.AcceptRole)
+            deny = box.addButton("拒绝", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(deny)
+            box.setEscapeButton(deny)
+            expiry = QTimer(box)
+            expiry.timeout.connect(lambda: None if request_active(request["id"]) else box.reject())
+            expiry.start(500)
+            box.exec()
+            expiry.stop()
+            choice = None
+            if box.clickedButton() is allow:
+                choice = (QFileDialog.getExistingDirectory(self, "仅本轮允许读写此文件夹")
+                          if folder else pick_control_window(self))
+            answer_request(request["id"], choice)
+        finally:
+            self.permission_timer.start()
+
     def hide_input(self):
         self.set_ui_state(UiState.SILENT)
         self.setFocus(Qt.MouseFocusReason)
@@ -3640,6 +3738,11 @@ class GlossaWindow(QWidget):
 
     def build_turn_evidence(self, data: dict) -> list[dict[str, object]]:
         evidence: list[dict[str, object]] = []
+        for citation in data.get("web_citations") or []:
+            if isinstance(citation, dict) and citation.get("url"):
+                title = str(citation.get("title") or citation["url"])
+                evidence.append({"kind": "web_search", "title": title, "url": citation["url"],
+                                 "label": title, "detail": citation["url"]})
         steps = data.get("tool_steps")
         if isinstance(steps, list):
             # Step one is represented by the legacy top-level tool metadata.
@@ -3828,7 +3931,9 @@ class GlossaWindow(QWidget):
         latency_seconds = max(0, int(data.get("latency_ms") or 0)) / 1000
         completed = (bool(data.get("ok")) and delivery == "completed" and not error
                      and not reset_requested and not new_conversation)
-        self.conversation.status_strip.finish_timing(round(latency_seconds), completed=completed)
+        self.conversation.status_strip.finish_timing(
+            round(latency_seconds), completed=completed, estimated_cost_usd=data.get("estimated_cost_usd")
+        )
         if completed and data.get("reply"):
             play_sound("reply_done", enabled=self.audio_enabled)
         self.set_bubble(reply, follow_tail=bool(request_id and data.get("ok") and not reset_requested and not new_conversation))
@@ -3986,9 +4091,19 @@ def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--render-preview":
         return render_preview(Path(sys.argv[2]))
 
-    window = GlossaWindow()
-    window.show()
-    return app.exec()
+    if os.name == "nt":
+        from screen_windows import register_desktop_process
+
+        marker = register_desktop_process()
+    else:
+        marker = None
+    try:
+        window = GlossaWindow()
+        window.show()
+        return app.exec()
+    finally:
+        if marker is not None:
+            marker.Close()
 
 
 if __name__ == "__main__":

@@ -206,6 +206,13 @@ class CancellationToken:
                 )
             self._state = "committed"
 
+    @contextmanager
+    def project_step(self):
+        """Serialize one durable edit and its receipt with cancel; later steps remain cancellable."""
+        with self._lock:
+            self.raise_if_cancelled("before_project_edit")
+            yield
+
     def _retire(self) -> str:
         """Move the token out of the registry and return its prior state."""
 

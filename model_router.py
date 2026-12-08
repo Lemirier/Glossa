@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
@@ -18,7 +19,8 @@ import requests
 
 from app_logging import get_logger
 from chat_modes import MODE_EFFORTS, TAKEOVER_VARIANTS, configured_mode_tiers, normalize_mode
-from llama_runtime import QWEN4_MODEL, local_inference, local_json, private_ollama
+from llama_runtime import OLLAMA_KEEP_LOADED, QWEN4_BASALT_MODEL, QWEN4_MODEL, QWEN4_MODELS, local_inference, local_json, private_ollama
+from memory_selection import SELECTION_SCHEMA
 from cancellation import (
     CancellationToken,
     RequestCancelled,
@@ -29,7 +31,7 @@ from cancellation import (
 from privacy import redact_sensitive_text
 from openai_credentials import read_openai_api_key
 from openai_responses import ResponsesError, responses_events, responses_payload, responses_http_error
-from usage_tracking import current_live_output, report_metrics, usage_call
+from usage_tracking import current_live_output, record_first_text, report_metrics, usage_call
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,6 +55,7 @@ THINKING_LEVEL_LABELS = {"low": "浅思考", "medium": "思考", "high": "深思
 VALID_EMOTIONS = {"idle", "thinking", "happy", "annoyed", "sleepy"}
 VALID_ACTIONS = {"speak", "think", "spark", "twitch", "sleep", "look"}
 VALID_TOOL_NAMES = {
+    "request_permission", "window_inspect", "window_click", "window_type",
     "none",
     "screen_context",
     "screenshot",
@@ -65,6 +68,8 @@ VALID_TOOL_NAMES = {
     "workspace_list",
     "workspace_read",
     "workspace_write",
+    "workspace_test",
+    "workspace_resume",
     "workspace_mkdir",
     "workspace_move",
     "workspace_delete",
@@ -208,6 +213,10 @@ _LATEST_FILE_PROPERTY = {
 }
 OLLAMA_CHAT_TOOLS = [
     _ollama_function_tool(
+        "workspace_resume",
+        "接回同一对话和指定目录中保存的工程目标、修改进度和测试流程。用户要求继续实现之前的工程或应用刚才讨论的工程改动时，先调用此工具；独立任务、只读查询和讨论按当前请求处理。",
+    ),
+    _ollama_function_tool(
         "screen_context",
         "由你自主判断是否调用。当用户要求根据此刻屏幕、窗口、界面或眼前报错回答时读取一次屏幕上下文；普通问答不调用。",
         {"force_refresh": {"type": "boolean"}},
@@ -292,6 +301,39 @@ OLLAMA_CHAT_TOOLS = [
                 },
             },
         },
+    ),
+    _ollama_function_tool(
+        "request_permission",
+        "完成当前任务缺少可写文件夹或普通窗口时，主动向用户申请。target 写所需目标，reason 说明下一步操作。"
+        "用户在桌面独立选择授权对象，本轮等待答复。获准后按回执继续，拒绝后停止相应操作。",
+        {"capability": {"type": "string", "enum": ["folder", "window"]},
+         "target": {"type": "string"}, "reason": {"type": "string"}},
+        ["capability", "target", "reason"],
+    ),
+    _ollama_function_tool(
+        "window_inspect", "列出用户选中窗口的客户区尺寸、可见控件和坐标。先检查再操作。",
+        {}, [],
+    ),
+    _ollama_function_tool(
+        "window_click", "单击已选窗口内的可见位置。使用 window_inspect 返回的窗口标识与客户区坐标。",
+        {"window_id": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}},
+        ["window_id", "x", "y"],
+    ),
+    _ollama_function_tool(
+        "window_type", "在已选窗口的普通 Windows 编辑框插入文本，control 使用 window_inspect 返回的控件 id。",
+        {"window_id": {"type": "string"}, "control": {"type": "string"}, "text": {"type": "string"}},
+        ["window_id", "control", "text"],
+    ),
+    _ollama_function_tool(
+        "workspace_test",
+        "在隔离副本运行 Python 或 Node.js。JavaScript 脚本首行写 // glossa:javascript，再用 require 加载项目模块，"
+        "用内置 assert.equal、assert.deepEqual 等断言；支持 await。浏览器 DOM 需自行提供测试替身。Python 脚本直接写代码。"
+        "files 列出测试需要的全部相对路径（含模板）；script 是测试代码，"
+        "工作目录为副本根目录。用 assert 核对实际结果；调用测试套件时断言运行数与结果。可用标准库和已安装的常用 Web 库。"
+        "例如 Flask 用 app.test_client() 真实请求首页与上传；测试产生的文件只在副本中。",
+        {"files": {"type": "array", "items": {"type": "string"}}, "script": {"type": "string"},
+         "workdir": {"type": "string", "description": "可选项目子目录。files 和脚本都以此为根；默认是指定工作区。"}},
+        ["files", "script"],
     ),
     _ollama_function_tool(
         "workspace_mkdir",
@@ -403,6 +445,13 @@ class ModelRouterError(RuntimeError):
         self.code = code
 
 
+class ToolFormatError(ModelRouterError):
+    """The provider can reissue the call. No part of this response has been dispatched."""
+
+    def __init__(self, message, attempts=None):
+        super().__init__(message, attempts, code="provider_invalid_tool_call")
+
+
 @dataclass(frozen=True)
 class ModelToolCall:
     name: str
@@ -416,6 +465,9 @@ class ProviderStreamResult:
     truncated: bool = False
     tool_calls: tuple[dict[str, Any], ...] = ()
     response_items: tuple[dict[str, Any], ...] = ()
+    estimated_cost_usd: Decimal | None = None
+    searched_web: bool = False
+    web_citations: tuple[dict, ...] = ()
 
 
 ModelEventCallback = Callable[[dict[str, Any]], None]
@@ -906,7 +958,7 @@ def _merge_stream_calls(collected: list[dict], incoming: list) -> None:
             continue
         collected.append(call)
         if len(collected) > MAX_PARALLEL_TOOL_CALLS:
-            raise ModelRouterError("Too many streamed tool calls", code="provider_invalid_tool_call")
+            raise ToolFormatError(f"一次最多可以提交 {MAX_PARALLEL_TOOL_CALLS} 项工具调用")
 
 
 def llama_chat_messages(messages: list[dict]) -> list[dict]:
@@ -957,11 +1009,13 @@ def llama_chat_messages(messages: list[dict]) -> list[dict]:
 def llama_usage_metrics(frame):
     """Normalize per-request OpenAI usage and llama.cpp/Strata decode timings."""
     usage = frame.get("usage") or {}
+    details = usage.get("completion_tokens_details")
     timings = frame.get("timings") or {}
     metrics = {}
     for source, key, dest in ((timings, "predicted_n", "eval_count"),
                               (usage, "completion_tokens", "eval_count"),
-                              (usage, "prompt_tokens", "prompt_eval_count")):
+                              (usage, "prompt_tokens", "prompt_eval_count"),
+                              (details if isinstance(details, dict) else {}, "reasoning_tokens", "reasoning_tokens")):
         value = source.get(key)
         if type(value) is int and value >= 0:
             metrics[dest] = value
@@ -984,7 +1038,8 @@ def llama_chat_events(lines):
         data = raw[5:].strip()
         if data == "[DONE]":
             if finish:
-                yield {"done": True, "done_reason": finish, "message": {"tool_calls": list(calls.values())}, **metrics}
+                ordered = [calls[index] for index in sorted(calls)]
+                yield {"done": True, "done_reason": finish, "message": {"tool_calls": ordered}, **metrics}
             return
         try:
             frame = json.loads(data)
@@ -1005,8 +1060,10 @@ def llama_chat_events(lines):
             delta = choice.get("delta") or {}
             for fragment in delta.get("tool_calls") or ():
                 index = fragment.get("index", 0)
-                if type(index) is not int or not 0 <= index < MAX_PARALLEL_TOOL_CALLS:
-                    raise ModelRouterError("Invalid tool index", code="provider_invalid_tool_call")
+                if type(index) is not int or index < 0:
+                    raise ToolFormatError("工具调用的分片序号必须是非负整数")
+                if index >= MAX_PARALLEL_TOOL_CALLS:
+                    raise ToolFormatError(f"工具分片序号 {index} 超出本批范围 0 至 {MAX_PARALLEL_TOOL_CALLS - 1}")
                 call = calls.setdefault(index, {"function": {"name": "", "arguments": ""}})
                 if fragment.get("id"):
                     call["id"] = fragment["id"]
@@ -1028,6 +1085,10 @@ def collect_ollama_stream(
     saw_event = False
     completed = False
     done_reason = ""
+    estimated_cost_usd = None
+    cited_content = None
+    searched_web = False
+    web_citations = ()
     tool_calls: list[dict] = []
     thinking_filter = _InlineThinkingFilter()
     progress = current_live_output()
@@ -1083,6 +1144,8 @@ def collect_ollama_stream(
                 )
 
             saw_event = True
+            if openai_items is not None and event.get("web_search_started"):
+                inference_phase("web_search", "正在使用 OpenAI 联网搜索…")
             if event.get("error"):
                 raise ModelRouterError(
                     f"Provider stream failed: {event['error']}",
@@ -1113,6 +1176,8 @@ def collect_ollama_stream(
                     text_content = content if isinstance(content, str) else str(content)
                     visible_content = thinking_filter.feed(text_content)
                     if visible_content:
+                        if not chunks:
+                            record_first_text()
                         chunks.append(visible_content)
                         _safe_callback(content_callback, visible_content, "provider_content")
                     if token is not None:
@@ -1122,6 +1187,11 @@ def collect_ollama_stream(
                     _merge_stream_calls(tool_calls, raw_tool_calls)
 
             if event.get("done") is True:
+                if openai_items is not None:
+                    estimated_cost_usd = event.get("estimated_cost_usd")
+                    cited_content = event.get("cited_content")
+                    searched_web = event["searched_web"]
+                    web_citations = event["web_citations"]
                 report_metrics(event)
                 completed = True
                 done_reason = str(event.get("done_reason") or "").lower()
@@ -1137,14 +1207,23 @@ def collect_ollama_stream(
             token.raise_if_cancelled("provider_stream_result")
         visible_tail = thinking_filter.finish()
         if visible_tail:
+            if not chunks:
+                record_first_text()
             chunks.append(visible_tail)
             _safe_callback(content_callback, visible_tail, "provider_content")
+        content = "".join(chunks)
+        if cited_content is not None:
+            final_filter = _InlineThinkingFilter()
+            content = final_filter.feed(cited_content) + final_filter.finish()
         return ProviderStreamResult(
-            content="".join(chunks),
+            content=content,
             done_reason=done_reason or "stop",
             truncated=done_reason == "length",
             tool_calls=tuple(tool_calls),
             response_items=tuple(openai_items or ()),
+            estimated_cost_usd=estimated_cost_usd,
+            searched_web=searched_web,
+            web_citations=web_citations,
         )
     except RequestCancelled:
         raise
@@ -1193,76 +1272,79 @@ def _matches_json_schema_type(value: Any, expected: Any) -> bool:
     return False
 
 
-def _matches_json_schema(value: Any, schema: Any) -> bool:
-    """Validate the small JSON-Schema subset used by Ollama function tools."""
+def _tool_argument_error(value: Any, schema: Any, path: str) -> str | None:
+    """Report the first mismatch using schema field names, never supplied argument values."""
 
     if isinstance(schema, bool):
-        return schema
+        return None if schema else f"{path} 不接受此参数"
     if not isinstance(schema, dict):
-        return False
+        return f"{path} 参数定义无效"
 
     expected_type = schema.get("type")
     if expected_type is not None and not _matches_json_schema_type(value, expected_type):
-        return False
+        return f"{path} 需要 {expected_type} 类型"
 
     enum = schema.get("enum")
     if enum is not None:
         if not isinstance(enum, list) or value not in enum:
-            return False
+            return f"{path} 的取值须属于工具声明的枚举"
 
     if isinstance(value, dict):
         properties = schema.get("properties", {})
         required = schema.get("required", [])
         additional = schema.get("additionalProperties", True)
         if not isinstance(properties, dict) or not isinstance(required, list):
-            return False
-        if any(not isinstance(name, str) or name not in value for name in required):
-            return False
+            return f"{path} 对象定义无效"
+        for name in required:
+            if not isinstance(name, str) or name not in value:
+                return f"{path}.{name} 为必填字段"
         for name, item in value.items():
             if not isinstance(name, str):
-                return False
+                return f"{path} 字段名必须为字符串"
             item_schema = properties.get(name)
             if item_schema is not None:
-                if not _matches_json_schema(item, item_schema):
-                    return False
+                error = _tool_argument_error(item, item_schema, f"{path}.{name}")
+                if error:
+                    return error
                 continue
             if additional is False:
-                return False
-            if isinstance(additional, dict) and not _matches_json_schema(item, additional):
-                return False
-            if additional is not True and not isinstance(additional, dict):
-                return False
+                return f"{path} 含有未声明字段，可用字段为 {', '.join(properties) or '（无）'}"
+            if additional is not True:
+                error = _tool_argument_error(item, additional, path)
+                if error:
+                    return error
 
     if isinstance(value, list):
         minimum_items = schema.get("minItems")
         maximum_items = schema.get("maxItems")
         if isinstance(minimum_items, int) and len(value) < minimum_items:
-            return False
+            return f"{path} 至少需要 {minimum_items} 项"
         if isinstance(maximum_items, int) and len(value) > maximum_items:
-            return False
+            return f"{path} 最多允许 {maximum_items} 项"
         item_schema = schema.get("items")
-        if item_schema is not None and any(
-            not _matches_json_schema(item, item_schema) for item in value
-        ):
-            return False
+        if item_schema is not None:
+            for index, item in enumerate(value):
+                error = _tool_argument_error(item, item_schema, f"{path}[{index}]")
+                if error:
+                    return error
 
     if isinstance(value, str):
         minimum_length = schema.get("minLength")
         maximum_length = schema.get("maxLength")
         if isinstance(minimum_length, int) and len(value) < minimum_length:
-            return False
+            return f"{path} 至少需要 {minimum_length} 个字符"
         if isinstance(maximum_length, int) and len(value) > maximum_length:
-            return False
+            return f"{path} 最多允许 {maximum_length} 个字符"
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum = schema.get("minimum")
         maximum = schema.get("maximum")
         if isinstance(minimum, (int, float)) and value < minimum:
-            return False
+            return f"{path} 的最小值为 {minimum}"
         if isinstance(maximum, (int, float)) and value > maximum:
-            return False
+            return f"{path} 的最大值为 {maximum}"
 
-    return True
+    return None
 
 
 def _provided_tool_parameter_schemas(
@@ -1294,53 +1376,52 @@ def _parse_one_native_tool_call(
         raise ModelRouterError("Provider selected an unknown tool", code="provider_invalid_tool_call")
     if parameter_schemas is not None and name not in parameter_schemas:
         raise ModelRouterError(
-            "Provider selected a tool that was not offered for this request",
+            f"本步未提供 {name} 工具",
             code="provider_invalid_tool_call",
         )
     arguments = function.get("arguments")
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
-        except (TypeError, ValueError) as exc:
-            raise ModelRouterError(
-                "Provider returned invalid tool arguments",
-                code="provider_invalid_tool_call",
-            ) from exc
+        except ValueError as exc:
+            position = f"（第 {exc.lineno} 行第 {exc.colno} 列）" if isinstance(exc, json.JSONDecodeError) else ""
+            raise ToolFormatError(f"{name} 参数不是有效 JSON 对象{position}") from exc
     if not isinstance(arguments, dict):
-        raise ModelRouterError("Provider returned invalid tool arguments", code="provider_invalid_tool_call")
+        raise ToolFormatError(f"{name} 参数需要 JSON 对象")
     parameter_schema = None if parameter_schemas is None else parameter_schemas.get(name)
-    if parameter_schema is not None and not _matches_json_schema(arguments, parameter_schema):
-        raise ModelRouterError(
-            "Provider returned tool arguments that do not match the offered schema",
-            code="provider_invalid_tool_call",
-        )
+    if parameter_schema is not None:
+        error = _tool_argument_error(arguments, parameter_schema, name)
+        if error:
+            raise ToolFormatError(error)
     return ModelToolCall(name=name, arguments=dict(arguments))
 
 
 def parse_native_tool_call_list(
     value: tuple[dict[str, Any], ...],
     allowed_tools: Iterable[dict[str, Any]] | None = None,
+    *, serial_project: bool = False,
 ) -> tuple[ModelToolCall, ...]:
     """Parse one step of native calls.
 
     Zero calls is an ordinary answer. One call may be any offered tool.
-    Two to four calls are accepted only when every call is read-only.
-    A mutation combined with anything else, more than one mutation, or more
-    than four calls is rejected before anything runs.
+    Ordinary chat batches reads only. The project loop can execute a validated
+    list of project operations serially and stops on the first failure.
     """
 
     if not value:
         return ()
     if len(value) > MAX_PARALLEL_TOOL_CALLS:
-        raise ModelRouterError(
-            "Provider returned more than 4 tool calls in one step",
-            code="provider_invalid_tool_call",
-        )
+        raise ToolFormatError(f"Provider returned more than {MAX_PARALLEL_TOOL_CALLS} tool calls in one step")
     parameter_schemas = None
     if allowed_tools is not None:
         parameter_schemas = _provided_tool_parameter_schemas(allowed_tools)
     calls = tuple(_parse_one_native_tool_call(raw_call, parameter_schemas) for raw_call in value)
-    if len(calls) > 1 and any(call.name not in PARALLEL_READ_TOOLS for call in calls):
+    project_batch = (serial_project and parameter_schemas is not None and
+                     parameter_schemas.keys() <= {"workspace_read", "workspace_list", "workspace_mkdir",
+                                                  "workspace_write", "workspace_test", "request_permission",
+                                                  "window_inspect", "window_click", "window_type"}
+                     and all(call.name != "request_permission" for call in calls))
+    if len(calls) > 1 and not project_batch and any(call.name not in PARALLEL_READ_TOOLS for call in calls):
         raise ModelRouterError(
             "Provider returned multiple tool calls; only read-only tools can run together",
             code="provider_invalid_tool_call",
@@ -1386,25 +1467,6 @@ def classify_model_error(exc: Exception) -> str:
     return exc.__class__.__name__
 
 
-def summarize_attempt_failure(attempts: list[dict[str, str]]) -> str:
-    errors = [item.get("error", "") for item in attempts if item.get("status") != "ok"]
-    if errors and all(error == "response_quality" for error in errors):
-        return "response_quality"
-    for code in (
-        "provider_unreachable",
-        "provider_timeout",
-        "provider_http_error",
-        "provider_stream_incomplete",
-        "provider_invalid_stream",
-        "provider_invalid_tool_call",
-        "provider_stream_error",
-        "provider_request_error",
-    ):
-        if code in errors:
-            return code
-    return errors[-1] if errors else "model_router_failed"
-
-
 @dataclass(frozen=True)
 class ModelConfig:
     tier: str
@@ -1439,7 +1501,7 @@ class ModelConfig:
 
     @property
     def uses_qwen4_runtime(self) -> bool:
-        return self.provider in ("llamacpp", "strata") and self.model_name == QWEN4_MODEL
+        return self.provider in ("llamacpp", "basalt", "strata") and self.model_name in QWEN4_MODELS
 
     def llama_template_kwargs(self, effort):
         if self.uses_qwen4_runtime:
@@ -1490,6 +1552,20 @@ def input_token_budget(cfg: ModelConfig) -> int:
 _OUTPUT_BUDGET: ContextVar[int | None] = ContextVar("glossa_output_budget", default=None)
 _ROLLING_TURN = ContextVar("glossa_rolling_turn", default=None)
 _STRATA_REQUESTED = ContextVar("glossa_strata_requested", default=False)
+_PROJECT_GENERATION = ContextVar("glossa_project_generation", default=False)
+_PROJECT_ACTION_REQUIRED = ContextVar("glossa_project_action_required", default=False)
+
+
+@contextmanager
+def project_model_routing(*, require_action=False):
+    """Apply engineering output budgets for this project request."""
+    token = _PROJECT_GENERATION.set(True)
+    action_token = _PROJECT_ACTION_REQUIRED.set(require_action)
+    try:
+        yield
+    finally:
+        _PROJECT_ACTION_REQUIRED.reset(action_token)
+        _PROJECT_GENERATION.reset(token)
 
 
 def budgeted_config(cfg: ModelConfig) -> ModelConfig:
@@ -1566,6 +1642,33 @@ def fit_messages_to_context(messages: list[dict[str, Any]], cfg: ModelConfig) ->
     return fitted
 
 
+def _estimate_image_url_tokens(messages: Iterable[dict[str, Any]]) -> int:
+    """Estimate vision tokens for inline data-URI images when /apply-template keeps only one placeholder."""
+    extra = 0
+    for message in messages or ():
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            url = str((part.get("image_url") or {}).get("url") or "")
+            tokens = 2048
+            if url.startswith("data:image/") and ";base64," in url:
+                try:
+                    import base64
+                    import io
+                    from PIL import Image
+                    raw = base64.b64decode(url.split(";base64,", 1)[1], validate=False)
+                    with Image.open(io.BytesIO(raw)) as img:
+                        w, h = img.size
+                    tokens = min(16384, max(256, math.ceil(w / 22) * math.ceil(h / 22) + 16))
+                except Exception:
+                    tokens = 2048
+            extra += tokens
+    return extra
+
+
 def llama_prompt_tokens(url: str, headers: dict, payload: dict, timeout: tuple) -> int:
     """Measure the same tool definitions, reasoning mode and chat template used for inference."""
     root = url.rsplit("/", 3)[0]
@@ -1585,7 +1688,7 @@ def llama_prompt_tokens(url: str, headers: dict, payload: dict, timeout: tuple) 
                 unregister()
             response.close()
 
-    if payload.get("model") == QWEN4_MODEL:
+    if payload.get("glossa_count_only") or payload.get("model") == QWEN4_MODEL:
         endpoint = "/v1/chat/completions" if payload.get("glossa_count_only") else "/v1/chat/completions/input_tokens"
         count = post(endpoint, payload).get("input_tokens")
         if type(count) is not int or count < 0:
@@ -1597,7 +1700,7 @@ def llama_prompt_tokens(url: str, headers: dict, payload: dict, timeout: tuple) 
     result = post("/tokenize", {"content": rendered["prompt"], "add_special": True, "parse_special": True})
     if not isinstance(result.get("tokens"), list):
         raise ModelRouterError("Invalid llama.cpp token count", code="provider_invalid_stream")
-    return len(result["tokens"])
+    return len(result["tokens"]) + _estimate_image_url_tokens(payload.get("messages"))
 
 
 def fit_llama_prompt(messages: list[dict], budget: int, count: Callable[[list[dict]], int]) -> list[dict]:
@@ -1746,6 +1849,9 @@ class ModelOutput:
     # In-flight Responses API function continuation only; excluded from to_response().
     response_items: tuple[dict[str, Any], ...] = ()
 
+    searched_web: bool = False
+    web_citations: tuple[dict, ...] = ()
+
     def to_response(self) -> dict[str, Any]:
         workspace = normalize_workspace(self.workspace)
         if workspace["kind"] == "code" and self.workspace:
@@ -1767,6 +1873,8 @@ class ModelOutput:
             "model_tier": self.model_tier,
             "model": self.model_name,
             "provider": self.provider,
+            **({"searched_web": True} if self.searched_web else {}),
+            **({"web_citations": list(self.web_citations)} if self.web_citations else {}),
             "raw_len": len(self.raw_text),
             "model_latency_ms": self.latency_ms,
             "model_attempts": self.attempts or [],
@@ -1887,7 +1995,8 @@ def parse_native_model_content(
 
     tool_calls: tuple[ModelToolCall, ...] = ()
     if not provider_result.truncated:
-        tool_calls = parse_native_tool_call_list(provider_result.tool_calls, allowed_tools)
+        tool_calls = parse_native_tool_call_list(provider_result.tool_calls, allowed_tools,
+                                                serial_project=_PROJECT_GENERATION.get())
     first = tool_calls[0] if tool_calls else None
     return {
         "text": normalize_text(provider_result.content),
@@ -2097,12 +2206,9 @@ def load_model_settings(path: Path = CONFIG_PATH) -> tuple[dict[str, ModelConfig
     if serious_mode not in configs:
         serious_mode = default_mode
 
-    configured_order = data.get("fallback_order", ["large", "medium"])
-    fallback_order = [str(tier) for tier in configured_order if str(tier) in configs]
-    if not fallback_order:
-        fallback_order = list(configs)
+    # Keep the settings tuple compatible with existing callers; legacy fallback lists are ignored.
+    return configs, default_mode, serious_mode, []
 
-    return configs, default_mode, serious_mode, fallback_order
 
 
 def load_model_configs(path: Path = CONFIG_PATH) -> dict[str, ModelConfig]:
@@ -2176,17 +2282,8 @@ class ModelRouter:
         return result
 
     def fallback_chain(self, requested_tier: str) -> list[str]:
-        if requested_tier in self.configs and self.configs[requested_tier].provider == "openai":
-            return [requested_tier]
-        if requested_tier == "casual" and requested_tier not in self.fallback_order:
-            return [requested_tier]
-        if requested_tier not in self.fallback_order:
-            requested_tier = self.default_mode
-        # Always try the requested tier first, then every remaining configured
-        # fallback.  This lets normal mode escalate from medium to large instead
-        # of having a one-item "fallback" chain.
-        return [requested_tier] + [tier for tier in self.fallback_order
-                                   if tier != requested_tier and self.configs[tier].provider != "openai"]
+        """Single-tier route, including for integrations that query the legacy fallback API."""
+        return [requested_tier]
 
     def generate(
         self,
@@ -2203,13 +2300,22 @@ class ModelRouter:
         tools: list[dict[str, Any]] | None = None,
         reasoning_hint: bool = False,
         reasoning_effort: str | None = None,
+        require_web_search: bool = False,
     ) -> ModelOutput:
         """Generate one response, optionally exposing it to request cancellation."""
 
         with cancellation_scope(request_id):
             selected_schema = (response_schema or MODEL_RESPONSE_SCHEMA) if structured else None
             schema_token = _PROVIDER_RESPONSE_SCHEMA.set(selected_schema)
-            tools_token = _PROVIDER_TOOLS.set(list(tools) if tools else None)
+            offered = list(tools or ())
+            if self.config_for_mode(mode).provider == "openai":
+                # A hosted search is executed by the API. Only local functions
+                # remain eligible for Glossa's function-call dispatcher.
+                offered = [
+                    {"type": "web_search", "required": require_web_search}
+                    if t["function"]["name"] == "web_search" else t for t in offered
+                ]
+            tools_token = _PROVIDER_TOOLS.set(offered or None)
             plain_token = _PROVIDER_PLAIN_TEXT.set(not structured)
             hint_token = _PROVIDER_REASONING_HINT.set(bool(reasoning_hint))
             events_token = _PROVIDER_EVENTS.set(event_callback)
@@ -2222,7 +2328,6 @@ class ModelRouter:
                     mode=mode,
                     reasoning_effort=reasoning_effort,
                     output_validator=output_validator,
-                    quality_retry_instruction=quality_retry_instruction,
                     event_callback=event_callback,
                 )
             finally:
@@ -2240,322 +2345,209 @@ class ModelRouter:
         mode: str = "normal",
         reasoning_effort: str | None = None,
         output_validator: Callable[[ModelOutput], bool] | None = None,
-        quality_retry_instruction: str = "",
         event_callback: ModelEventCallback | None = None,
     ) -> ModelOutput:
         raise_if_cancelled("generation_start")
         requested_mode = normalize_mode(mode)
-        requested_tier = self.tier_for_mode(requested_mode)
-        requested_model = self.configs[requested_tier].model_name
-        attempts: list[dict[str, str]] = []
-
-        candidates = [budgeted_config(self.configs[tier]) for tier in self.fallback_chain(requested_tier)]
-        if _STRATA_REQUESTED.get() and requested_mode == "serious" and candidates[0].uses_qwen4_runtime:
+        tier = self.tier_for_mode(requested_mode)
+        cfg = budgeted_config(self.configs[tier])
+        if _STRATA_REQUESTED.get() and requested_mode == "serious" and cfg.uses_qwen4_runtime:
             if any(message.get("images") for message in messages):
                 inference_phase("model_load", "图片交给第三档的本地视觉引擎处理…")
             else:
-                candidates.insert(0, replace(candidates[0], provider="strata"))
-        for tier_index, cfg in enumerate(candidates):
-            raise_if_cancelled("fallback_boundary")
-            tier = cfg.tier
-            if tier == requested_tier and reasoning_effort is not None:
-                if reasoning_effort not in MODE_EFFORTS[requested_mode]:
-                    raise ValueError("Unsupported reasoning effort for mode")
-                cfg = replace(cfg, thinking=reasoning_effort)
-            attempt_messages = messages
-            max_quality_attempts = 2 if output_validator is not None else 1
+                cfg = replace(cfg, provider="strata")
+        if reasoning_effort is not None:
+            if reasoning_effort not in MODE_EFFORTS[requested_mode]:
+                raise ValueError("Unsupported reasoning effort for mode")
+            cfg = replace(cfg, thinking=reasoning_effort)
 
-            if tier_index:
-                raise_if_cancelled("fallback_start")
-                previous_cfg = candidates[tier_index - 1]
-                _safe_callback(
-                    event_callback,
-                    {"type": "reset", "reason": "fallback"},
-                    "model_event",
+        raise_if_cancelled("attempt_start")
+        started = time.perf_counter()
+        _safe_callback(
+            event_callback,
+            {
+                "type": "status",
+                "phase": "attempt_started",
+                "tier": tier,
+                "model": cfg.model_name,
+                "attempt": 1,
+                "max_attempts": 1,
+                "message": f"{'Strata · ' if cfg.provider == 'strata' else ''}{cfg.model_name} 正在生成…",
+            },
+            "model_event",
+        )
+        LOGGER.info(
+            "model_attempt_started mode=%s tier=%s model=%s attempt=%d/%d",
+            requested_mode,
+            tier,
+            cfg.model_name,
+            1,
+            1,
+        )
+        plain_text = _PROVIDER_PLAIN_TEXT.get()
+        delta_emitter = (
+            _PlainTextDeltaEmitter(event_callback)
+            if plain_text
+            else _TextDeltaEmitter(event_callback)
+        )
+        callback_token = _PROVIDER_CONTENT_CALLBACK.set(delta_emitter.feed)
+        try:
+            raise_if_cancelled("provider_call")
+            provider_result = coerce_provider_result(
+                self.call_provider(cfg, messages, keep_alive)
+            )
+            raise_if_cancelled("provider_result")
+            raw_text = provider_result.content
+            # Custom/test providers may return a complete value without
+            # going through collect_ollama_stream. Feeding it here is
+            # idempotent for the real streaming provider because the
+            # parser has already completed its root text value.
+            if isinstance(delta_emitter, _PlainTextDeltaEmitter):
+                delta_emitter.feed_complete(raw_text)
+            else:
+                delta_emitter.feed(raw_text)
+            delta_emitter.flush()
+            raise_if_cancelled("provider_content_delivered")
+            if plain_text:
+                parsed = parse_native_model_content(
+                    provider_result,
+                    normalize_text,
+                    _PROVIDER_TOOLS.get() or [],
                 )
-                if previous_cfg.provider == "strata" and cfg.provider == "llamacpp":
-                    fallback_message = "Strata 未完成本轮，正在用第三档默认引擎重试…"
-                elif previous_cfg.model_name == cfg.model_name:
-                    # Both modes may share one set of weights and differ only in
-                    # reasoning effort; say what actually changes.
-                    fallback_message = (
-                        f"换个方式重试…（{previous_cfg.thinking_label} → {cfg.thinking_label}）"
-                    )
-                else:
-                    fallback_message = f"切换模型…（{previous_cfg.model_name} → {cfg.model_name}）"
-                _safe_callback(
-                    event_callback,
-                    {
-                        "type": "status",
-                        "phase": "fallback",
-                        "from_model": previous_cfg.model_name,
-                        "to_model": cfg.model_name,
-                        "message": fallback_message,
-                    },
-                    "model_event",
+            else:
+                parsed = (
+                    parse_truncated_model_content(raw_text, normalize_text)
+                    if provider_result.truncated
+                    else parse_model_content(raw_text, normalize_text)
                 )
+            raise_if_cancelled("response_parsed")
+            output = ModelOutput(
+                text=parsed["text"],
+                emotion=parsed["emotion"],
+                action=parsed["action"],
+                intensity=parsed["intensity"],
+                duration_ms=parsed["duration_ms"],
+                tool_name=parsed["tool_name"],
+                tool_args=parsed["tool_args"],
+                tool_calls=parsed.get("tool_calls") or None,
+                response_items=provider_result.response_items,
+                searched_web=provider_result.searched_web,
+                web_citations=provider_result.web_citations,
+                workspace=parsed["workspace"],
+                mode=requested_mode,
+                model_tier=tier,
+                model_name=cfg.model_name,
+                provider=cfg.provider,
+                raw_text=raw_text,
+                latency_ms=round((time.perf_counter() - started) * 1000),
+                truncated=provider_result.truncated,
+                truncation_reason="token_limit" if provider_result.truncated else None,
+            )
 
-            for quality_attempt in range(max_quality_attempts):
-                raise_if_cancelled("attempt_start")
-                started = time.perf_counter()
-                _safe_callback(
-                    event_callback,
-                    {
-                        "type": "status",
-                        "phase": "attempt_started",
-                        "tier": tier,
-                        "model": cfg.model_name,
-                        "attempt": quality_attempt + 1,
-                        "max_attempts": max_quality_attempts,
-                        "message": f"{'Strata · ' if cfg.provider == 'strata' else ''}{cfg.model_name} 正在生成…",
-                    },
-                    "model_event",
-                )
-                LOGGER.info(
-                    "model_attempt_started mode=%s tier=%s model=%s attempt=%d/%d",
-                    requested_mode,
+            workspace = output.workspace if isinstance(output.workspace, dict) else {}
+            has_usable_truncated_result = bool(output.text.strip()) or bool(
+                workspace.get("kind") == "code"
+                and str(workspace.get("content") or "").strip()
+            )
+            if provider_result.truncated and has_usable_truncated_result:
+                raise_if_cancelled("truncated_result")
+                LOGGER.warning(
+                    "model_attempt_truncated tier=%s model=%s raw_chars=%d latency_ms=%d",
                     tier,
                     cfg.model_name,
-                    quality_attempt + 1,
-                    max_quality_attempts,
+                    len(raw_text),
+                    output.latency_ms,
                 )
-                plain_text = _PROVIDER_PLAIN_TEXT.get()
-                delta_emitter = (
-                    _PlainTextDeltaEmitter(event_callback)
-                    if plain_text
-                    else _TextDeltaEmitter(event_callback)
+                output.text = f"{output.text.rstrip()}\n\n{TRUNCATION_NOTICE}".strip()
+                output.attempts = [
+                    {
+                        "tier": tier,
+                        "model": cfg.model_name,
+                        "status": "truncated",
+                        "error": "token_limit",
+                    }
+                ]
+                raise_if_cancelled("generation_return")
+                return output
+
+            truncated_without_visible_result = (
+                provider_result.truncated and not has_usable_truncated_result
+            )
+            validation_rejected = truncated_without_visible_result or (
+                output_validator is not None and not output_validator(output)
+            )
+            raise_if_cancelled("response_validated")
+            if validation_rejected:
+                workspace_kind = "none"
+                if isinstance(output.workspace, dict):
+                    workspace_kind = str(output.workspace.get("kind") or "none")
+                LOGGER.warning(
+                    "model_attempt_rejected tier=%s model=%s attempt=%d/%d "
+                    "latency_ms=%d text_chars=%d tool=%s workspace=%s finish=%s raw_calls=%d sample=%r",
+                    tier,
+                    cfg.model_name,
+                    1,
+                    1,
+                    output.latency_ms,
+                    len(output.text),
+                    output.tool_name,
+                    workspace_kind,
+                    provider_result.done_reason,
+                    len(provider_result.tool_calls),
+                    _rejection_sample(output.text),
                 )
-                callback_token = _PROVIDER_CONTENT_CALLBACK.set(delta_emitter.feed)
-                try:
-                    raise_if_cancelled("provider_call")
-                    provider_result = coerce_provider_result(
-                        self.call_provider(cfg, attempt_messages, keep_alive)
-                    )
-                    raise_if_cancelled("provider_result")
-                    raw_text = provider_result.content
-                    # Custom/test providers may return a complete value without
-                    # going through collect_ollama_stream. Feeding it here is
-                    # idempotent for the real streaming provider because the
-                    # parser has already completed its root text value.
-                    if isinstance(delta_emitter, _PlainTextDeltaEmitter):
-                        delta_emitter.feed_complete(raw_text)
-                    else:
-                        delta_emitter.feed(raw_text)
-                    delta_emitter.flush()
-                    raise_if_cancelled("provider_content_delivered")
-                    if plain_text:
-                        parsed = parse_native_model_content(
-                            provider_result,
-                            normalize_text,
-                            _PROVIDER_TOOLS.get() or [],
-                        )
-                    else:
-                        parsed = (
-                            parse_truncated_model_content(raw_text, normalize_text)
-                            if provider_result.truncated
-                            else parse_model_content(raw_text, normalize_text)
-                        )
-                    raise_if_cancelled("response_parsed")
-                    output = ModelOutput(
-                        text=parsed["text"],
-                        emotion=parsed["emotion"],
-                        action=parsed["action"],
-                        intensity=parsed["intensity"],
-                        duration_ms=parsed["duration_ms"],
-                        tool_name=parsed["tool_name"],
-                        tool_args=parsed["tool_args"],
-                        tool_calls=parsed.get("tool_calls") or None,
-                        response_items=provider_result.response_items,
-                        workspace=parsed["workspace"],
-                        mode=requested_mode,
-                        model_tier=tier,
-                        model_name=cfg.model_name,
-                        provider=cfg.provider,
-                        fallback_from=requested_model if tier != requested_tier else None,
-                        raw_text=raw_text,
-                        latency_ms=round((time.perf_counter() - started) * 1000),
-                        truncated=provider_result.truncated,
-                        truncation_reason="token_limit" if provider_result.truncated else None,
-                    )
+                code = "response_quality"
+                if truncated_without_visible_result:
+                    code = "project_output_limit" if _PROJECT_GENERATION.get() else "output_limit"
+                raise ModelRouterError("No usable model output", code=code)
 
-                    workspace = output.workspace if isinstance(output.workspace, dict) else {}
-                    has_usable_truncated_result = bool(output.text.strip()) or bool(
-                        workspace.get("kind") == "code"
-                        and str(workspace.get("content") or "").strip()
-                    )
-                    if provider_result.truncated and has_usable_truncated_result:
-                        raise_if_cancelled("truncated_result")
-                        LOGGER.warning(
-                            "model_attempt_truncated tier=%s model=%s raw_chars=%d latency_ms=%d",
-                            tier,
-                            cfg.model_name,
-                            len(raw_text),
-                            output.latency_ms,
-                        )
-                        output.text = f"{output.text.rstrip()}\n\n{TRUNCATION_NOTICE}".strip()
-                        output.attempts = attempts + [
-                            {
-                                "tier": tier,
-                                "model": cfg.model_name,
-                                "status": "truncated",
-                                "error": "token_limit",
-                            }
-                        ]
-                        raise_if_cancelled("generation_return")
-                        return output
-
-                    truncated_without_visible_result = (
-                        provider_result.truncated and not has_usable_truncated_result
-                    )
-                    validation_rejected = truncated_without_visible_result or (
-                        output_validator is not None and not output_validator(output)
-                    )
-                    raise_if_cancelled("response_validated")
-                    if validation_rejected:
-                        workspace_kind = "none"
-                        if isinstance(output.workspace, dict):
-                            workspace_kind = str(output.workspace.get("kind") or "none")
-                        LOGGER.warning(
-                            "model_attempt_rejected tier=%s model=%s attempt=%d/%d "
-                            "latency_ms=%d text_chars=%d tool=%s workspace=%s sample=%r",
-                            tier,
-                            cfg.model_name,
-                            quality_attempt + 1,
-                            max_quality_attempts,
-                            output.latency_ms,
-                            len(output.text),
-                            output.tool_name,
-                            workspace_kind,
-                            _rejection_sample(output.text),
-                        )
-                        attempts.append(
-                            {
-                                "tier": tier,
-                                "model": cfg.model_name,
-                                "status": "rejected",
-                                "error": "response_quality",
-                            }
-                        )
-                        if quality_attempt + 1 < max_quality_attempts:
-                            raise_if_cancelled("quality_retry_start")
-                            _safe_callback(
-                                event_callback,
-                                {"type": "reset", "reason": "quality_retry"},
-                                "model_event",
-                            )
-                            _safe_callback(
-                                event_callback,
-                                {
-                                    "type": "status",
-                                    "phase": "quality_retry",
-                                    "model": cfg.model_name,
-                                    "attempt": quality_attempt + 2,
-                                    "max_attempts": max_quality_attempts,
-                                    "message": (
-                                        "完整性检查未通过，"
-                                        f"重试 {quality_attempt + 2}/{max_quality_attempts}"
-                                    ),
-                                },
-                                "model_event",
-                            )
-                            if truncated_without_visible_result:
-                                instruction = (
-                                    "上一轮把输出预算耗尽在内部推理中，没有留下任何可见答案。"
-                                    "请压缩内部推理，并优先给出直接、完整的最终回答。"
-                                )
-                            else:
-                                instruction = quality_retry_instruction or (
-                                    "The previous response did not answer the user's request. "
-                                    "Answer the original request directly and completely."
-                                )
-                            # Keep the original request and retry instruction in
-                            # one protected current message.  The former shape
-                            # appended a rejected assistant turn; context fitting
-                            # could then delete both that turn and the original
-                            # request, leaving only "answer the original" with no
-                            # original request left to answer.
-                            # A tool transcript must stay intact: the retry is a
-                            # short user message after the tool results, and the
-                            # fitter keeps that exchange with the request.
-                            if messages and messages[-1].get("role") == "user":
-                                original_request = str(messages[-1].get("content") or "")
-                                retry_message = (
-                                    f"{original_request}\n\n"
-                                    "[系统完整性重试要求]\n"
-                                    f"{instruction}"
-                                )
-                                attempt_messages = messages[:-1] + [
-                                    {**messages[-1], "role": "user", "content": retry_message}
-                                ]
-                            else:
-                                attempt_messages = list(messages) + [
-                                    {
-                                        "role": "user",
-                                        "content": "[系统完整性重试要求]\n" + instruction,
-                                    }
-                                ]
-                        raise_if_cancelled("quality_retry_boundary")
-                        continue
-
-                    raise_if_cancelled("generation_return")
-                    output.attempts = attempts + [
-                        {"tier": tier, "model": cfg.model_name, "status": "ok"}
-                    ]
-                    LOGGER.info(
-                        "model_attempt_completed tier=%s model=%s latency_ms=%d",
-                        tier,
-                        cfg.model_name,
-                        output.latency_ms,
-                    )
-                    return output
-                except RequestCancelled:
-                    LOGGER.info(
-                        "model_attempt_cancelled mode=%s tier=%s model=%s attempt=%d/%d",
-                        requested_mode,
-                        tier,
-                        cfg.model_name,
-                        quality_attempt + 1,
-                        max_quality_attempts,
-                    )
-                    raise
-                except Exception as exc:
-                    # A concurrent cancel can race with a provider/parse error.
-                    # Cancellation wins and must never enter the fallback chain.
-                    raise_if_cancelled("attempt_failure")
-                    error_code = classify_model_error(exc)
-                    LOGGER.warning(
-                        "model_attempt_failed tier=%s model=%s error=%s",
-                        tier,
-                        cfg.model_name,
-                        error_code,
-                    )
-                    attempts.append(
-                        {
-                            "tier": tier,
-                            "model": cfg.model_name,
-                            "status": "failed",
-                            "provider": cfg.provider,
-                            "error": error_code,
-                            "detail": str(exc)[:240],
-                        }
-                    )
-                    if error_code == "provider_context_overflow":
-                        raise ModelRouterError("The required input is too long", attempts, code=error_code) from exc
-                    break
-                finally:
-                    cancellation_token = current_cancellation_token()
-                    if cancellation_token is None or not cancellation_token.is_cancelled:
-                        delta_emitter.flush()
-                    else:
-                        delta_emitter.pending = ""
-                    _PROVIDER_CONTENT_CALLBACK.reset(callback_token)
-
-        raise_if_cancelled("generation_failed")
-        raise ModelRouterError(
-            "All configured models failed",
-            attempts,
-            code=summarize_attempt_failure(attempts),
-        )
+            raise_if_cancelled("generation_return")
+            output.attempts = [
+                {"tier": tier, "model": cfg.model_name, "status": "ok"}
+            ]
+            LOGGER.info(
+                "model_attempt_completed tier=%s model=%s latency_ms=%d",
+                tier,
+                cfg.model_name,
+                output.latency_ms,
+            )
+            return output
+        except RequestCancelled:
+            LOGGER.info(
+                "model_attempt_cancelled mode=%s tier=%s model=%s attempt=%d/%d",
+                requested_mode,
+                tier,
+                cfg.model_name,
+                1,
+                1,
+            )
+            raise
+        except Exception as exc:
+            # A concurrent cancel can race with a provider/parse error.
+            # Report the cancellation that interrupted this request.
+            raise_if_cancelled("attempt_failure")
+            error_code = classify_model_error(exc)
+            LOGGER.warning(
+                "model_attempt_failed tier=%s model=%s error=%s",
+                tier,
+                cfg.model_name,
+                error_code,
+            )
+            attempt = {
+                "tier": tier, "model": cfg.model_name, "provider": cfg.provider,
+                "status": "rejected" if error_code in {"response_quality", "output_limit", "project_output_limit"} else "failed",
+                "error": error_code, "detail": str(exc)[:240],
+            }
+            if isinstance(exc, ToolFormatError):
+                raise ToolFormatError(str(exc), [attempt]) from exc
+            raise ModelRouterError(str(exc), [attempt], code=error_code) from exc
+        finally:
+            cancellation_token = current_cancellation_token()
+            if cancellation_token is None or not cancellation_token.is_cancelled:
+                delta_emitter.flush()
+            else:
+                delta_emitter.pending = ""
+            _PROVIDER_CONTENT_CALLBACK.reset(callback_token)
 
     def call_provider(
         self,
@@ -2567,7 +2559,7 @@ class ModelRouter:
             if cfg.provider == "openai":
                 return self._openai_chat(cfg, messages, _PROVIDER_RESPONSE_SCHEMA.get(),
                                          _PROVIDER_TOOLS.get(), _PROVIDER_CONTENT_CALLBACK.get(), _ROLLING_TURN.get())
-            if cfg.provider in ("llamacpp", "strata"):
+            if cfg.provider in ("llamacpp", "basalt", "strata"):
                 # Bind to the provider actually serving this attempt. Shared history,
                 # retries, fallback models and background summarization stay independent.
                 if cfg.chat_instructions and messages and messages[0].get("role") == "system":
@@ -2579,7 +2571,12 @@ class ModelRouter:
 
     @property
     def uses_llama_cpp(self):
-        return any(cfg.provider == "llamacpp" for cfg in self.configs.values())
+        active = set(self.mode_tiers.values()) | {"vision"}
+        return any(
+            cfg.provider in ("llamacpp", "basalt")
+            for tier, cfg in self.configs.items()
+            if tier in active
+        )
 
     def provider_slot(self, cfg):
         if cfg.provider == "openai":
@@ -2608,8 +2605,11 @@ class ModelRouter:
             fitted = fit_llama_prompt(messages, budget, count)
         else:
             fitted = rolling.fit(messages, budget, count, self._summary_call(cfg, None))
+        cost = None
         try:
             payload = responses_payload(cfg, llama_chat_messages(fitted), schema, tools)
+            if tools and _PROJECT_ACTION_REQUIRED.get():
+                payload["tool_choice"] = "required"
             response = post_stream_with_cancellation(
                 url, payload=payload, headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
                 timeout=(PROVIDER_CONNECT_TIMEOUT_SECONDS, cfg.timeout), allow_redirects=False)
@@ -2618,13 +2618,21 @@ class ModelRouter:
                     raise responses_http_error(response.status_code)
                 finally:
                     _close_provider_response(response)
-            return collect_ollama_stream(response, callback, openai_items=[])
+            result = collect_ollama_stream(response, callback, openai_items=[])
+            if endpoint.hostname == "api.openai.com":
+                cost = result.estimated_cost_usd
+            if payload.get("tool_choice") == {"type": "web_search"} and not result.searched_web:
+                raise ResponsesError("OpenAI 未完成本次联网搜索，请重试。", "remote_search_incomplete")
+            return result
         except ResponsesError as exc:
             raise ModelRouterError(str(exc), code=exc.code) from exc
+        finally:
+            if (progress := current_live_output()) is not None:
+                progress.openai_costs.append(cost)
 
     def ollama_retention(self, cfg, requested):
         if private_ollama(cfg.base_url):
-            return {"keep_alive": "20m"}
+            return {"keep_alive": OLLAMA_KEEP_LOADED}
         # In a mixed installation a separately administered server owns its
         # own model lifetime. Never force-unload that server's shared weights.
         return {} if self.uses_llama_cpp else {"keep_alive": requested}
@@ -2639,16 +2647,27 @@ class ModelRouter:
         except RequestCancelled:
             raise
         except (OSError, RuntimeError) as exc:
-            engine = "Strata" if cfg.provider == "strata" else "llama.cpp"
+            engine = {"strata": "Strata", "basalt": "Basalt"}.get(cfg.provider, "llama.cpp")
             raise ModelRouterError(f"{engine} 启动失败", code="llama_start_failed") from exc
+        sampling = cfg.sampling_options()
+        if cfg.provider == "basalt":
+            if "repeat_penalty" in sampling:
+                sampling["repetition_penalty"] = sampling.pop("repeat_penalty")
+            if "repeat_last_n" in sampling:
+                sampling["penalty_last_n"] = sampling.pop("repeat_last_n")
         payload = {
             "model": cfg.model_name,
             "stream": True, "stream_options": {"include_usage": True}, "max_tokens": cfg.max_tokens,
             "chat_template_kwargs": cfg.llama_template_kwargs(effort), "min_p": 0.0,
-            **cfg.sampling_options(),
+            **sampling,
         }
         if tools:
             payload["tools"] = tools
+            if cfg.provider in {"basalt", "llamacpp"} and _PROJECT_ACTION_REQUIRED.get():
+                payload["tool_choice"] = "required"
+            if cfg.provider == "basalt" and _PROJECT_GENERATION.get() and effort not in (False, "none", "off"):
+                # Reserve room for complete file contents and native tool arguments, including on compact retries.
+                payload["reasoning_budget_tokens"] = max(1, cfg.max_tokens // 4)
         if schema:
             payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "glossa", "schema": schema}}
         if cfg.uses_qwen4_runtime and cfg.provider == "llamacpp" and current_live_output() is not None:
@@ -2772,7 +2791,7 @@ class ModelRouter:
                 if cfg.provider == "openai":
                     summary_cfg = replace(cfg, max_tokens=min(4096, cfg.max_tokens), thinking="medium")
                     result = self._openai_chat(summary_cfg, messages, schema=schema)
-                elif cfg.provider in ("llamacpp", "strata"):
+                elif cfg.provider in ("llamacpp", "basalt", "strata"):
                     summary_cfg = replace(cfg, max_tokens=1280, temperature=0.1)
                     result = self._llama_chat(summary_cfg, messages, "none", schema)
                 else:
@@ -2805,10 +2824,10 @@ class ModelRouter:
         cfg = local_inference.resident
         if cfg is None:
             return ""
-        schema = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
-        messages = [{"role": "user", "content": prompt + '\n输出 JSON，summary 字段填写摘要正文。'}]
+        schema = SELECTION_SCHEMA
+        messages = [{"role": "user", "content": prompt}]
         with local_inference.use(cfg, background=True), usage_call(cfg.model_name, "memory"):
-            if cfg.provider in ("llamacpp", "strata"):
+            if cfg.provider in ("llamacpp", "basalt", "strata"):
                 url, key = local_inference.start(cfg)
                 payload = {
                     "model": cfg.model_name, "messages": messages, "stream": False,
@@ -2824,7 +2843,7 @@ class ModelRouter:
             else:
                 payload = {
                     "model": cfg.model_name, "messages": messages, "stream": False,
-                    "think": False, "format": schema, **self.ollama_retention(cfg, "20m"),
+                    "think": False, "format": schema, "keep_alive": OLLAMA_KEEP_LOADED,
                     "options": {"num_ctx": cfg.context_length, "num_predict": 2048, "temperature": 0.2},
                 }
                 result = local_json(cfg.chat_url, payload, cfg.timeout)
@@ -2832,8 +2851,7 @@ class ModelRouter:
                 if result.get("done_reason") == "length":
                     return ""
                 raw = result["message"]["content"]
-            summary = json.loads(raw).get("summary")
-            return summary.strip() if isinstance(summary, str) else ""
+            return raw
 
     def plain_chat(
         self,
@@ -2849,7 +2867,7 @@ class ModelRouter:
             if cfg.provider == "openai":
                 cfg = replace(cfg, max_tokens=max(64, min(max_tokens, cfg.max_tokens)))
                 return self._openai_chat(cfg, [{"role": "user", "content": prompt}]).content.strip()
-            if cfg.provider == "llamacpp":
+            if cfg.provider in ("llamacpp", "basalt"):
                 cfg = replace(cfg, max_tokens=max(64, min(max_tokens, cfg.max_tokens)), temperature=temperature)
                 return self._llama_chat(cfg, [{"role": "user", "content": prompt}],
                                         cfg.thinking if tier in self.configs else "none").content.strip()

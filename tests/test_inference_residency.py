@@ -17,7 +17,6 @@ class ResidencyTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GLOSSA_PRIVATE_OLLAMA_URL=self.url, GLOSSA_PRIVATE_OLLAMA_PID="300"))
         self.pid = self.enterContext(patch("llama_runtime.listener_pid", return_value=300))
         self.gpu = LocalInference()
-        self.enterContext(patch.object(self.gpu, "_arm_timer"))
         self.models = []
         self.requests = []
         self.post = self.enterContext(patch("llama_runtime.local_json", side_effect=self.ollama))
@@ -37,7 +36,7 @@ class ResidencyTests(unittest.TestCase):
             self.models.clear()
         else:
             self.assertEqual(self.models, [])
-            self.assertEqual(payload["keep_alive"], "20m")
+            self.assertEqual(payload["keep_alive"], -1)
             self.models.append(payload["model"])
         return {}
 
@@ -52,12 +51,22 @@ class ResidencyTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError), self.gpu.use(cfg):
             raise FileNotFoundError("weights")
         self.assertIsNone(self.gpu.resident)
-        self.gpu._arm_timer.assert_not_called()
+
+    def test_switching_between_basalt_serious_and_llamacpp_normal_releases_previous_engine(self):
+        basalt_cfg = self.router.config_for_mode("serious")
+        self.assertEqual(basalt_cfg.provider, "basalt")
+        self.assertEqual(self.use(basalt_cfg), ["model_load"])
+        with patch.object(self.gpu, "stop") as stop:
+            self.assertEqual(self.use(self.normal), ["model_release", "model_load"])
+            stop.assert_called_once()
+        with patch.object(self.gpu, "stop") as stop:
+            self.assertEqual(self.use(basalt_cfg), ["model_release", "model_load"])
+            stop.assert_called_once()
 
     def test_warm_reuse_different_quantization_and_confirmed_unload_before_next_weight(self):
         self.assertEqual(self.use(self.casual), ["model_load"])
         self.assertEqual(self.use(self.casual), [])
-        self.assertEqual(self.router.ollama_retention(self.casual, 0), {"keep_alive": "20m"})
+        self.assertEqual(self.router.ollama_retention(self.casual, 0), {"keep_alive": -1})
         self.assertNotEqual(self.casual.model_name, self.serious.model_name)
         self.requests.clear()
         self.assertEqual(self.use(self.serious), ["model_release", "model_load"])
@@ -77,22 +86,21 @@ class ResidencyTests(unittest.TestCase):
             self.use(self.normal)
         self.assertIs(self.gpu.resident, self.casual)
 
-    def test_deadline_follows_foreground_work_and_stale_timer_cannot_release_new_model(self):
-        with patch("llama_runtime.time.monotonic", return_value=50):
-            self.use(self.casual)
-        self.assertEqual(self.gpu.deadline, 1250)
-        with patch("llama_runtime.time.monotonic", return_value=100):
-            self.use(self.serious)
-        with patch("llama_runtime.time.monotonic", return_value=1260):
-            self.gpu._expire(1250)
-            with self.gpu.use(self.serious, background=True):
-                pass
-        self.assertEqual(self.gpu.deadline, 1300)
-        self.assertEqual(self.models, [self.serious.model_name])
-        with patch("llama_runtime.time.monotonic", return_value=1301):
-            self.gpu._expire(1300)
+    def test_long_idle_keeps_warm_model_until_manual_release(self):
+        with patch("llama_runtime.threading.Timer") as timer:
+            with patch("llama_runtime.time.monotonic", return_value=100):
+                self.use(self.casual)
+            with patch("llama_runtime.time.monotonic", return_value=86500):
+                with cancellation_scope("memory"), self.gpu.use(self.casual, background=True):
+                    self.assertEqual(self.models, [self.casual.model_name])
+                self.assertEqual(self.use(self.casual), [])
+            timer.assert_not_called()
+        self.gpu.release_idle()
         self.assertIsNone(self.gpu.resident)
         self.assertFalse(self.models)
+        with self.assertRaises(RuntimeError), self.gpu.use(self.casual, background=True):
+            self.fail("background reloaded a manually released model")
+        self.assertEqual(self.use(self.casual), ["model_load"])
 
     def test_background_cannot_load_cold_evicted_or_different_weights(self):
         with self.assertRaises(RuntimeError), self.gpu.use(self.casual, background=True):
@@ -105,14 +113,13 @@ class ResidencyTests(unittest.TestCase):
             self.fail("evicted model was reloaded")
         self.assertEqual([url for url, _ in self.requests if url.endswith("/api/chat")], [self.casual.chat_url])
 
-    def test_cancelled_gpu_wait_cannot_release_or_extend_active_residency(self):
+    def test_cancelled_gpu_wait_cannot_release_active_model(self):
         self.use(self.casual)
-        deadline = self.gpu.deadline
         with self.assertRaises(RequestCancelled), self.gpu.lock, cancellation_scope("next") as token:
             token.cancel()
             self.use(self.normal)
         self.assertIs(self.gpu.resident, self.casual)
-        self.assertEqual(self.gpu.deadline, deadline)
+        self.assertEqual(self.models, [self.casual.model_name])
 
 
 class IdleMemoryTests(unittest.TestCase):

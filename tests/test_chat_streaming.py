@@ -16,6 +16,7 @@ from model_router import (
     ModelConfig,
     ModelOutput,
     ModelRouter,
+    ModelRouterError,
     TopLevelTextStreamParser,
     empty_workspace,
 )
@@ -106,39 +107,16 @@ class TopLevelTextParserTests(unittest.TestCase):
 
 
 class ModelEventTests(unittest.TestCase):
-    def test_quality_retry_and_fallback_reset_before_replacement_text(self):
+    def test_invalid_answer_ends_the_stream_after_one_model_attempt(self):
         router = make_test_router()
-        bad = response_payload("我正在思考如何回答。")
-        good = response_payload("降级后的完整答案。")
-        events: list[dict] = []
-
-        with patch.object(router, "call_provider", side_effect=[bad, bad, good]):
-            output = router.generate(
-                [{"role": "user", "content": "直接回答。"}],
-                str.strip,
-                mode="serious",
-                output_validator=lambda candidate: candidate.text == "降级后的完整答案。",
-                quality_retry_instruction="直接回答。",
-                event_callback=events.append,
-            )
-
-        self.assertEqual(output.text, "降级后的完整答案。")
-        kinds = [(event["type"], event.get("phase") or event.get("reason")) for event in events]
-        self.assertIn(("reset", "quality_retry"), kinds)
-        self.assertIn(("status", "quality_retry"), kinds)
-        self.assertIn(("reset", "fallback"), kinds)
-        self.assertIn(("status", "fallback"), kinds)
-        quality_reset = kinds.index(("reset", "quality_retry"))
-        quality_status = kinds.index(("status", "quality_retry"))
-        fallback_reset = kinds.index(("reset", "fallback"))
-        fallback_status = kinds.index(("status", "fallback"))
-        self.assertLess(quality_reset, quality_status)
-        self.assertLess(quality_status, fallback_reset)
-        self.assertLess(fallback_reset, fallback_status)
-        self.assertEqual(
-            "".join(event.get("delta", "") for event in events if event["type"] == "text_delta")[-9:],
-            "降级后的完整答案。",
-        )
+        events = []
+        with patch.object(router, "call_provider", return_value=response_payload("无效")) as provider:
+            with self.assertRaises(ModelRouterError) as raised:
+                router.generate([{"role": "user", "content": "直接回答。"}], str.strip, mode="serious",
+                                output_validator=lambda _: False, event_callback=events.append)
+        provider.assert_called_once()
+        self.assertEqual(raised.exception.code, "response_quality")
+        self.assertEqual([e["phase"] for e in events if e["type"] == "status"], ["attempt_started"])
 
     def test_workspace_and_tool_secrets_never_become_text_delta(self):
         router = make_test_router()

@@ -59,7 +59,8 @@ class ConsoleStore:
                     id TEXT PRIMARY KEY, conversation_id TEXT, request_id TEXT,
                     model TEXT NOT NULL, purpose TEXT NOT NULL, created_at TEXT NOT NULL,
                     input_tokens INTEGER, output_tokens INTEGER, eval_duration INTEGER,
-                    total_duration INTEGER, status TEXT NOT NULL
+                    total_duration INTEGER, status TEXT NOT NULL,
+                    reasoning_tokens INTEGER, first_text_duration INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS usage_conversation ON usage(conversation_id,created_at);
                 CREATE INDEX IF NOT EXISTS usage_date ON usage(created_at);
@@ -68,7 +69,16 @@ class ConsoleStore:
                     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
                     state_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS project_progress (
+                    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+                    workspace TEXT NOT NULL, goal TEXT NOT NULL, receipt TEXT NOT NULL
+                );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(usage)")}
+            for column in ("reasoning_tokens", "first_text_duration"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE usage ADD COLUMN {column} INTEGER")
         self._migrate()
         self._repair_legacy_dates()
 
@@ -212,6 +222,20 @@ class ConsoleStore:
                              (conversation_id,)).fetchone()
         return json.loads(row[0]) if row else {}
 
+    def project_progress(self, conversation_id, workspace):
+        with self.connect() as db:
+            row = db.execute("SELECT workspace,goal,receipt FROM project_progress WHERE conversation_id=?",
+                             (conversation_id,)).fetchone()
+        if not row or not workspace or Path(row["workspace"]) != Path(workspace):
+            return {}
+        return {"goal": row["goal"], "receipt": row["receipt"]}
+
+    def save_project_progress(self, conversation_id, workspace, goal, receipt):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO project_progress VALUES(?,?,?,?)",
+                       (conversation_id, workspace, redact_sensitive_text(goal)[0],
+                        redact_sensitive_text(receipt)[0][:6000]))
+
     def save_context(self, conversation_id, context, checkpoint=None):
         with self.connect() as db:
             self._write_context(db, conversation_id, context, checkpoint)
@@ -265,8 +289,12 @@ class ConsoleStore:
         return "\n".join(parts)
 
     def add_usage(self, row):
+        fields = ("id", "conversation_id", "request_id", "model", "purpose", "created_at",
+                  "input_tokens", "output_tokens", "reasoning_tokens", "eval_duration",
+                  "first_text_duration", "total_duration", "status")
         with self.connect() as db:
-            db.execute("INSERT OR IGNORE INTO usage VALUES(?,?,?,?,?,?,?,?,?,?,?)", tuple(row.get(key) for key in ("id", "conversation_id", "request_id", "model", "purpose", "created_at", "input_tokens", "output_tokens", "eval_duration", "total_duration", "status")))
+            db.execute(f"INSERT OR IGNORE INTO usage ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})",
+                       tuple(row.get(key) for key in fields))
 
     def usage(self, conversation_id=None, period="all"):
         today = date.fromisoformat(now()[:10])
@@ -279,27 +307,27 @@ class ConsoleStore:
             size = 10 if period == "today" else 7
             args += [size, today.isoformat()[:size]]
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        aggregate = "COUNT(*) AS calls,COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(output_tokens),0) AS output_tokens,SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) AS incomplete_calls"
-        # Pair each known output count with its own duration. Older records and
-        # remote engines can have a wall time without a generation time.
-        measured = """WITH measured AS (SELECT *, CASE
-            WHEN output_tokens IS NULL THEN NULL
-            WHEN eval_duration > 0 THEN eval_duration
-            WHEN total_duration > 0 AND status NOT IN ('failed','cancelled') THEN total_duration
-            END AS speed_ns FROM usage""" + where + ") "
-        timing = """, AVG(CASE WHEN total_duration > 0 THEN total_duration END) / 1e6 AS avg_total_ms,
-            SUM(CASE WHEN speed_ns IS NOT NULL THEN output_tokens END) * 1e9 / SUM(speed_ns) AS tokens_per_sec,
-            COUNT(CASE WHEN speed_ns IS NOT NULL AND COALESCE(eval_duration,0) <= 0 THEN 1 END) AS elapsed_speed_calls"""
+        aggregate = """COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS input_tokens,
+            COALESCE(SUM(output_tokens),0) AS output_tokens, SUM(reasoning_tokens) AS reasoning_tokens,
+            COUNT(reasoning_tokens) AS reasoning_calls,
+            COUNT(*) FILTER (WHERE input_tokens IS NULL OR output_tokens IS NULL) AS incomplete_calls"""
+        # Each rate uses the same subset for its token and duration sums.
+        eligible = "output_tokens IS NOT NULL AND status NOT IN ('failed','cancelled')"
+        timing = """, AVG(total_duration) FILTER (WHERE total_duration > 0) / 1e6 AS avg_total_ms,
+            AVG(first_text_duration) / 1e6 AS avg_first_text_ms"""
+        for duration, rate in (("eval_duration", "generation_tokens_per_sec"), ("total_duration", "total_tokens_per_sec")):
+            subset = f"FILTER (WHERE {eligible} AND {duration} > 0)"
+            timing += f", SUM(output_tokens) {subset} * 1e9 / SUM({duration}) {subset} AS {rate}"
         with self.connect() as db:
             db.create_function("model_label", 1, _model_label)
             db.execute("BEGIN")  # Keep totals, charts and recent calls on the same snapshot.
             total = dict(db.execute("SELECT " + aggregate + " FROM usage" + where, args).fetchone())
             groups = [dict(row) for row in db.execute(
-                measured + "SELECT model,model_label(model) AS model_label,purpose," + aggregate + timing
-                + " FROM measured GROUP BY model,purpose ORDER BY calls DESC", args)]
+                "SELECT model,model_label(model) AS model_label,purpose," + aggregate + timing
+                + " FROM usage" + where + " GROUP BY model,purpose ORDER BY calls DESC", args)]
             models = [dict(row) for row in db.execute(
-                measured + "SELECT model_label(model) AS model_label," + aggregate + timing
-                + " FROM measured GROUP BY model_label ORDER BY SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)) DESC, model_label", args)]
+                "SELECT model_label(model) AS model_label," + aggregate + timing
+                + " FROM usage" + where + " GROUP BY model_label ORDER BY SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)) DESC, model_label", args)]
             recent = [dict(row) for row in db.execute("SELECT * FROM usage" + where + " ORDER BY created_at DESC LIMIT 30", args)]
             daily = [dict(row) for row in db.execute("SELECT substr(created_at,1,10) AS date," + aggregate + " FROM usage" + where + " GROUP BY date ORDER BY date DESC LIMIT 14", args)]
             # daily is the historical active-day series. trend covers calendar
@@ -317,6 +345,6 @@ class ConsoleStore:
         for offset in range(14):
             day = (start + timedelta(days=offset)).isoformat()
             row = by_day.get(day, {})
-            trend.append({"date": day, **{key: row.get(key, 0) for key in total}})
+            trend.append({"date": day, **{key: row.get(key, None if key == "reasoning_tokens" else 0) for key in total}})
         return {"total": total, "groups": groups, "recent": recent, "daily": daily[::-1],
                 "trend": trend, "models": models}

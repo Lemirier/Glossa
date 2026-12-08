@@ -191,7 +191,14 @@ class TaskContextTests(unittest.TestCase):
         with patch("main._process_chat_active_impl", side_effect=capture):
             cfg = main._process_chat_active(req)
         self.assertEqual(cfg.max_tokens, 16384)
-        self.assertEqual(input_token_budget(cfg), 15872)
+        self.assertEqual(input_token_budget(cfg), 245248)
+
+    def test_serious_basalt_mode_accepts_long_prompt_without_heuristic_middle_trim(self):
+        long_prompt = "开头标记-ALPHA\n" + ("项目源码内容 " * 25000) + "\n结尾标记-OMEGA"
+        req = main.ChatRequest(mode="serious", message=long_prompt)
+        self.assertEqual(len(req.message), len(long_prompt))
+        fitted = main.fit_user_message(long_prompt, "serious")
+        self.assertEqual(fitted, long_prompt)
 
     def test_middle_passage_retrieval_and_original_goal_survive_many_turns(self):
         source = {"tool": "attachment", "name": "report.txt", "context": "开头资料" * 2500 + "\n中间关键证据：OrionSearch 必须联网。\n" + "结尾资料" * 2500}

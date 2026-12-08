@@ -2,13 +2,17 @@ import base64
 import io
 import json
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 from cancellation import RequestCancelled, cancel_request, cancellation_scope
 from PIL import Image
 
-from model_router import ModelRouter, ModelRouterError, OLLAMA_CHAT_TOOLS, _ROLLING_TURN, use_model_variant
+from model_router import (ModelRouter, ModelRouterError, OLLAMA_CHAT_TOOLS, _ROLLING_TURN,
+                          collect_ollama_stream, use_model_variant)
 from rolling_context import Checkpoint, RollingTurn
+from openai_responses import ResponsesError, response_cost_usd
+from usage_tracking import current_live_output, live_output_scope, usage_call
 
 
 class ResponsesStream:
@@ -71,6 +75,7 @@ class TakeoverProviderTests(unittest.TestCase):
                 "name": "workspace_list", "arguments": "{}"}
         with patch("requests.post", return_value=ResponsesStream(completed([reason, call]))) as post:
             decision = self.generate(tools=[tool])
+            self.assertNotIn("parallel_tool_calls", post.call_args.kwargs["json"])
             self.assertEqual(post.call_args.kwargs["json"]["include"], ["reasoning.encrypted_content"])
             self.assertFalse(post.call_args.kwargs["json"]["tools"][0]["strict"])
         self.assertNotIn("opaque", repr(decision.to_response()))
@@ -83,6 +88,109 @@ class TakeoverProviderTests(unittest.TestCase):
             self.assertEqual(self.generate().text, "done")
         self.assertEqual(post.call_args.kwargs["json"]["input"][-3:],
                          [reason, call, {"type": "function_call_output", "call_id": "call_77", "output": "result"}])
+
+    def test_engineering_tool_request_uses_serial_calls(self):
+        tools = [tool for tool in OLLAMA_CHAT_TOOLS if tool["function"]["name"] in {"workspace_read", "workspace_write"}]
+        with patch("requests.post", return_value=ResponsesStream(completed([reply("done")]))) as post:
+            self.generate(tools=tools)
+        self.assertIs(post.call_args.kwargs["json"]["parallel_tool_calls"], False)
+
+    def test_hosted_search_receipt_and_inline_citation(self):
+        tool = next(t for t in OLLAMA_CHAT_TOOLS if t["function"]["name"] == "web_search")
+        message = reply("版本已发布。后续说明")
+        url = "https://example.org/releases"
+        note = {"type": "url_citation", "title": "发行记录", "url": url, "start_index": 0, "end_index": 6}
+        message["content"][0]["annotations"] = [note, note, {**note, "url": "file:///secret"}]
+        search = {"type": "web_search_call", "status": "completed", "action": {"type": "search"}}
+        events = []
+        with patch("requests.post", return_value=ResponsesStream(
+                {"type": "response.web_search_call.in_progress"},
+                {"type": "response.output_text.delta", "delta": "版本已发布。后续说明"},
+                completed([search, message]))) as post:
+            output = self.generate(tools=[tool], event_callback=events.append)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["tools"], [{"type": "web_search"}])
+        self.assertNotIn("tool_choice", payload)
+        self.assertIn("web_search", [event.get("phase") for event in events])
+        self.assertEqual(output.tool_name, "none")
+        self.assertTrue(output.searched_web)
+        self.assertEqual(output.to_response()["web_citations"], [{"title": "发行记录", "url": url}])
+        self.assertEqual(output.text, f"版本已发布。 [example.org]({url})后续说明")
+
+    def test_required_search_requires_completed_receipt(self):
+        tool = next(t for t in OLLAMA_CHAT_TOOLS if t["function"]["name"] == "web_search")
+        failed = {"type": "web_search_call", "status": "failed", "action": {"type": "search"}}
+        with patch("requests.post", return_value=ResponsesStream(completed([failed, reply("answer")]))):
+            with self.assertRaises(ModelRouterError) as error:
+                self.generate(tools=[tool], require_web_search=True)
+        self.assertEqual(error.exception.code, "remote_search_incomplete")
+
+    def test_cost_includes_all_remote_calls_in_this_turn_only(self):
+        def metered(items, model):
+            event = completed(items)
+            event["response"].update(model=model, service_tier="default", usage={
+                "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100,
+                "input_tokens_details": {"cached_tokens": 240, "cache_write_tokens": 160,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 120, "ttl_12h_tokens": 40}},
+                "output_tokens_details": {"reasoning_tokens": 60},
+            })
+            return ResponsesStream(event)
+
+        tool = next(t for t in OLLAMA_CHAT_TOOLS if t["function"]["name"] == "workspace_list")
+        call = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "workspace_list", "arguments": "{}"}
+        records = []
+        with patch("usage_tracking._sink", records.append), live_output_scope(lambda event: None), patch("requests.post", side_effect=[
+            metered([call], "gpt-6.2-sol"), metered([reply("done")], "gpt-6.2-astra-2026-11-23"),
+            ResponsesStream(completed([reply("done")])),
+        ]):
+            self.generate(tools=[tool])
+            self.generate()
+            self.assertEqual(current_live_output().estimated_cost_usd(), "0.01362")
+            self.generate()
+            self.assertIsNone(current_live_output().estimated_cost_usd())
+        self.assertEqual([row["reasoning_tokens"] for row in records], [60, 60, None])
+        self.assertEqual([row["output_tokens"] for row in records], [100, 100, 9])
+        self.assertIsNone(records[0]["first_text_duration"])  # A tool-only call.
+        self.assertGreater(records[1]["first_text_duration"], 0)
+        self.assertIsNone(records[1]["eval_duration"])
+        with live_output_scope(lambda event: None):
+            self.assertIsNone(current_live_output().estimated_cost_usd())
+
+    def test_context_threshold_and_unpriceable_receipts(self):
+        details = {"cached_tokens": 0, "cache_write_tokens": 0}
+        usage = {"input_tokens": 272000, "output_tokens": 10, "input_tokens_details": details}
+        response = {"model": "gpt-6.2-sol", "service_tier": "default", "usage": usage}
+        self.assertEqual(response_cost_usd(response), Decimal("0.5441"))
+        actions = [{"type": "web_search_call", "status": "completed", "action": {"type": a}}
+                   for a in ("search", "search", "open_page", "find_in_page")]
+        self.assertEqual(response_cost_usd({**response, "output": actions}), Decimal("0.5641"))
+        usage["input_tokens"] += 1
+        self.assertEqual(response_cost_usd(response), Decimal("1.088154"))
+        self.assertEqual(response_cost_usd({**response, "service_tier": "fast"}), Decimal("2.176308"))
+        for change in ({"model": "unpriced"}, {"service_tier": "scale"}, {"usage": {}},
+                       {"usage": {**usage, "total_tokens": 12}},
+                       {"usage": {**usage, "input_tokens_details": {"cached_tokens": 2}}},
+                       {"usage": {**usage, "input_tokens_details": {**details, "cached_tokens": 300000}}}):
+            with self.subTest(change=change):
+                self.assertIsNone(response_cost_usd({**response, **change}))
+
+    def test_reasoning_only_or_failed_response_retains_reported_usage(self):
+        rows = []
+        response = {"output": [], "usage": {"output_tokens": 8, "input_tokens": 9,
+                    "output_tokens_details": {"reasoning_tokens": 8}}}
+        with patch("usage_tracking._sink", rows.append):
+            limited = {**response, "incomplete_details": {"reason": "max_output_tokens"}}
+            with usage_call("astra"):
+                result = collect_ollama_stream(ResponsesStream({"type": "response.incomplete", "response": limited}),
+                                               openai_items=[])
+            self.assertTrue(result.truncated)
+            with self.assertRaises(ResponsesError), usage_call("astra"):
+                collect_ollama_stream(ResponsesStream({"type": "response.failed", "response": response}), openai_items=[])
+        self.assertEqual([row["status"] for row in rows], ["measured", "failed"])
+        for row in rows:
+            self.assertEqual((row["output_tokens"], row["reasoning_tokens"]), (8, 8))
+            self.assertIsNone(row["first_text_duration"])
 
     def test_provider_error_stream_drop_and_missing_key_do_not_fallback(self):
         for response, code in [(ResponsesStream(status=429), "remote_rate_limited"),

@@ -178,7 +178,7 @@ class BackgroundSummarizationTests(unittest.TestCase):
             def summarize(prompt: str, **_kwargs) -> str:
                 prompts.append(prompt)
                 store.append_pending(arrived)
-                return "updated summary"
+                return '{"keep":["N1.1"],"retire":[]}'
 
             main._summarize_in_flight.set()
             with (
@@ -188,7 +188,7 @@ class BackgroundSummarizationTests(unittest.TestCase):
                 main._run_summarization()
 
             self.assertEqual(store.load_pending(), arrived)
-            self.assertEqual(store.get_summary(), "updated summary")
+            self.assertEqual(store.get_summary(), '用户原话 "old-0"')
             self.assertEqual(store.status()["messages_summarized"], MAX_PENDING_MESSAGES)
             self.assertIn("old-0", prompts[0])
             self.assertIn(f"old-{MAX_PENDING_MESSAGES - 1}", prompts[0])
@@ -209,12 +209,12 @@ class BackgroundSummarizationTests(unittest.TestCase):
                 patch.object(
                     main.model_router,
                     "plain_chat",
-                    side_effect=lambda prompt, **_kwargs: prompts.append(prompt) or "新的长期摘要。",
+                    side_effect=lambda prompt, **_kwargs: prompts.append(prompt) or '{"keep":["N1.1"],"retire":[]}',
                 ),
             ):
                 main._run_summarization()
 
-            self.assertEqual(store.get_summary(), "新的长期摘要。")
+            self.assertEqual(store.get_summary(), '用户原话 "summary-source-0"')
             self.assertEqual(store.get_core_memory(), core)
             self.assertEqual(store.core_memory_path.read_bytes(), core_bytes)
             self.assertEqual(len(prompts), 1)
@@ -239,7 +239,7 @@ class BackgroundSummarizationTests(unittest.TestCase):
                 patch.object(
                     main.model_router,
                     "plain_chat",
-                    side_effect=lambda prompt, **_kwargs: prompts.append(prompt) or "bounded summary",
+                    side_effect=lambda prompt, **_kwargs: prompts.append(prompt) or '{"keep":[],"retire":[]}',
                 ),
             ):
                 main._run_summarization()
@@ -272,7 +272,7 @@ class BackgroundSummarizationTests(unittest.TestCase):
                 patch.object(
                     main.model_router,
                     "plain_chat",
-                    side_effect=lambda prompt, **_kwargs: prompts.append(prompt) or "long turn summary",
+                    side_effect=lambda prompt, **_kwargs: prompts.append(prompt) or '{"keep":[],"retire":[]}',
                 ),
             ):
                 main._run_summarization()

@@ -140,6 +140,26 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.assertTrue(strip.mode_label.isHidden())
         self.assertNotIn("12345", strip.mode_label.text())
 
+    def test_takeover_shows_this_turn_cost_and_drops_it_on_mode_exit(self):
+        win = self.window
+        win.set_mode_visual("takeover")
+        win.turn.mode = "takeover"
+        strip = win.conversation.status_strip
+        win.apply_stream_event({"type": "token_usage", "output_tokens": 512})
+        win.apply_reply({"ok": True, "mode": "takeover", "reply": "写完了", "estimated_cost_usd": "0.01258"})
+        self.assertTrue(strip.mode_label.text().endswith("512 token，约 0.01258 美元。"))
+        win.set_mode_visual("normal")
+        self.assertNotIn("美元", strip.mode_label.text())
+        win.set_mode_visual("takeover")
+        self.assertNotIn("美元", strip.mode_label.text())
+        strip.clear_turn()
+        strip.set_output_tokens(7, True)
+        strip.finish_timing(1, completed=False)
+        self.assertNotIn("美元", strip.mode_label.text())
+        strip.finish_timing(1, completed=True)
+        self.assertIn("约7 token", strip.mode_label.text())
+        self.assertNotIn("美元", strip.mode_label.text())
+
     def test_completion_distinguishes_estimated_zero_unknown_and_incomplete_counts(self):
         strip = self.window.conversation.status_strip
         for count, estimated, completed, expected in (

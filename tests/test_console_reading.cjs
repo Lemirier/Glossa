@@ -174,11 +174,24 @@ test('takeover presets select the remote model and maintain a distinct core memo
   await page.waitForFunction(() => document.querySelector('#memory-editor').value === '核心');
 });
 
+test('assistant web citations are clickable and code samples stay literal', async () => {
+  await send('查询官网版本');
+  await emit('A', { type: 'result', result: { ok: true,
+    reply: '官网已发布。([官网](https://example.org/docs_(latest)))\n\n`[示例](https://example.org/code)` [本地](file:///secret)'
+  } });
+  const links = page.locator('#messages .message-content a');
+  await links.first().waitFor();
+  assert.equal(await links.count(), 1);
+  assert.equal(await links.innerText(), '官网');
+  assert.equal(await links.getAttribute('href'), 'https://example.org/docs_(latest)');
+  assert.equal(await links.getAttribute('rel'), 'noopener noreferrer');
+});
+
 test('usage separates measured generation, historic wall time, and failed requests', async () => {
   await page.evaluate(() => {
     const base = { created_at: '2026-12-04T22:50:19+08:00', purpose: 'memory', input_tokens: 29, output_tokens: 20 };
-    mock.usage = { total: {}, groups: [], daily: [], recent: [
-      { ...base, status: 'measured', eval_duration: 500000000, total_duration: 4000000000 },
+    mock.usage = { total: { calls: 3, reasoning_tokens: 0, reasoning_calls: 1 }, groups: [], daily: [], recent: [
+      { ...base, status: 'measured', reasoning_tokens: 0, first_text_duration: 1e9, eval_duration: 500000000, total_duration: 4000000000 },
       { ...base, status: 'measured_log_elapsed', total_duration: 4000000000 },
       { ...base, status: 'failed', input_tokens: null, output_tokens: null }
     ] };
@@ -186,10 +199,51 @@ test('usage separates measured generation, historic wall time, and failed reques
   await page.locator('[data-view=usage]').click();
   const rows = page.locator('#usage-recent tr');
   await rows.first().waitFor();
-  assert.match(await rows.nth(0).innerText(), /40\.0 token\/s/);
-  assert.match(await rows.nth(1).innerText(), /≈ 5\.0 token\/s（整次）/);
+  assert.match(await page.locator('#usage-summary').innerText(), /0（1\/3 次）/);
+  assert.deepEqual((await rows.nth(0).locator('td').allTextContents()).slice(5, 9),
+    ['0', '1 秒', '40.0 token/s', '5.0 token/s']);
+  assert.deepEqual((await rows.nth(1).locator('td').allTextContents()).slice(5, 9),
+    ['—', '—', '—', '5.0 token/s']);
   assert.match(await rows.nth(2).innerText(), /调用失败/);
-  assert.equal(await rows.nth(2).locator('td').nth(2).innerText(), '—');
+  assert.equal(await rows.nth(2).locator('td').nth(3).innerText(), '—');
+});
+
+test('usage charts paint the data and keep the model list below the plots', async () => {
+  await page.evaluate(() => {
+    mock.usage = {
+      total: { input_tokens: 80, output_tokens: 20 }, groups: [],
+      trend: [
+        { date: '2026-12-01', calls: 0, input_tokens: 0, output_tokens: 0 },
+        { date: '2026-12-02', calls: 2, input_tokens: 80, output_tokens: 20 }
+      ],
+      recent: [10, 30].map(output_tokens => ({ output_tokens, eval_duration: 1e9 })),
+      models: [30, 50].map(input_tokens => ({
+        model_label: 'local-model-' + input_tokens, calls: 1, input_tokens, output_tokens: 10
+      }))
+    };
+  });
+  await page.locator('[data-view=usage]').click();
+  const charts = page.locator('#usage-charts');
+  const paint = (selector, property) => charts.locator(selector).first()
+    .evaluate((el, prop) => getComputedStyle(el)[prop], property);
+  assert.equal(await paint('.day-target', 'fill'), 'none');
+  assert.notEqual(await paint('.bar-input', 'fill'), await paint('.bar-output', 'fill'));
+  assert.equal(await paint('.speed-line', 'fill'), 'none');
+  assert.notEqual(await paint('.speed-line', 'stroke'), 'none');
+  assert.notEqual(await paint('.bar-track', 'fill'), await paint('.bar-share', 'fill'));
+  assert.deepEqual(await charts.locator('.bar-share').evaluateAll(bars =>
+    bars.map(bar => bar.width.baseVal.value)), [60, 40, 0, 0]);
+  await charts.locator('.day-target').first().hover();
+  assert.match(await charts.locator('.chart-readout').innerText(), /2026-12-01.*0 次调用/);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 820 });
+    const [trend, speed, models] = await charts.locator('.chart-card').evaluateAll(cards =>
+      cards.map(card => card.getBoundingClientRect().toJSON()));
+    if (width === 1440) assert.equal(trend.top, speed.top);
+    else assert.ok(speed.top >= trend.bottom);
+    assert.ok(models.top >= speed.bottom);
+    assert.ok(await charts.evaluate(el => el.scrollWidth <= el.clientWidth));
+  }
 });
 
 test('status shows the selected engine even if another required model is missing', async () => {

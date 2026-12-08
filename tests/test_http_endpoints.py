@@ -83,6 +83,35 @@ class HttpEndpointTests(unittest.TestCase):
         self.assertTrue(events[-1]["result"]["ok"])
         self.assertNotIn("hidden trace", response.text)
 
+    def test_takeover_stream_returns_cost_only_with_metered_api_response(self):
+        receipt = {
+            "model": "gpt-6.2-sol", "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": "The result is five."}]}],
+            "usage": {"input_tokens": 1000, "output_tokens": 100,
+                      "input_tokens_details": {"cached_tokens": 240, "cache_write_tokens": 160}},
+        }
+        for measured in (True, False):
+            with self.subTest(measured=measured):
+                if not measured:
+                    del receipt["usage"]["input_tokens_details"]
+                upstream = Mock(status_code=200)
+                upstream.iter_lines.return_value = [
+                    b"data: " + json.dumps({"type": "response.completed", "response": receipt}).encode(), b""]
+                with patch("model_router.requests.post", return_value=upstream), patch(
+                    "model_router.read_openai_api_key", return_value="test-placeholder"
+                ):
+                    response = self.client.post("/chat/stream?token_progress=true", headers=self.headers,
+                                                json={"mode": "takeover", "message": "What is two plus three?"})
+                events = [json.loads(line) for line in response.text.splitlines()]
+                result = events[-1]["result"]
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["mode"], "takeover")
+                self.assertEqual([e for e in events if e["type"] == "token_usage"][-1]["output_tokens"], 100)
+                if measured:
+                    self.assertEqual(result["estimated_cost_usd"], "0.002624")
+                else:
+                    self.assertNotIn("estimated_cost_usd", result)
+
     def test_effort_reaches_inkling_through_both_routes_and_resets_next_request(self):
         provider_response = Mock()
         provider_response.iter_lines.return_value = [

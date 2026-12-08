@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import sys
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from PIL import Image
@@ -98,6 +101,89 @@ class ScreenContextTests(unittest.TestCase):
             error="ocr_unavailable",
         )
         self.assertIn("我现在看不到屏幕内容", screen_context_message("看看屏幕", unavailable))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Win32 window selection")
+class WindowCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = ScreenContextProvider(config=ScreenContextConfig())
+        self.mocks = ExitStack()
+        self.addCleanup(self.mocks.close)
+        self.foreground = self.mocks.enter_context(patch.object(self.provider, "_active_window_metadata",
+            return_value=("新对话 12-06 21:38:42", "pythonw.exe", 10)))
+        self.mocks.enter_context(patch("win32process.GetWindowThreadProcessId", return_value=(1, 100)))
+        self.own = self.mocks.enter_context(patch("screen_windows.is_glossa_process", return_value=True))
+        self.target = self.mocks.enter_context(patch("screen_windows.external_window", return_value=20))
+        self.metadata = self.mocks.enter_context(patch.object(self.provider, "_window_metadata",
+            return_value=("正在看的网页", "msedge.exe")))
+        self.image = self.mocks.enter_context(patch("screen_windows.window_image",
+            return_value=Image.new("RGB", (30, 20), "blue")))
+        self.desktop = self.mocks.enter_context(patch.object(self.provider, "capture_screen"))
+
+    def test_conversation_title_uses_external_pixels_and_metadata(self):
+        result = self.provider._capture_for_mode()
+        self.image.assert_called_once_with(20)
+        self.metadata.assert_called_once_with(20)
+        self.assertIs(result.image, self.image.return_value)
+        self.assertEqual((result.capture_mode, result.window_title, result.application),
+                         ("external_window", "正在看的网页", "msedge.exe"))
+        self.desktop.assert_not_called()
+
+    def test_ordinary_python_window_with_glossa_in_title_is_captured(self):
+        self.foreground.return_value = ("Glossa 项目编辑器", "pythonw.exe", 10)
+        self.own.return_value = False
+        result = self.provider._capture_for_mode()
+        self.image.assert_called_once_with(10)
+        self.target.assert_not_called()
+        self.assertEqual(result.window_title, "Glossa 项目编辑器")
+
+    def test_missing_or_unreadable_external_window_never_recaptures_chat(self):
+        for target, failure, reason in [(0, None, "no_external_window"),
+                                        (20, OSError(), "external_window_unreadable"),
+                                        (20, PermissionError(), "capture_failed:PermissionError")]:
+            with self.subTest(reason=reason):
+                self.target.return_value = target
+                self.image.side_effect = failure
+                result = self.provider.get_screen_context(force_refresh=True)
+                self.assertFalse(result.capture_succeeded)
+                self.assertEqual(result.error, reason)
+                self.desktop.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "win32", "Win32 desktop process registration")
+class DesktopProcessTests(unittest.TestCase):
+    def test_process_marker_lives_only_while_desktop_owns_it(self):
+        from screen_windows import is_glossa_process, register_desktop_process
+
+        marker = register_desktop_process()
+        try:
+            self.assertTrue(is_glossa_process(os.getpid()))
+        finally:
+            marker.Close()
+        self.assertFalse(is_glossa_process(os.getpid()))
+
+    def test_capture_reads_target_pixels_when_another_window_covers_it(self):
+        import win32con
+        import win32gui
+        from screen_windows import window_image
+
+        # Two overlapping, non-activating test windows outside the visible desktop.
+        with ExitStack() as cleanup:
+            def rectangle(style):
+                hwnd = win32gui.CreateWindowEx(
+                    win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE, "STATIC", "Fixture",
+                    win32con.WS_POPUP | win32con.WS_VISIBLE | style,
+                    -20000, -20000, 80, 60, 0, 0, 0, None)
+                cleanup.callback(win32gui.DestroyWindow, hwnd)
+                win32gui.UpdateWindow(hwnd)
+                return hwnd
+
+            target = rectangle(win32con.SS_WHITERECT)
+            overlay = rectangle(win32con.SS_GRAYRECT)
+            win32gui.SetWindowPos(overlay, win32con.HWND_TOP, -20000, -20000, 80, 60,
+                                  win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
+            self.assertNotEqual(window_image(overlay).getpixel((40, 30)), (255, 255, 255))
+            self.assertEqual(window_image(target).getpixel((40, 30)), (255, 255, 255))
 
 
 if __name__ == "__main__":

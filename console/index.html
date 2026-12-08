@@ -242,18 +242,18 @@
         <h2>按模型与用途</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>模型</th><th>用途</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>不完整</th></tr></thead>
+            <thead><tr><th>模型</th><th>用途</th><th>调用</th><th>输入 token</th><th>总输出 token</th><th>其中推理 token</th><th>不完整</th></tr></thead>
             <tbody id="usage-groups"></tbody>
           </table>
         </div>
         <h2>最近调用明细</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>时间</th><th>用途</th><th>输入</th><th>输出</th><th>速度</th><th>统计状态</th></tr></thead>
+            <thead><tr><th>时间</th><th>模型</th><th>用途</th><th>输入</th><th>总输出</th><th>其中推理</th><th>首段正文耗时</th><th>生成速度</th><th>整次吞吐</th><th>统计状态</th></tr></thead>
             <tbody id="usage-recent"></tbody>
           </table>
         </div>
-        <p class="footnote">速度优先使用引擎的生成耗时。「整次」按输出 token 数除以整次调用时长估算，包含输入处理。破折号表示没有可用计数。累计输入包含重复发送的历史，临时会话不保存用量。</p>
+        <p class="footnote">总输出已包含推理 token。推理用量只累计引擎上报的明细，括号标出有明细的调用数。生成速度按引擎的生成耗时计算，整次吞吐按整次调用耗时计算，两者均使用总输出。首段正文耗时从调用开始计到收到第一段正文。破折号表示缺少数据。累计输入包含重复发送的历史，临时会话不保存用量。</p>
       </section>
 
       <section id="view-status" class="view page" hidden>

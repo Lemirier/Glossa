@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QTextDocument, QTextFormat
+from PySide6.QtGui import QFontDatabase, QTextDocument, QTextFormat
 from PySide6.QtWidgets import QApplication, QLabel
 
 import rich_text
@@ -70,7 +72,8 @@ class MathExtractionTests(unittest.TestCase):
             [("text", "通项"), ("math", "= n^2")],
         )
         self.assertEqual(rich_text._split_cjk("x+1"), [("math", "x+1")])
-        self.assertIsNone(rich_text._split_cjk(r"\frac{\text{总数}}{2}"))
+        fraction = r"\frac{\text{总数}}{2}"
+        self.assertEqual(rich_text._split_cjk(fraction), [("math", fraction)])
 
 
 class RenderTests(unittest.TestCase):
@@ -201,6 +204,15 @@ class RenderTests(unittest.TestCase):
         timer.call_args.args[-1]()
         self.assertEqual(label.text().count('alt="复制整段代码"'), 2)
 
+    def test_answer_links_open_web_citations_only(self):
+        from glossa_frontend import _activate_answer_link
+        links = rich_text.CodeCopyLinks()
+        label = QLabel()
+        with patch("glossa_frontend.QDesktopServices.openUrl") as launch:
+            for url in ("file:///C:/private", "javascript:alert(1)", "https://example.org/source"):
+                _activate_answer_link(label, links, QUrl(url))
+            launch.assert_called_once_with(QUrl("https://example.org/source"))
+
     def test_formulas_become_images_when_the_renderer_is_available(self):
         if not rich_text.math_rendering_available():
             self.skipTest("ziamath is not installed")
@@ -217,6 +229,39 @@ class RenderTests(unittest.TestCase):
             render_into(document, "答案 $a_{20}=381$", STYLE)
         self.assertEqual(image_names(document), [])
         self.assertIn("$a_{20}=381$", document.toPlainText())
+
+    def test_chinese_conditions_render_inside_cases(self):
+        if not rich_text.math_rendering_available():
+            self.skipTest("ziamath is not installed")
+        if not QFontDatabase.families(QFontDatabase.WritingSystem.SimplifiedChinese):
+            # Qt's offscreen Windows plugin starts with an empty font database.
+            path = Path(os.environ.get("WINDIR", "")) / "Fonts" / "simsun.ttc"
+            font_id = QFontDatabase.addApplicationFont(str(path))
+            if font_id < 0:
+                self.skipTest("requires a Chinese font")
+            self.addCleanup(QFontDatabase.removeApplicationFont, font_id)
+        self.addCleanup(rich_text.clear_render_caches)
+        source = r"""\[
+p_X(x)=
+\begin{cases}
+\tfrac12, & x=0\ \text{或}\ x=1,\\
+0, & \text{其他}.
+\end{cases}
+\]"""
+        document = QTextDocument()
+        render_into(document, source, STYLE)
+        names = image_names(document)
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].startswith("data:image/png;base64,"))
+        self.assertNotIn(r"\begin{cases}", document.toPlainText())
+        self.assertIn(names[0], render_html(source, STYLE))
+        # Missing glyph boxes would look identical after changing a label.
+        for label, replacement in [("或", "且"), ("其他", "其余")]:
+            with self.subTest(label=label):
+                render_into(document, source.replace(label, replacement), STYLE)
+                alternate = image_names(document)
+                self.assertEqual(len(alternate), 1)
+                self.assertNotEqual(alternate[0], names[0])
 
     def test_markdown_structure_is_rendered_and_lists_go_left(self):
         document = QTextDocument()

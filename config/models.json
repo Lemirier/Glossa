@@ -1,7 +1,6 @@
 {
   "default_mode": "medium",
   "serious_mode": "large",
-  "fallback_order": ["large", "medium"],
   "models": {
     "casual": {
       "label": "闲的没事",
@@ -35,6 +34,21 @@
     },
     "large": {
       "label": "认真思考",
+      "provider": "basalt",
+      "model_name": "Qwen4-35B-A3B-NVFP4",
+      "base_url": "local",
+      "timeout": 180,
+      "context_length": 262144,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "max_tokens": 16384,
+      "repeat_penalty": 1.0,
+      "repeat_last_n": 256,
+      "thinking": "xhigh"
+    },
+    "large_llamacpp": {
+      "label": "认真思考 (llama.cpp)",
       "provider": "llamacpp",
       "model_name": "Qwen4-35B-A3B-UD-IQ4_XS",
       "base_url": "local",

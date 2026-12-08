@@ -48,6 +48,9 @@ def supervise(root, model, context, port):
     weights = Path(root)
     data = weights / "strata"
     trunk = str(data / "trunk40.gguf")
+    ple = weights / f"{model}-00002-of-00002.gguf"
+    if not ple.is_file():
+        ple = weights / "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
     with tempfile.TemporaryDirectory(prefix="glossa-strata-") as directory:
         temp = Path(directory)
         config = temp / "worker.json"
@@ -56,7 +59,7 @@ def supervise(root, model, context, port):
             "tokenizer": str(data / "pack/tokenizer"), "backend": "cuda", "arch": "qwen4exp",
             "answer_room": False, "gpu": [0],
             "args": ["--pack", str(data / "pack"), "--native", trunk, "--native-dense-gguf", trunk,
-                     "--ple-gguf", str(weights / f"{model}-00002-of-00002.gguf"),
+                     "--ple-gguf", str(ple),
                      "--expert-profile", str(data / "expert-profile.bin"), "--expert-cache", "auto",
                      "--prefill", "2048", "--max-context", context, "--kv", "fp16",
                      "--spec", "2", "--vram-reserve-mib", "1024"],

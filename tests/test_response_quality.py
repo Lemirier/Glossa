@@ -436,107 +436,15 @@ class ResponseQualityTests(unittest.TestCase):
         self.assertFalse(requires_code_workspace("不要生成代码，只讨论设计。"))
         self.assertFalse(requires_code_workspace("为什么这个脚本会报错？"))
 
-    def test_same_model_retries_once_after_quality_rejection(self):
+    def test_unusable_answer_reports_quality_failure_without_another_generation(self):
         router = make_test_router()
-        bad = response_payload("我正在分析这个问题，稍后回答你。")
-        good = response_payload("这句话没有实际回答；问题在于模型输出了过程占位语。")
-
-        with patch.object(router, "call_provider", side_effect=[bad, good]) as call:
-            output = router.generate(
-                messages=[{"role": "user", "content": "这是什么回答？"}],
-                normalize_text=str.strip,
-                mode="serious",
-                output_validator=is_acceptable_model_output,
-                quality_retry_instruction="直接回答原问题。",
-            )
-
-        self.assertEqual(call.call_count, 2)
-        self.assertEqual(output.text, "这句话没有实际回答；问题在于模型输出了过程占位语。")
-        self.assertEqual([item["status"] for item in output.attempts], ["rejected", "ok"])
-        self.assertIsNone(output.fallback_from)
-
-    def test_quality_retry_keeps_original_request_under_context_pressure(self):
-        router = make_test_router()
-        original = "ORIGINAL-START\n" + ("中间资料" * 4000) + "\nFINAL-DO-NOT-LOSE"
-        bad = response_payload("我正在分析这个问题，稍后回答你。")
-        good = response_payload("已保留原始请求末尾。")
-        fitted_attempts: list[list[dict[str, str]]] = []
-
-        def provider(cfg, messages, _keep_alive):
-            fitted_attempts.append(fit_messages_to_context(messages, cfg))
-            return bad if len(fitted_attempts) == 1 else good
-
-        with patch.object(router, "call_provider", side_effect=provider):
-            output = router.generate(
-                messages=[{"role": "user", "content": original}],
-                normalize_text=str.strip,
-                mode="serious",
-                output_validator=is_acceptable_model_output,
-                quality_retry_instruction="直接回答原问题。",
-            )
-
-        self.assertEqual(output.text, "已保留原始请求末尾。")
-        retry_content = fitted_attempts[1][-1]["content"]
-        self.assertIn("ORIGINAL-START", retry_content)
-        self.assertIn("FINAL-DO-NOT-LOSE", retry_content)
-        self.assertIn("系统完整性重试要求", retry_content)
-
-    def test_quality_retry_keeps_a_tool_transcript(self):
-        router = make_test_router()
-        bad = response_payload("我正在分析这个问题，稍后回答你。")
-        good = response_payload("核对后的答案。")
-        seen: list[list[dict]] = []
-
-        def provider(_cfg, messages, _keep_alive):
-            seen.append(messages)
-            return bad if len(seen) == 1 else good
-
-        messages = [
-            {"role": "user", "content": "ORIGINAL-REQUEST"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"function": {"name": "file_read", "arguments": {"path": "a.txt"}}}],
-            },
-            {"role": "tool", "tool_name": "file_read", "content": "FILE-BODY"},
-        ]
-        with patch.object(router, "call_provider", side_effect=provider):
-            output = router.generate(
-                messages=messages,
-                normalize_text=str.strip,
-                mode="serious",
-                output_validator=is_acceptable_model_output,
-                quality_retry_instruction="直接回答原问题。",
-            )
-
-        self.assertEqual(output.text, "核对后的答案。")
-        retry = seen[1]
-        self.assertEqual(retry[0]["content"], "ORIGINAL-REQUEST")
-        self.assertEqual(retry[2]["role"], "tool")
-        self.assertIn("FILE-BODY", retry[2]["content"])
-        self.assertEqual(retry[-1]["role"], "user")
-        self.assertIn("系统完整性重试要求", retry[-1]["content"])
-
-    def test_repeated_rejection_falls_back_to_next_model(self):
-        router = make_test_router()
-        bad = response_payload("我正在思考如何回答你。")
-        good = response_payload("32B 连续空转后，已由 14B 给出实际答案。")
-
-        with patch.object(router, "call_provider", side_effect=[bad, bad, good]):
-            output = router.generate(
-                messages=[{"role": "user", "content": "给出答案。"}],
-                normalize_text=str.strip,
-                mode="serious",
-                output_validator=is_acceptable_model_output,
-                quality_retry_instruction="直接回答原问题。",
-            )
-
-        self.assertEqual(output.model_name, "medium-test")
-        self.assertEqual(output.fallback_from, "large-test")
-        self.assertEqual(
-            [item["status"] for item in output.attempts],
-            ["rejected", "rejected", "ok"],
-        )
+        with patch.object(router, "call_provider", return_value=response_payload("我正在思考如何回答你。")) as provider:
+            with self.assertRaises(ModelRouterError) as raised:
+                router.generate([{"role": "user", "content": "给出答案。"}], str.strip, mode="serious",
+                                output_validator=is_acceptable_model_output)
+        provider.assert_called_once()
+        self.assertEqual(raised.exception.code, "response_quality")
+        self.assertEqual([a["status"] for a in raised.exception.attempts], ["rejected"])
 
     def test_connection_failure_has_specific_error_code_and_copy(self):
         router = make_test_router()
@@ -551,7 +459,7 @@ class ResponseQualityTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "provider_unreachable")
         self.assertEqual(
             [item["tier"] for item in raised.exception.attempts],
-            ["medium", "large"],
+            ["medium"],
         )
         output = fallback_model_output(raised.exception, "normal")
         self.assertIn("连不上 Ollama", output.text)
@@ -561,7 +469,7 @@ class ResponseQualityTests(unittest.TestCase):
         error = ModelRouterError("quality", code="response_quality")
         output = fallback_model_output(error, "normal")
 
-        self.assertIn("两轮输出", output.text)
+        self.assertIn("完整性检查", output.text)
         self.assertNotIn("连不上", output.text)
 
 

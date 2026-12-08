@@ -125,6 +125,24 @@ function appendEmphasis(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+function appendLinkedProse(parent, text) {
+  const pattern = /\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()<>\\]|\([^\s()<>\\]*\))+)\)/gi;
+  let start = 0;
+  for (const match of text.matchAll(pattern)) {
+    let target;
+    try { target = new URL(match[2]); } catch { continue; }
+    if (!target.hostname || target.username || target.password) continue;
+    appendEmphasis(parent, text.slice(start, match.index));
+    const link = node('a', match[1]);
+    link.href = target.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    parent.append(link);
+    start = match.index + match[0].length;
+  }
+  appendEmphasis(parent, text.slice(start));
+}
+
 const codeFence = /^\s*(`{3,}|~{3,})[ \t]*([\w+#.-]*)[ \t]*$/;
 const mathClose = { '$': '$', '$$': '$$', '\\(': '\\)', '\\[': '\\]' };
 
@@ -253,7 +271,7 @@ function renderMarkdownContent(container, rawText, isAssistant = false) {
   function appendInlineMarkdown(parent, value) {
     for (const part of value.split(new RegExp('(' + prefix + '\\d+\\u0003)', 'g'))) {
       if (!part.startsWith(prefix)) {
-        appendEmphasis(parent, part);
+        appendLinkedProse(parent, part);
         continue;
       }
       const token = tokens[Number(part.slice(prefix.length, -1))];
@@ -1173,7 +1191,8 @@ function usageTrend(rows) {
     const x = 48 + step * i;
     const inputH = row.input_tokens / (2 * mid) * 112;
     const outputH = row.output_tokens / (2 * mid) * 112;
-    const detail = `${row.date} · 输入 ${fmt(row.input_tokens)} · 输出 ${fmt(row.output_tokens)} · ${fmt(row.calls)} 次调用`
+    const detail = `${row.date} · 输入 ${fmt(row.input_tokens)} · 输出 ${fmt(row.output_tokens)}`
+      + (row.reasoning_tokens == null ? '' : ` · 其中推理 ${reasoningTotal(row)}`) + ` · ${fmt(row.calls)} 次调用`
       + (row.incomplete_calls ? `（${fmt(row.incomplete_calls)} 次计数不完整）` : '');
     const day = svgNode('g', { class: 'usage-day', role: 'img', 'aria-label': detail,
       tabindex: i === rows.length - 1 ? 0 : -1 });
@@ -1208,7 +1227,7 @@ function usageTrend(rows) {
 function usageSpeed(recent) {
   const card = node('section', null, 'chart-card');
   card.append(node('h3', '最近调用的生成速度'));
-  const speeds = recent.filter(row => row.output_tokens != null && row.eval_duration > 0)
+  const speeds = recent.filter(row => hasSpeedSample(row) && row.eval_duration > 0)
     .slice(0, 15).reverse().map(row => row.output_tokens * 1e9 / row.eval_duration);
   if (!speeds.length) {
     card.append(node('p', '有引擎返回生成耗时后，这里会显示输出速度。', 'chart-empty'));
@@ -1233,6 +1252,25 @@ function usageSpeed(recent) {
   svg.append(svgText('text', '较早', { x: 48, y: 150 }), svgText('text', '最近', { x: 378, y: 150, 'text-anchor': 'end' }));
   card.append(svg);
   return card;
+}
+
+function hasSpeedSample(row) {
+  return row.output_tokens != null && row.status !== 'failed' && row.status !== 'cancelled';
+}
+
+function speedText(rate) {
+  return rate == null ? '—' : `${rate.toFixed(1)} token/s`;
+}
+
+function durationText(ms) {
+  if (ms == null) return '—';
+  return ms < 1000 ? `${fmt(Math.round(ms))} ms` : `${fmt(Number((ms / 1000).toFixed(2)))} 秒`;
+}
+
+function reasoningTotal(row) {
+  if (row.reasoning_tokens == null) return '—';
+  const coverage = row.reasoning_calls < row.calls ? `（${fmt(row.reasoning_calls)}/${fmt(row.calls)} 次）` : '';
+  return fmt(row.reasoning_tokens) + coverage;
 }
 
 function usageModels(models, total) {
@@ -1260,11 +1298,11 @@ function usageModels(models, total) {
       'aria-label': `${row.model_label} 占已计 Token 的 ${shareLabel}` });
     svg.append(svgNode('rect', { width: 100, height: 5, class: 'bar-track' }),
       svgNode('rect', { width: share, height: 5, class: 'bar-share' }));
-    const time = row.avg_total_ms;
-    const latency = time == null ? '—' : (time < 1000 ? `${fmt(Math.round(time))} ms` : `${fmt(Number((time / 1000).toFixed(2)))} 秒`);
-    const speed = row.tokens_per_sec == null ? '—' : `${row.elapsed_speed_calls ? '≈ ' : ''}${row.tokens_per_sec.toFixed(1)} token/s`;
     const stats = node('dl', null, 'model-stats');
-    for (const [label, value] of [['调用次数', fmt(row.calls)], ['已计 Token', fmt(count)], ['平均总耗时', latency], ['输出吞吐', speed]]) {
+    for (const [label, value] of [['调用次数', fmt(row.calls)], ['已计 Token', fmt(count)],
+      ['推理 token', reasoningTotal(row)], ['平均首段正文耗时', durationText(row.avg_first_text_ms)],
+      ['平均总耗时', durationText(row.avg_total_ms)], ['生成速度', speedText(row.generation_tokens_per_sec)],
+      ['整次吞吐', speedText(row.total_tokens_per_sec)]]) {
       stats.append(node('dt', label), node('dd', value));
     }
     card.append(heading, svg, stats);
@@ -1288,34 +1326,31 @@ async function loadUsage() {
   if (current) params.set('conversation_id', state.selected.id);
   const data = await api(`/console/api/usage?${params}`), summary = $('usage-summary');
   summary.replaceChildren();
-  for (const [label, key] of [['调用次数', 'calls'], ['输入 token', 'input_tokens'], ['输出 token', 'output_tokens'], ['缺少 token 计数', 'incomplete_calls']]) {
+  for (const [label, key] of [['调用次数', 'calls'], ['输入 token', 'input_tokens'], ['总输出 token', 'output_tokens'], ['其中推理 token', 'reasoning_tokens'], ['缺少 token 计数', 'incomplete_calls']]) {
     const n = node('span', label);
-    n.append(node('strong', fmt(data.total[key] || 0)));
+    n.append(node('strong', key === 'reasoning_tokens' ? reasoningTotal(data.total) : fmt(data.total[key] || 0)));
     summary.append(n);
   }
   renderUsageCharts(data);
   $('usage-groups').replaceChildren();
   for (const row of data.groups) {
-    $('usage-groups').append(tableRow([row.model, names[row.purpose] || row.purpose, fmt(row.calls), fmt(row.input_tokens), fmt(row.output_tokens), fmt(row.incomplete_calls || 0)]));
+    $('usage-groups').append(tableRow([row.model, names[row.purpose] || row.purpose, fmt(row.calls), fmt(row.input_tokens), fmt(row.output_tokens), reasoningTotal(row), fmt(row.incomplete_calls || 0)]));
   }
   if (!data.groups.length) {
     const row = tableRow(['还没有用量记录。完成一次普通对话后，这里会显示统计。']);
-    row.firstChild.colSpan = 6;
+    row.firstChild.colSpan = 7;
     $('usage-groups').append(row);
   }
   $('usage-recent').replaceChildren();
   for (const row of data.recent) {
-    const counted = row.input_tokens != null && row.output_tokens != null;
     const status = { failed: '调用失败', cancelled: '已取消', measured: '已计数',
       measured_log_elapsed: '已计数', incomplete: '未收到完整计数' }[row.status] || '未收到完整计数';
-    let speed = counted ? '未记录生成耗时' : '—';
-    if (row.output_tokens != null && row.eval_duration > 0) {
-      speed = `${((row.output_tokens * 1e9) / row.eval_duration).toFixed(1)} token/s`;
-    } else if (counted && row.total_duration > 0 && ['measured', 'measured_log_elapsed'].includes(row.status)) {
-      speed = `≈ ${((row.output_tokens * 1e9) / row.total_duration).toFixed(1)} token/s（整次）`;
-    }
-    $('usage-recent').append(tableRow([date(row.created_at), names[row.purpose] || row.purpose,
-      row.input_tokens == null ? '—' : fmt(row.input_tokens), row.output_tokens == null ? '—' : fmt(row.output_tokens), speed, status]));
+    const rate = ns => speedText(hasSpeedSample(row) && ns > 0 ? row.output_tokens * 1e9 / ns : null);
+    $('usage-recent').append(tableRow([date(row.created_at), row.model || '—', names[row.purpose] || row.purpose,
+      row.input_tokens == null ? '—' : fmt(row.input_tokens), row.output_tokens == null ? '—' : fmt(row.output_tokens),
+      row.reasoning_tokens == null ? '—' : fmt(row.reasoning_tokens),
+      durationText(row.first_text_duration == null ? null : row.first_text_duration / 1e6),
+      rate(row.eval_duration), rate(row.total_duration), status]));
   }
 }
 

@@ -39,10 +39,12 @@ PRIVATE_CHAT_MARKERS = {
     "飞书",
     "lark",
 }
-GLOSSA_WINDOW_MARKERS = {"glossa"}
-
 class ScreenCaptureError(RuntimeError):
     pass
+
+
+class ExternalWindowUnavailable(ScreenCaptureError):
+    """Falling back to the composed desktop would capture Glossa again."""
 
 
 class OCRUnavailableError(RuntimeError):
@@ -112,7 +114,7 @@ class ScreenContextResult:
             f"截图时间：{self.captured_at}\n"
             f"读取状态：{status}\n"
             f"捕获范围：{self.capture_mode}\n"
-            f"活动窗口标题：{title}\n"
+            f"读取窗口标题：{title}\n"
             f"应用名称：{application}\n"
             f"OCR 引擎：{self.ocr_engine}\n"
             f"视觉模型：{self.vision_engine or '未启用'}\n"
@@ -281,26 +283,41 @@ class ScreenContextProvider:
         )
 
     def capture_active_window(self) -> ScreenCapture:
-        _, image_grab = self._import_pillow()
+        import win32process
+        from screen_windows import external_window, is_glossa_process, window_image
+
         title, application, hwnd = self._active_window_metadata()
         if not hwnd:
             raise ScreenCaptureError("active_window_unavailable")
-        if self._is_glossa_window(title, application):
-            raise ScreenCaptureError("foreground_is_glossa")
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if is_glossa_process(pid):
+            try:
+                target = external_window(pid)
+                if not target:
+                    raise ExternalWindowUnavailable("no_external_window")
+                title, application = self._window_metadata(target)
+                image = window_image(target)
+            except (ExternalWindowUnavailable, PermissionError):
+                raise
+            except Exception as exc:
+                raise ExternalWindowUnavailable("external_window_unreadable") from exc
+            return ScreenCapture(image, "external_window", title, application)
 
-        left, top, right, bottom = self._window_rect(hwnd)
-        width = right - left
-        height = bottom - top
-        if width < 8 or height < 8 or width > 20000 or height > 20000:
-            raise ScreenCaptureError("active_window_invalid_bounds")
-
-        image = image_grab.grab(bbox=(left, top, right, bottom), all_screens=True).convert("RGB")
-        return ScreenCapture(
-            image=image,
-            capture_mode="active_window",
-            window_title=title,
-            application=application,
-        )
+        try:
+            image = window_image(hwnd)
+        except PermissionError:
+            raise
+        except (OSError, ValueError):
+            # Some GPU-backed windows only appear in the composed desktop.
+            # The foreground must still be the external application we selected.
+            if self._active_window_metadata()[2] != hwnd:
+                raise ExternalWindowUnavailable("foreground_changed")
+            left, top, right, bottom = self._window_rect(hwnd)
+            if not (8 <= right - left <= 20000 and 8 <= bottom - top <= 20000):
+                raise ScreenCaptureError("active_window_invalid_bounds")
+            _, grab = self._import_pillow()
+            image = grab.grab(bbox=(left, top, right, bottom), all_screens=True).convert("RGB")
+        return ScreenCapture(image, "active_window", title, application)
 
     def extract_text_from_image(self, image: Any) -> OCRExtraction:
         configured = self.config.ocr_engine
@@ -339,9 +356,9 @@ class ScreenContextProvider:
     ) -> str:
         location = ""
         if window_title and application:
-            location = f"当前活动窗口为“{window_title}”（{application}）。"
+            location = f"本次读取的窗口为“{window_title}”（{application}）。"
         elif window_title:
-            location = f"当前活动窗口为“{window_title}”。"
+            location = f"本次读取的窗口为“{window_title}”。"
         elif application:
             location = f"当前应用为 {application}。"
 
@@ -405,6 +422,14 @@ class ScreenContextProvider:
 
         try:
             capture = self._capture_for_mode()
+        except ExternalWindowUnavailable as exc:
+            detail = {
+                "no_external_window": "Glossa 位于前台，当前桌面没有可读取的其他应用窗口。",
+                "external_window_unreadable": "Glossa 位于前台，其后的应用窗口未返回可用画面。",
+                "foreground_changed": "截图时前台窗口发生了变化，未取得目标窗口的画面。",
+            }
+            return ScreenContextResult(ok=False, captured_at=captured_at,
+                                       summary=detail[str(exc)], error=str(exc))
         except Exception as exc:
             error = f"capture_failed:{exc.__class__.__name__}"
             return ScreenContextResult(
@@ -523,7 +548,11 @@ class ScreenContextProvider:
 
         try:
             return self.capture_active_window()
+        except (ExternalWindowUnavailable, PermissionError):
+            raise
         except Exception:
+            if self.config.capture_mode == "active_window":
+                raise
             return self.capture_screen()
 
     @staticmethod
@@ -566,13 +595,19 @@ class ScreenContextProvider:
     def _active_window_metadata() -> tuple[str, str, int]:
         try:
             import win32gui
-            import win32process
         except ImportError as exc:
             raise ScreenCaptureError("pywin32_unavailable") from exc
 
         hwnd = int(win32gui.GetForegroundWindow() or 0)
         if not hwnd:
             return "", "", 0
+        title, application = ScreenContextProvider._window_metadata(hwnd)
+        return title, application, hwnd
+
+    @staticmethod
+    def _window_metadata(hwnd: int) -> tuple[str, str]:
+        import win32gui
+        import win32process
 
         title = str(win32gui.GetWindowText(hwnd) or "").strip()
         try:
@@ -580,7 +615,7 @@ class ScreenContextProvider:
             application = ScreenContextProvider._application_name(pid)
         except Exception:
             application = ""
-        return title, application, hwnd
+        return title, application
 
     @staticmethod
     def _application_name(pid: int) -> str:
@@ -632,14 +667,6 @@ class ScreenContextProvider:
 
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         return int(left), int(top), int(right), int(bottom)
-
-    @staticmethod
-    def _is_glossa_window(title: str, application: str) -> bool:
-        title_lower = title.casefold()
-        app_lower = application.casefold()
-        if any(marker in title_lower for marker in GLOSSA_WINDOW_MARKERS):
-            return True
-        return app_lower in {"pythonw.exe", "python.exe"} and not title.strip()
 
     @staticmethod
     def _looks_like_private_chat(title: str, application: str) -> bool:

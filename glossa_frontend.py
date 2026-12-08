@@ -9,11 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QColor,
     QCursor,
+    QDesktopServices,
     QDragEnterEvent,
     QDragLeaveEvent,
     QDropEvent,
@@ -1446,6 +1447,7 @@ class TurnStatusStrip(QFrame):
         self._model = ""
         self._elapsed_seconds = 0
         self._output_tokens: int | None = None
+        self._estimated_cost_usd: str | None = None
         self._estimated_tokens = False
         self._completion_phrase = ""
         self._busy = False
@@ -1518,6 +1520,8 @@ class TurnStatusStrip(QFrame):
         self._material = material or "daylight"
         if mode is not None:
             self._display_mode = normalize_mode(mode)
+            if self._display_mode != "takeover":
+                self._estimated_cost_usd = None
         self.setStyleSheet(qss("status_strip", self._material))
         # Plain dark-ink timing text without colored boxes or special markers
         self.mode_label.setStyleSheet(f"color: {get_palette(self._material).ink}; font-size: 11px; font-weight: 400")
@@ -1590,8 +1594,11 @@ class TurnStatusStrip(QFrame):
             self._output_tokens, self._estimated_tokens = count, estimated
             self._refresh()
 
-    def finish_timing(self, seconds: int, *, completed: bool) -> None:
+    def finish_timing(self, seconds: int, *, completed: bool, estimated_cost_usd: str | None = None) -> None:
         self._elapsed_seconds = max(0, seconds)
+        self._estimated_cost_usd = (
+            estimated_cost_usd if completed and self._mode == self._display_mode == "takeover" else None
+        )
         if completed and self._output_tokens is not None:
             if not self._completion_phrase:
                 _, completion = self._phrase_pools()
@@ -1650,6 +1657,7 @@ class TurnStatusStrip(QFrame):
         self._evidence = []
         self._elapsed_seconds = 0
         self._output_tokens = None
+        self._estimated_cost_usd = None
         self._estimated_tokens = False
         self._completion_phrase = ""
         self._busy = False
@@ -1722,6 +1730,8 @@ class TurnStatusStrip(QFrame):
         if self._completion_phrase:
             count = f"{'约' if self._estimated_tokens else ''}{self._output_tokens}"
             timing += "  " + self._completion_phrase.format(count=count)
+            if self._estimated_cost_usd is not None and self._mode == self._display_mode == "takeover":
+                timing = timing.removesuffix("。") + f"，约 {self._estimated_cost_usd} 美元。"
         self.mode_label.setText(timing)
         self.mode_label.setVisible(not self._busy and not self._browsing_reply and bool(timing))
         self.mode_label.setToolTip(f"{mode_model} · 生成 {token_count}" if self._output_tokens is not None else mode_model)
@@ -1785,6 +1795,14 @@ def restore_scroll(editor, snapshot):
         bar.setValue(bar.value() + editor.cursorRect(cursor).top() - y)
 
 
+def _activate_answer_link(widget, links, url):
+    target = QUrl(url)
+    if target.isValid() and target.scheme() in {"http", "https"} and target.host() and not target.userInfo():
+        QDesktopServices.openUrl(target)
+    else:
+        _activate_code_copy(widget, links, url)
+
+
 def _activate_code_copy(widget, links, url):
     from rich_text import update_copy_icon
 
@@ -1824,7 +1842,7 @@ class CopyableAnswerEdit(QTextBrowser):
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
         self.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse | Qt.LinksAccessibleByKeyboard)
-        self.anchorClicked.connect(lambda url: _activate_code_copy(self, self.copy_links, url))
+        self.anchorClicked.connect(lambda url: _activate_answer_link(self, self.copy_links, url))
         self._source = ""
         self._fades = []
         self.fade_timer = QTimer(self)
@@ -3524,13 +3542,11 @@ class GlossaFocusPanel(QWidget):
             body.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse | Qt.LinksAccessibleByKeyboard)
 
             def copy_from_history(url):
-                if not url.startswith(body.copy_links.prefix):
-                    return
-                if body.copy_preview:
+                if url.startswith(body.copy_links.prefix) and body.copy_preview:
                     # Resolve a clipped block from the stored answer on demand.
                     body.copy_links.blocks = prepare(body.full_source).code
                     body.copy_preview = False
-                _activate_code_copy(body, body.copy_links, url)
+                _activate_answer_link(body, body.copy_links, url)
 
             body.linkActivated.connect(copy_from_history)
             prose_font = QFont(PROSE_FAMILIES[0])

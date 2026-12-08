@@ -16,6 +16,7 @@ from app_logging import get_logger
 from privacy import SENSITIVE_DIRECTORY_NAMES, redact_sensitive_text, resolved_read_path, sensitive_path_reason
 from web_tools import web_fetch, web_search
 from workspace_tools import WORKSPACE_TOOL_NAMES, execute_workspace_tool, workspace_status
+from computer_permissions import WINDOW_TOOLS, computer_tool
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -98,6 +99,7 @@ SEARCH_EXCLUDED_DIRECTORY_NAMES = frozenset(
 )
 
 MODEL_TOOL_NAMES = {
+    "request_permission", *WINDOW_TOOLS,
     "none",
     "screenshot",
     "record_screen",
@@ -108,6 +110,20 @@ MODEL_TOOL_NAMES = {
     "web_fetch",
     *WORKSPACE_TOOL_NAMES,
 }
+
+
+def exact_web_search_query(message: str) -> str | None:
+    text = message.strip()
+    command = re.fullmatch(r"/web_search\s+(.+)", text, flags=re.I | re.S)
+    if command:
+        return command.group(1)
+    explicit = re.fullmatch(
+        r"(?:请(?:你)?(?:帮我)?|麻烦(?:你)?(?:帮我)?|帮我)?\s*"
+        r"(?:明确)?(?:联网|上网|在线|在网上)\s*"
+        r"(?:搜索|检索|查找|查询|搜一下|查一下|查一查|核实|搜|查)\s*[：:]?\s*(.+)",
+        text, flags=re.I | re.S,
+    )
+    return cleanup_explicit_web_query(explicit.group(1)) if explicit else None
 
 
 def handle_desktop_tool(message: str) -> dict | None:
@@ -129,7 +145,8 @@ def handle_desktop_tool(message: str) -> dict | None:
             if workspace.get("error"):
                 workspace_text = f"指定工作区当前不可用（{workspace['error']}）。" + workspace_text
         return ok_result(
-            "我能截图、短录屏，只读搜索电脑文件，也能按明确命令联网检索。" + workspace_text,
+            "我能截图、录屏、搜索文件、联网检索，在工程副本中运行 Python 和 JavaScript 测试。"
+            "需要额外文件夹或点击、输入应用窗口时，我可以向你申请本轮权限。" + workspace_text,
             "idle",
             "capabilities",
         )
@@ -144,23 +161,12 @@ def handle_desktop_tool(message: str) -> dict | None:
     if record_match:
         return record_screen(parse_duration(record_match.group(1) or ""))
 
-    web_search_match = re.fullmatch(r"/web_search\s+(.+)", text, flags=re.I | re.S)
-    if web_search_match:
-        return web_search(web_search_match.group(1))
+    if query := exact_web_search_query(text):
+        return web_search(query)
 
     web_fetch_match = re.fullmatch(r"/web_fetch\s+(\S+)", text, flags=re.I)
     if web_fetch_match:
         return web_fetch(web_fetch_match.group(1))
-
-    explicit_web_search = re.fullmatch(
-        r"(?:请(?:你)?(?:帮我)?|麻烦(?:你)?(?:帮我)?|帮我)?\s*"
-        r"(?:明确)?(?:联网|上网|在线|在网上)\s*"
-        r"(?:搜索|检索|查找|查询|搜一下|查一下|查一查|核实)\s*[：:]?\s*(.+)",
-        text,
-        flags=re.I | re.S,
-    )
-    if explicit_web_search:
-        return web_search(cleanup_explicit_web_query(explicit_web_search.group(1)))
 
     explicit_web_fetch = re.fullmatch(
         r"(?:请(?:你)?(?:帮我)?|麻烦(?:你)?(?:帮我)?|帮我)?\s*"
@@ -191,6 +197,8 @@ def execute_model_tool(tool_name: str, tool_args: dict | None = None) -> dict | 
         return None
 
     args = tool_args if isinstance(tool_args, dict) else {}
+    if tool_name == "request_permission" or tool_name in WINDOW_TOOLS:
+        return computer_tool(tool_name, args)
     if tool_name in WORKSPACE_TOOL_NAMES:
         return execute_workspace_tool(tool_name, args)
     if tool_name == "screenshot":
