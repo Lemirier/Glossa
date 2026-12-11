@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
 
+import operation_policy as ops
 from data_paths import protected_data_roots
 from directory_files import directory_page, latest_note, read_latest_file
 from app_logging import get_logger
@@ -117,21 +118,25 @@ def exact_web_search_query(message: str) -> str | None:
     command = re.fullmatch(r"/web_search\s+(.+)", text, flags=re.I | re.S)
     if command:
         return command.group(1)
-    explicit = re.fullmatch(
-        r"(?:请(?:你)?(?:帮我)?|麻烦(?:你)?(?:帮我)?|帮我)?\s*"
-        r"(?:明确)?(?:联网|上网|在线|在网上)\s*"
-        r"(?:搜索|检索|查找|查询|搜一下|查一下|查一查|核实|搜|查)\s*[：:]?\s*(.+)",
-        text, flags=re.I | re.S,
-    )
-    return cleanup_explicit_web_query(explicit.group(1)) if explicit else None
+    return None
 
 
 def handle_desktop_tool(message: str) -> dict | None:
-    """Execute slash commands and strictly phrased explicit web commands.
+    """Execute only explicit slash commands.
 
     Natural-language intent is deliberately left to the configured model.
     """
     text = message.strip()
+
+    command = text.split(maxsplit=1)[0].lower() if text else ""
+    name = {
+        "/capabilities": "capabilities", "/screenshot": "screenshot", "/record": "record_screen", "/workspace": "workspace_list",
+        "/read": "file_read", "/cat": "file_read", "/open": "file_read", "/ls": "directory_list",
+        "/dir": "directory_list", "/find": "file_search", "/search": "file_search",
+        "/web_search": "web_search", "/web_fetch": "web_fetch",
+    }.get(command)
+    if name and ops.blocks(name):
+        return ops.refusal(name)
 
     if re.fullmatch(r"/capabilities", text, flags=re.I):
         workspace = workspace_status()
@@ -168,16 +173,6 @@ def handle_desktop_tool(message: str) -> dict | None:
     if web_fetch_match:
         return web_fetch(web_fetch_match.group(1))
 
-    explicit_web_fetch = re.fullmatch(
-        r"(?:请(?:你)?(?:帮我)?|麻烦(?:你)?(?:帮我)?|帮我)?\s*"
-        r"(?:读取|查看|检查|总结)\s*(?:这个|以下)?\s*(?:网页|网址|页面)?\s*[：:]?\s*"
-        r"(https?://[^\s，,。！？!?；;]+)[。！？!?]?(?:[，,]?\s*(?:并|然后).*)?",
-        text,
-        flags=re.I | re.S,
-    )
-    if explicit_web_fetch:
-        return web_fetch(explicit_web_fetch.group(1))
-
     path_match = re.fullmatch(r"/(read|cat|open|ls|dir)\s+(.+)", text, flags=re.I)
     if path_match:
         path = resolve_read_path(path_match.group(2))
@@ -196,6 +191,8 @@ def execute_model_tool(tool_name: str, tool_args: dict | None = None) -> dict | 
     if tool_name not in MODEL_TOOL_NAMES or tool_name == "none":
         return None
 
+    if ops.blocks(tool_name):
+        return ops.refusal(tool_name)
     args = tool_args if isinstance(tool_args, dict) else {}
     if tool_name == "request_permission" or tool_name in WINDOW_TOOLS:
         return computer_tool(tool_name, args)
@@ -329,7 +326,11 @@ def capture_screenshot() -> dict:
         return error_result("临时会话不保存截图文件；可以使用识图读取屏幕。", "screenshot", "temporary_session_not_saved")
     try:
         _, image_grab = import_pillow()
-        SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        if "mkdir" in ops.current().denied:
+            if not SCREENSHOT_DIR.is_dir():
+                return ops.refusal("screenshot")
+        else:
+            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
         path = SCREENSHOT_DIR / f"glossa_screenshot_{timestamp()}.png"
         image = image_grab.grab(all_screens=True)
         image.save(path)
@@ -370,7 +371,11 @@ def record_screen(seconds: int) -> dict:
         return error_result("临时会话不保存录屏文件。", "record_screen", "temporary_session_not_saved")
     try:
         _, image_grab = import_pillow()
-        RECORDING_DIR.mkdir(parents=True, exist_ok=True)
+        if "mkdir" in ops.current().denied:
+            if not RECORDING_DIR.is_dir():
+                return ops.refusal("record_screen")
+        else:
+            RECORDING_DIR.mkdir(parents=True, exist_ok=True)
         path = RECORDING_DIR / f"glossa_recording_{timestamp()}_{seconds}s.gif"
 
         frames = []
@@ -558,6 +563,8 @@ def inspect_path_read_only(path: Path, force_directory: bool, pass_to_model: boo
         return error_result(f"路径不存在：{path}", "file_access", "not_found")
 
     try:
+        if (latest_file or path.is_dir()) and ops.blocks("directory_list"):
+            return ops.refusal("directory_list")
         if latest_file:
             if not path.is_dir():
                 return error_result(f"需要提供目录路径：{path}", "file_read", "not_directory")
@@ -751,15 +758,6 @@ def cleanup_query(query: str) -> str | None:
         return ""
 
     return query
-
-
-def cleanup_explicit_web_query(query: str) -> str:
-    query = re.split(
-        r"[，,；;]\s*(?:并|然后|再)?\s*(?:根据|结合)\s*(?:搜索|检索|查询)?结果",
-        query,
-        maxsplit=1,
-    )[0]
-    return re.sub(r"\s+", " ", query).strip().strip("。！？!?；;")
 
 
 def find_files(query: str | None, scope: str) -> dict:

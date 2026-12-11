@@ -411,7 +411,8 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
         }}
         QLabel#stageLabel {{
             color: {p.ink};
-            font-size: 11px;
+            font-family: "Noto Sans SC", "Source Han Sans CN", "Microsoft YaHei UI";
+            font-size: 12px;
             font-weight: 400;
             padding-left: 2px;
         }}
@@ -421,18 +422,27 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             font-weight: 400;
             padding-left: 2px;
         }}
-        QLabel#turnMetadata, QLabel#modeLabel {{
-            color: {p.ink};
+        QLabel#turnMetadata {{
+            color: {p.ink_muted};
             background: transparent;
             border: none;
-            font-size: 11px;
+            font-family: "Segoe UI", "Noto Sans SC", "Microsoft YaHei UI";
+            font-size: 12px;
             font-weight: 400;
-            padding-left: 2px;
+            padding: 0 4px 0 2px;
         }}
-        QLabel#elapsedLabel {{
+        QFrame#statusDivider {{
+            background: {p.rule};
+            border: none;
+        }}
+        QLabel#turnVoice {{
             color: {p.ink};
             background: transparent;
             border: none;
+            font-family: "KaiTi", "STKaiti", "Noto Sans SC", "Microsoft YaHei UI";
+            font-size: 14px;
+            font-weight: 400;
+            padding-left: 4px;
         }}
         QPushButton#evidenceChip {{
             color: {p.ink_muted};
@@ -862,6 +872,7 @@ def qss(component: str, material: MaterialName | str = "daylight") -> str:
             text-align: left;
             padding: 7px 11px;
             border-radius: {r_chip + 1}px;
+            font-family: "Noto Sans SC", "Source Han Sans CN", "Microsoft YaHei UI";
             font-size: 13px;
             font-weight: 400;
         }}

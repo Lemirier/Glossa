@@ -430,6 +430,7 @@ class AttachmentEndpointTests(unittest.TestCase):
         self.assertEqual(last_msg.get("images"), [raw_b64])
 
     def test_inkling_receives_vision_description_as_text(self):
+        self.enterContext(patch.object(main.model_router, "default_mode", "medium"))
         image_path = self.root / "sample.png"
         Image.new("RGB", (64, 48), "navy").save(image_path)
         with (
@@ -446,6 +447,7 @@ class AttachmentEndpointTests(unittest.TestCase):
         self.assertNotIn("images", message)
 
     def test_streamed_clipboard_png_and_file_reach_inkling_in_order(self):
+        self.enterContext(patch.object(main.model_router, "default_mode", "medium"))
         png = io.BytesIO()
         Image.new("RGB", (5, 3), "green").save(png, "PNG")
         encoded = base64.b64encode(png.getvalue()).decode("ascii")

@@ -88,7 +88,7 @@ from glossa_theme import (
 from glossa_ui_state import DesktopTurn, OverlayAnchor, UiState
 from global_hotkey import GlobalHotkey, HotkeyState
 from identity import API_BASE_URL, DISPLAY_NAME, SHUTDOWN_EVENT_NAME, WINDOW_TITLE
-from rich_text import PROSE_FAMILIES, RichTextStyle, clear_render_caches, copy_icon
+from rich_text import CODE_FAMILIES, PROSE_FAMILIES, RichTextStyle, clear_render_caches, copy_icon
 from temporary_session import private_logs, privacy_active
 from designated_workspace import (
     change_extra_folder,
@@ -247,11 +247,7 @@ class GlossaBubble(QWidget):
         text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         text_option.setAlignment(Qt.AlignLeft)
         self.text_edit.document().setDefaultTextOption(text_option)
-        font = QFont(PROSE_FAMILIES[0])
-        font.setFamilies(list(PROSE_FAMILIES))
-        font.setPixelSize(16)
-        font.setWeight(QFont.Normal)
-        self.text_edit.setFont(font)
+        self.text_edit.setFont(self.RICH_STYLE.prose_font())
         self.text_edit.setStyleSheet(qss("bubble_text", self.material))
 
         self.latest_button = PaperPlaneButton(self)
@@ -804,7 +800,8 @@ class GlossaWorkspace(QWidget):
         self.editor.setReadOnly(True)
         self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.editor.setPlaceholderText("Glossa 生成的代码会出现在这里。")
-        code_font = QFont("Cascadia Mono")
+        code_font = QFont()
+        code_font.setFamilies(CODE_FAMILIES)
         code_font.setStyleHint(QFont.StyleHint.Monospace)
         code_font.setFixedPitch(True)
         code_font.setPixelSize(14)
@@ -2831,6 +2828,9 @@ class GlossaWindow(QWidget):
             self.reset_chat()
         elif command == "/reader":
             self.open_answer_reader()
+        elif command == "/screen":
+            self.entry.setText("/screen ")
+            self.entry.setFocus()
         elif command == "/snip":
             self.start_screen_snip()
         elif command == "/clear":
@@ -3782,11 +3782,14 @@ class GlossaWindow(QWidget):
         if data.get("screen_context_triggered"):
             title = str(data.get("screen_context_window_title") or "当前屏幕")
             application = str(data.get("screen_context_application") or "")
-            detail = "读取屏幕"
+            detail = {"native": "窗口画面", "description": "视觉描述", "ocr_only": "仅 OCR 文字",
+                      "unavailable": "未取得可用画面"}.get(data.get("screen_context_vision_mode"), "读取屏幕")
+            if data.get("screen_context_vision_mode") in {"native", "description"}:
+                detail += f" · {data.get('screen_context_vision_engine') or '视觉模型'}"
             if application:
                 detail += f" · {application}"
             if data.get("screen_context_sensitive_omitted"):
-                detail += " · 敏感值已打码"
+                detail += " · OCR 敏感文本已打码"
             evidence.append(
                 {
                     "kind": "screen",
@@ -4085,6 +4088,9 @@ def render_preview(path: Path) -> int:
 
 def main() -> int:
     app = QApplication(sys.argv)
+    font = app.font()
+    font.setFamilies(PROSE_FAMILIES)
+    app.setFont(font)
     app.setQuitOnLastWindowClosed(True)
     app.setApplicationName(DISPLAY_NAME)
 

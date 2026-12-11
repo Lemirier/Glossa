@@ -69,8 +69,8 @@ class WebToolsTests(unittest.TestCase):
             result = handle_desktop_tool(
                 "请明确联网搜索 Python 3.14.6 的官方发布信息，并根据搜索结果简要回答。"
             )
-            self.assertEqual(result["tool"], "web_search")
-            search.assert_called_once_with("Python 3.14.6 的官方发布信息")
+            self.assertIsNone(result)
+            search.assert_not_called()
 
             for ordinary in (
                 "我想讨论联网搜索的设计",
@@ -82,7 +82,9 @@ class WebToolsTests(unittest.TestCase):
 
         with patch("desktop_tools.web_fetch", return_value={"tool": "web_fetch"}) as fetch:
             result = handle_desktop_tool("请读取这个网页：https://example.com/docs，并总结")
-            self.assertEqual(result["tool"], "web_fetch")
+            self.assertIsNone(result)
+            fetch.assert_not_called()
+            self.assertEqual(handle_desktop_tool("/web_fetch https://example.com/docs")["tool"], "web_fetch")
             fetch.assert_called_once_with("https://example.com/docs")
 
     def test_public_url_validation_blocks_local_and_non_web_targets(self):

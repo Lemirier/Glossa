@@ -25,7 +25,9 @@ from ollama_lifecycle import _create_job, _stop_job, listener_pid
 OLLAMA_KEEP_LOADED = -1
 QWEN4_MODEL = "Qwen4-35B-A3B-UD-IQ4_XS"
 QWEN4_BASALT_MODEL = "Qwen4-35B-A3B-NVFP4"
-QWEN4_MODELS = frozenset({QWEN4_MODEL, QWEN4_BASALT_MODEL})
+QWEN4_UNCENSORED_MODEL = "Qwen4-35B-A3B-Uncensored-NVFP4"
+QWEN4_BASALT_MODELS = frozenset({QWEN4_BASALT_MODEL, QWEN4_UNCENSORED_MODEL})
+QWEN4_MODELS = QWEN4_BASALT_MODELS | {QWEN4_MODEL}
 
 
 def private_ollama(url):
@@ -89,10 +91,16 @@ def _basalt_runtime_paths(root: Path) -> tuple[Path, Path]:
 
 def runtime_files(model_name):
     runtime = resolve_data_dir() / "runtime"
-    if model_name == QWEN4_BASALT_MODEL:
+    if model_name in QWEN4_BASALT_MODELS:
         root = runtime / "qwen4"
         exe, server_py = _basalt_runtime_paths(root)
-        return exe, root / f"{model_name}.basalt", server_py
+        model = root / f"{model_name}.basalt"
+        location = runtime / f"{model_name}.path"
+        if not model.is_file() and location.is_file():
+            external = Path(location.read_text(encoding="utf-8-sig").strip())
+            if external.is_absolute() and external.is_file():
+                model = external
+        return exe, model, server_py
     if model_name == QWEN4_MODEL:
         root = runtime / "qwen4"
         return (root / "bin" / "llama-server.exe",
@@ -256,7 +264,8 @@ class LocalInference:
                 "--answer-room", "0",
             ]
             env = os.environ.copy()
-            env["PATH"] = str(root / "bin") + os.pathsep + env.get("PATH", "")
+            runtime_bin = resolve_data_dir() / "runtime" / "qwen4" / "bin"
+            env["PATH"] = str(runtime_bin) + os.pathsep + env.get("PATH", "")
             env["PYTHONIOENCODING"] = "utf-8"
             cwd = executable.parent.parent
         else:

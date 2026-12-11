@@ -1,0 +1,6 @@
+MathJax 3.2.2
+The MathJax Consortium
+https://github.com/mathjax/MathJax/tree/3.2.2
+
+mml-svg.js and liteDOM.js are the upstream es5/mml-svg.js and
+es5/adaptors/liteDOM.js bundles. See LICENSE for the Apache License 2.0.

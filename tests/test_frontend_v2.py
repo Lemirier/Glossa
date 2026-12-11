@@ -892,12 +892,32 @@ class FrontendV2Tests(unittest.TestCase):
         self.assertEqual(self.window.mode_status_label(), "认真思考")
         self.assertNotIn("当前模式", self.window.mode_status_label())
 
+    def test_status_and_menu_use_local_fonts_without_changing_prose(self):
+        strip = self.window.conversation.status_strip
+        for material in ("daylight", "lamplit", "carbon", "sovereign"):
+            with self.subTest(material=material):
+                strip.apply_material(material)
+                strip.ensurePolished()
+                for label, family, size in ((strip.mode_label, "Segoe UI", 12),
+                                            (strip.voice_label, "KaiTi", 14),
+                                            (strip.stage_label, "Noto Sans SC", 12)):
+                    self.assertEqual(label.font().families()[0], family)
+                    self.assertEqual(label.font().pixelSize(), size)
+        panel = glossa_desktop.GlossaContextPanel(self.window)
+        self.addCleanup(panel.deleteLater)
+        panel.ensurePolished()
+        self.assertEqual(panel.status_label.font().families(), panel.font().families())
+        for button in panel.findChildren(QPushButton):
+            self.assertEqual(button.font().families()[0], "Noto Sans SC")
+            self.assertEqual(button.font().pixelSize(), 13)
+
     def test_status_strip_selects_the_sovereign_voice_by_material_or_mode(self):
         strip = TurnStatusStrip()
         self.addCleanup(strip.deleteLater)
         self.assertGreaterEqual(len(set(strip.SOVEREIGN_GENERATION_PHRASES)), 14)
         self.assertGreaterEqual(len(set(strip.SOVEREIGN_COMPLETION_PHRASES)), 10)
-        self.assertTrue(all(p.count("{count}") == 1 for p in strip.SOVEREIGN_COMPLETION_PHRASES))
+        for phrase in strip.SOVEREIGN_COMPLETION_PHRASES:
+            self.assertNotRegex(phrase, r"token|\{count\}")
         strip.set_busy(True)
         for mode in ("casual", "normal", "serious", "takeover"):
             for material in ("daylight", "carbon", "sovereign"):
@@ -906,10 +926,10 @@ class FrontendV2Tests(unittest.TestCase):
                     strip.apply_material(material)
                     pool = (strip.SOVEREIGN_GENERATION_PHRASES if mode == "takeover"
                             or material == "sovereign" else strip.GENERATION_PHRASES)
-                    first = strip.stage_label.text().partition("（")[0]
+                    first = strip.voice_label.text()
                     self.assertIn(first, pool)
                     strip.phrase_timer.timeout.emit()
-                    second = strip.stage_label.text().partition("（")[0]
+                    second = strip.voice_label.text()
                     self.assertIn(second, pool)
                     self.assertNotEqual(first, second)
         strip.set_stage("正在保存回复…")
@@ -917,7 +937,7 @@ class FrontendV2Tests(unittest.TestCase):
         strip.apply_material("daylight")
         self.assertEqual(strip.stage_label.text(), "正在保存回复…")
         strip.set_stage("")
-        self.assertIn(strip.stage_label.text().partition("（")[0], strip.GENERATION_PHRASES)
+        self.assertIn(strip.voice_label.text(), strip.GENERATION_PHRASES)
         strip.clear_turn()
 
     def test_completed_turn_keeps_its_metadata_when_the_character_changes(self):
@@ -929,19 +949,20 @@ class FrontendV2Tests(unittest.TestCase):
         strip.set_output_tokens(73, True)
         strip.finish_timing(65, completed=True)
 
-        def valid_lines(phrases):
-            return {"1:05  " + phrase.format(count="约73") for phrase in phrases}
+        def check_voice(phrases):
+            self.assertEqual(strip.mode_label.text(), "1:05  ·  约 73 tokens")
+            self.assertIn(strip.voice_label.text(), phrases)
 
-        self.assertIn(strip.mode_label.text(), valid_lines(strip.SOVEREIGN_COMPLETION_PHRASES))
+        check_voice(strip.SOVEREIGN_COMPLETION_PHRASES)
         w.set_mode_visual("normal")
-        self.assertIn(strip.mode_label.text(), valid_lines(strip.COMPLETION_PHRASES))
+        check_voice(strip.COMPLETION_PHRASES)
         self.assertIn("第四态 · Astra", strip.mode_label.toolTip())
         w.set_mode_visual("takeover")
-        self.assertIn(strip.mode_label.text(), valid_lines(strip.SOVEREIGN_COMPLETION_PHRASES))
-        chosen = strip.mode_label.text()
+        check_voice(strip.SOVEREIGN_COMPLETION_PHRASES)
+        chosen = strip.voice_label.text()
         w.sync_material()
         strip.finish_timing(65, completed=True)
-        self.assertEqual(strip.mode_label.text(), chosen)
+        self.assertEqual(strip.voice_label.text(), chosen)
         w.set_mode_visual("normal")
         w.current_model_name = "Inkling"
         with patch.object(w, "_start_worker"):
@@ -949,10 +970,10 @@ class FrontendV2Tests(unittest.TestCase):
         w.apply_stream_event({"type": "status", "phase": "generating"})
         w.apply_stream_event({"type": "token_usage", "output_tokens": 73, "estimated": True})
         w.set_mode_visual("takeover")
-        self.assertIn(strip.stage_label.text().partition("（")[0], strip.SOVEREIGN_GENERATION_PHRASES)
+        self.assertIn(strip.voice_label.text(), strip.SOVEREIGN_GENERATION_PHRASES)
         w.apply_reply({"ok": True, "request_id": w.active_request_id, "reply": "完成",
                        "mode": "normal", "used_model": "Inkling", "latency_ms": 65000})
-        self.assertIn(strip.mode_label.text(), valid_lines(strip.SOVEREIGN_COMPLETION_PHRASES))
+        check_voice(strip.SOVEREIGN_COMPLETION_PHRASES)
         self.assertIn("默认 · Inkling", strip.mode_label.toolTip())
 
     def test_status_strip_caps_chips_and_keeps_stage_out_of_body(self):
@@ -2127,8 +2148,15 @@ class FrontendV2Tests(unittest.TestCase):
         strip.set_busy(True)
         strip.set_browsing_reply(True)
         self.app.processEvents()
+        self.assertTrue(strip.voice_label.isVisible())
+        self.assertIn(strip.voice_label.text(), strip.GENERATION_PHRASES)
+        self.assertNotIn("最新回复", strip.voice_label.text() + strip.stage_label.text())
+        strip.set_busy(False)
         self.assertTrue(strip.stage_label.isVisible())
-        self.assertNotIn("最新回复", strip.stage_label.text())
+        self.assertEqual(strip.stage_label.text(), "正在翻阅较早的回复")
+        self.assertTrue(strip.voice_label.isHidden())
+        self.assertTrue(strip.mode_label.isHidden())
+        self.assertTrue(strip.status_divider.isHidden())
 
         # Both the reply bubble and conversation deck must render fully opaque (alpha == 255)
         self.window.conversation.resize(500, 320)
@@ -2417,10 +2445,10 @@ class ComposerInputTests(unittest.TestCase):
         menu = e.command_menu
         self.assertTrue(menu.isVisible())
         self.assertLess(menu.geometry().bottom(), e.mapToGlobal(QPoint()).y())
-        self.assertEqual(menu.topLevelItemCount(), 10)
+        self.assertEqual(menu.topLevelItemCount(), 11)
         e.setText("/S")
-        visible = [menu.topLevelItem(i).text(0) for i in range(10) if not menu.topLevelItem(i).isHidden()]
-        self.assertEqual(visible, ["/sol", "/serious", "/snip"])
+        visible = [menu.topLevelItem(i).text(0) for i in range(menu.topLevelItemCount()) if not menu.topLevelItem(i).isHidden()]
+        self.assertEqual(visible, ["/sol", "/serious", "/screen", "/snip"])
         self.press(Qt.Key_Down)
         self.press(Qt.Key_Down)
         self.press(Qt.Key_Up)

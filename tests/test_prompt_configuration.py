@@ -185,9 +185,9 @@ class PromptConfigurationTests(unittest.TestCase):
         self.assertIn(serious_cfg.model_name, prompt)
         self.assertIn(root, prompt)
 
-    def test_inkling_uses_the_pasted_source_when_requested_and_preserves_explicit_actions(self):
+    def test_inline_text_does_not_switch_off_tool_choice_for_one_model(self):
         inline = "请仅根据以下表格回答：蓝色 4，红色 9。哪种数量多？"
-        self.assertEqual(main.contextual_tools(inline, mode="normal"), [])
+        self.assertEqual(main.contextual_tools(inline, mode="normal"), main.contextual_tools(inline, mode="serious"))
         self.assertTrue(main.contextual_tools(inline, mode="serious"))
         for request in (
             "读取 D:\\样例\\日志.txt 并分析。",

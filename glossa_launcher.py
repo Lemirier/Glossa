@@ -272,6 +272,12 @@ def main() -> int:
     try:
         clear_marker()
         shutdown_event = create_shutdown_event()
+        if os.name == "nt" and (BASE_DIR / "data" / "private" / "qwen4-normal.pending").is_file():
+            try:
+                from tools.install_normal_qwen4 import finish_pending_if_ready
+                finish_pending_if_ready()
+            except (OSError, RuntimeError, ValueError):
+                LOGGER.exception("pending_qwen4_install_failed")
         ollama = OllamaLifecycle(BASE_DIR / "config" / "models.json", private=os.name == "nt")
         ollama.start(start_process, cancelled=lambda: shutdown_requested(shutdown_event))
         backend = start_process(

@@ -59,21 +59,24 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.assertEqual(strip.phrase_timer.interval(), 3000)
         for phrase in strip.GENERATION_PHRASES:
             self.assertRegex(phrase, r"[^…]……\Z")
-        first = strip.stage_label.text()
-        suffix = "（已经思考 0 秒，消耗 0 token）"
-        self.assertIn(first.removesuffix(suffix), strip.GENERATION_PHRASES)
-        self.assertTrue(first.endswith(suffix))
+        first = strip.voice_label.text()
+        self.assertIn(first, strip.GENERATION_PHRASES)
+        self.assertEqual(strip.mode_label.text(), "0:00  ·  0 tokens")
         self.window.apply_stream_event({"type": "status", "phase": "attempt_started", "message": "27B 正在生成…"})
         self.window.apply_stream_event({"type": "text_delta", "delta": "正文"})
-        self.assertEqual(strip.stage_label.text(), first)
+        self.assertEqual(strip.voice_label.text(), first)
         strip.phrase_timer.timeout.emit()
-        self.assertNotEqual(strip.stage_label.text(), first)
-        self.assertIn(strip.stage_label.text().removesuffix(suffix), strip.GENERATION_PHRASES)
-        self.assertFalse(strip.mode_label.isVisible())
+        self.assertNotEqual(strip.voice_label.text(), first)
+        self.assertIn(strip.voice_label.text(), strip.GENERATION_PHRASES)
+        self.assertTrue(strip.mode_label.isVisible())
+        self.assertTrue(strip.status_divider.isVisible())
         self.assertTrue(strip.stop_button.isVisible())
         self.window.apply_stream_event({"type": "status", "phase": "cancel_too_late", "message": "正在保存回复…"})
         strip.phrase_timer.timeout.emit()
         self.assertEqual(strip.stage_label.text(), "正在保存回复…")
+        self.assertTrue(strip.voice_label.isHidden())
+        self.assertTrue(strip.mode_label.isHidden())
+        self.assertTrue(strip.status_divider.isHidden())
         strip.clear_turn()
         self.assertFalse(strip.phrase_timer.isActive())
         self.assertEqual(strip.stage_label.text(), "")
@@ -113,14 +116,16 @@ class GlossaStreamingUiTests(unittest.TestCase):
         strip.set_elapsed(12)
         self.window.apply_stream_event({"type": "token_usage", "request_id": "current", "output_tokens": 67})
         strip.phrase_timer.timeout.emit()
-        self.assertTrue(strip.stage_label.text().endswith("……（已经思考 12 秒，消耗 67 token）"))
+        self.assertIn(strip.voice_label.text(), strip.GENERATION_PHRASES)
+        self.assertEqual(strip.mode_label.text(), "0:12  ·  67 tokens")
         self.window.apply_stream_event({"type": "token_usage", "request_id": "old", "output_tokens": 999})
-        self.assertIn("67 token", strip.stage_label.text())
+        self.assertEqual(strip.mode_label.text(), "0:12  ·  67 tokens")
         self.window.apply_stream_event({"type": "token_usage", "request_id": "current", "output_tokens": 70, "estimated": True})
-        self.assertIn("约 70 token", strip.stage_label.text())
+        self.assertEqual(strip.mode_label.text(), "0:12  ·  约 70 tokens")
         strip.clear_turn()
         strip.set_busy(True)
-        self.assertTrue(strip.stage_label.text().endswith("……（已经思考 0 秒，消耗 0 token）"))
+        self.assertEqual(strip.mode_label.text(), "0:00  ·  0 tokens")
+        self.assertIn(strip.voice_label.text(), strip.GENERATION_PHRASES)
 
     def test_completed_turn_displays_elapsed_and_final_token_count(self):
         self.window.show_input()
@@ -129,15 +134,20 @@ class GlossaStreamingUiTests(unittest.TestCase):
         self.window.apply_stream_event({"type": "token_usage", "output_tokens": 12345})
         self.window.apply_reply({"ok": True, "reply": "写完了", "latency_ms": 223000})
         self.assertTrue(strip.mode_label.isVisible())
-        self.assertIn(strip.mode_label.text(), ["3:43  " + p.format(count=12345) for p in strip.COMPLETION_PHRASES])
+        self.assertEqual(strip.mode_label.text(), "3:43  ·  12345 tokens")
+        self.assertIn(strip.voice_label.text(), strip.COMPLETION_PHRASES)
         strip.set_overflow(True)
         strip.set_evidence([{"label": "长来源名称" * 10} for _ in range(3)])
         self.app.processEvents()
         self.assertGreater(strip.evidence_host.y(), strip.mode_label.geometry().bottom())
-        self.assertGreater(strip.expand_button.x(), strip.mode_label.geometry().right())
+        self.assertGreater(strip.evidence_host.y(), strip.voice_label.geometry().bottom())
+        self.assertGreater(strip.voice_label.x(), strip.mode_label.geometry().right())
+        self.assertGreater(strip.expand_button.x(), strip.voice_label.geometry().right())
         self.assertLess(strip.expand_button.geometry().right(), strip.width())
         strip.clear_turn()
         self.assertTrue(strip.mode_label.isHidden())
+        self.assertTrue(strip.voice_label.isHidden())
+        self.assertTrue(strip.status_divider.isHidden())
         self.assertNotIn("12345", strip.mode_label.text())
 
     def test_takeover_shows_this_turn_cost_and_drops_it_on_mode_exit(self):
@@ -147,7 +157,8 @@ class GlossaStreamingUiTests(unittest.TestCase):
         strip = win.conversation.status_strip
         win.apply_stream_event({"type": "token_usage", "output_tokens": 512})
         win.apply_reply({"ok": True, "mode": "takeover", "reply": "写完了", "estimated_cost_usd": "0.01258"})
-        self.assertTrue(strip.mode_label.text().endswith("512 token，约 0.01258 美元。"))
+        self.assertTrue(strip.mode_label.text().endswith("512 tokens  ·  约 0.01258 美元"))
+        self.assertIn(strip.voice_label.text(), strip.SOVEREIGN_COMPLETION_PHRASES)
         win.set_mode_visual("normal")
         self.assertNotIn("美元", strip.mode_label.text())
         win.set_mode_visual("takeover")
@@ -157,14 +168,15 @@ class GlossaStreamingUiTests(unittest.TestCase):
         strip.finish_timing(1, completed=False)
         self.assertNotIn("美元", strip.mode_label.text())
         strip.finish_timing(1, completed=True)
-        self.assertIn("约7 token", strip.mode_label.text())
+        self.assertIn("约 7 tokens", strip.mode_label.text())
         self.assertNotIn("美元", strip.mode_label.text())
 
     def test_completion_distinguishes_estimated_zero_unknown_and_incomplete_counts(self):
         strip = self.window.conversation.status_strip
         for count, estimated, completed, expected in (
-            (7, True, True, "0:00  已经生成约7个token，累死我了。"),
-            (0, False, True, "0:00  已经生成0个token，累死我了。"),
+            (7, True, True, "0:00  ·  约 7 tokens"),
+            (1, False, True, "0:00  ·  1 token"),
+            (0, False, True, "0:00  ·  0 tokens"),
             (None, False, True, ""),
             (7, False, False, ""),
         ):
@@ -175,6 +187,7 @@ class GlossaStreamingUiTests(unittest.TestCase):
                 with patch("glossa_frontend.random.choice", return_value=strip.COMPLETION_PHRASES[0]):
                     strip.finish_timing(0, completed=completed)
                 self.assertEqual(strip.mode_label.text(), expected)
+                self.assertEqual(strip.voice_label.text(), "累死我了。" if expected else "")
                 self.assertEqual(strip.has_active_content(), bool(expected))
 
     def test_all_completion_phrases_show_turn_usage_and_are_chosen_once_per_turn(self):
@@ -182,21 +195,22 @@ class GlossaStreamingUiTests(unittest.TestCase):
         phrases = strip.COMPLETION_PHRASES
         self.assertEqual(len(phrases), 26)
         self.assertEqual(len(set(phrases)), 26)
-        self.assertIn("已经生成{count}个token，累死我了。", phrases)
+        self.assertIn("下次谁再说「显然」，就让谁来算。", phrases)
         with patch("glossa_frontend.random.choice", side_effect=phrases) as choose:
             for index, phrase in enumerate(phrases):
                 strip.clear_turn()
                 count = 80400 + index
                 strip.set_output_tokens(count, False)
-                self.assertEqual(phrase.count("{count}个token"), 1)
-                self.assertNotIn("1234", phrase)
+                self.assertNotRegex(phrase, r"token|\{count\}|\d")
                 strip.finish_timing(12, completed=True)
-                expected = "0:12  " + phrase.format(count=count)
+                expected = f"0:12  ·  {count} tokens"
+                self.assertEqual(strip.voice_label.text(), phrase)
                 self.assertEqual(strip.mode_label.text(), expected)
                 strip.set_body_state(True, True)
                 strip.set_overflow(True)
                 strip.finish_timing(12, completed=True)
                 self.assertEqual(strip.mode_label.text(), expected)
+                self.assertEqual(strip.voice_label.text(), phrase)
                 self.assertEqual(choose.call_count, index + 1)
                 choose.assert_called_with(phrases)
 
@@ -235,7 +249,7 @@ class GlossaStreamingUiTests(unittest.TestCase):
             strip.phrase_timer.timeout.emit()
             self.assertEqual(strip.stage_label.text(), message)
         self.window.apply_stream_event({"type": "status", "phase": "generating"})
-        self.assertIn(strip.stage_label.text().split("（")[0], strip.GENERATION_PHRASES)
+        self.assertIn(strip.voice_label.text(), strip.GENERATION_PHRASES)
 
         self.window.apply_stream_event({"type": "reset", "reason": "fallback"})
         self.window.apply_stream_event(

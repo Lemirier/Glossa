@@ -68,7 +68,10 @@ def window_image(hwnd: int) -> Image.Image:
     affinity = wintypes.DWORD()
     if user32.GetWindowDisplayAffinity(handle, ctypes.byref(affinity)) and affinity.value:
         raise PermissionError("window_capture_restricted")
-    if user32.IsHungAppWindow(handle):
+    # A window owned by this calling thread can process WM_PRINT inline.
+    # IsHungAppWindow also flags healthy threads that were busy loading a model.
+    owner_thread, _ = win32process.GetWindowThreadProcessId(hwnd)
+    if owner_thread != ctypes.windll.kernel32.GetCurrentThreadId() and user32.IsHungAppWindow(handle):
         raise OSError("window_unresponsive")
     with ExitStack() as cleanup:
         # Match the target's physical pixels on mixed-DPI desktops.

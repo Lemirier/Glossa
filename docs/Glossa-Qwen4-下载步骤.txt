@@ -1,0 +1,34 @@
+Glossa 第一档「默认」｜Qwen4 去拒答版下载与切换
+
+一、在 PowerShell 中运行
+
+先从托盘退出 Glossa，给试跑腾出显存。模型约 46.2 GB。建议至少留 50 GB 可用空间。
+
+在项目根目录打开 PowerShell，运行下列命令。
+
+.\.venv\Scripts\python.exe -X utf8 -m tools.install_normal_qwen4
+
+安装程序会下载到模型目录，核对 SHA-256，然后用 Glossa 的默认档路由实测“17 加 25”。看到模型名和答案 42，并看到“Glossa 默认档已切换”，就可以重新打开 Glossa。第一档应显示 Qwen4-35B-A3B-Uncensored-NVFP4。
+
+下载中断时，重新运行同一条命令即可续传。校验或试答失败时会显示原因，原来的默认档仍可使用。
+
+二、如果现在只想下载，晚点再切
+
+.\.venv\Scripts\python.exe -X utf8 -m tools.install_normal_qwen4 --download-only
+
+这一步可以在 Glossa 开着时运行。准备切换时退出 Glossa，再运行第一节的命令。已经下载好的文件会直接用于校验和试跑。
+
+三、如果用浏览器或下载器
+
+这个单文件包含模型和视觉组件，是 da-z 从 OpenUncensored/Qwen4-35B-A3B-Uncensored 转换的 Basalt NVFP4 包。
+
+固定版本直链：
+https://huggingface.co/da-z/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt/resolve/2f0787f7104b8c984b063844e1bbf4ff4fc855f6/Qwen4-35B-A3B-Uncensored-NVFP4.basalt?download=true
+
+保存为：
+data\runtime\qwen4\Qwen4-35B-A3B-Uncensored-NVFP4.basalt
+
+以上是相对项目根目录的路径。下载完成后运行第一节的命令。
+
+预期 SHA-256：
+888d861023f886ced799f263479ca1499d57e93a30420645bd81b7b683489df3

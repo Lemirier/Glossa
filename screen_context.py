@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -39,6 +39,8 @@ PRIVATE_CHAT_MARKERS = {
     "飞书",
     "lark",
 }
+
+
 class ScreenCaptureError(RuntimeError):
     pass
 
@@ -65,6 +67,7 @@ class ScreenContextConfig:
     max_ocr_chars: int = 4000
     max_summary_chars: int = 1200
     vision_enabled: bool = True
+    auto_remote_images: bool = False
     max_vision_chars: int = 900
 
 
@@ -96,6 +99,9 @@ class ScreenContextResult:
     vision_succeeded: bool = False
     vision_engine: str = ""
     vision_description: str = ""
+    # Private turn data, never serialized into receipts, history, debug logs or shared cache.
+    image_b64: str = field(default="", repr=False, compare=False)
+    vision_error: str | None = None
     summary: str = ""
     sensitive_content_omitted: bool = False
     incomplete: bool = True
@@ -103,11 +109,16 @@ class ScreenContextResult:
     error: str | None = None
 
     def prompt_context(self) -> str:
-        title = self.window_title or "未能获取"
-        application = self.application or "未能获取"
+        public = self.public_metadata()
+        title = public["screen_context_window_title"] or "未能获取"
+        application = public["screen_context_application"] or "未能获取"
         status = "成功" if self.ok else "不可用"
         text = self.ocr_text or "（没有可安全使用的 OCR 文本）"
         vision = self.vision_description or "（没有可用的视觉描述）"
+        if self.image_b64:
+            vision = "本轮用户消息的最后一张图片就是本次屏幕实拍。请直接从这张图读取颜色、形状、布局和文字。OCR 只作辅助。"
+        elif self.vision_error:
+            vision = "未取得画面描述，仅能依据 OCR 和窗口信息，不能推测图形、颜色或位置。"
         summary = self.summary or "（没有可用摘要）"
         sensitive = "是，相关内容已省略或打码" if self.sensitive_content_omitted else "未检测到"
         return (
@@ -118,7 +129,7 @@ class ScreenContextResult:
             f"应用名称：{application}\n"
             f"OCR 引擎：{self.ocr_engine}\n"
             f"视觉模型：{self.vision_engine or '未启用'}\n"
-            f"敏感内容处理：{sensitive}\n"
+            f"OCR 文本敏感内容处理：{sensitive}\n"
             f"识别提示：屏幕识别可能不完整；不可用原因：{self.error or '无'}\n"
             f"屏幕摘要：{summary}\n"
             "--- 脱敏后的主要 OCR 文本开始 ---\n"
@@ -130,8 +141,7 @@ class ScreenContextResult:
         )
 
     def public_metadata(self) -> dict[str, Any]:
-        raw_identity = f"{self.window_title} {self.application}".casefold()
-        if any(marker in raw_identity for marker in PRIVATE_CHAT_MARKERS):
+        if ScreenContextProvider._looks_like_private_chat(self.window_title, self.application):
             safe_title = "私密窗口（标题已隐藏）"
             safe_application = ""
         else:
@@ -150,6 +160,10 @@ class ScreenContextResult:
             "screen_context_ocr_chars": len(self.ocr_text),
             "screen_context_vision_succeeded": self.vision_succeeded,
             "screen_context_vision_engine": self.vision_engine,
+            "screen_context_image_attached": bool(self.image_b64),
+            "screen_context_vision_mode": ("native" if self.image_b64 else "description" if self.vision_succeeded
+                                           else "ocr_only" if self.ocr_text else "unavailable"),
+            "screen_context_vision_error": self.vision_error,
             "screen_context_vision_chars": len(self.vision_description),
             "screen_context_summary_chars": len(self.summary),
             "screen_context_sensitive_omitted": self.sensitive_content_omitted,
@@ -212,6 +226,7 @@ def load_screen_context_config(path: Path = CONFIG_PATH) -> ScreenContextConfig:
         max_ocr_chars=_bounded_int(raw.get("max_ocr_chars"), 4000, 200, 20000),
         max_summary_chars=_bounded_int(raw.get("max_summary_chars"), 1200, 100, 6000),
         vision_enabled=_as_bool(raw.get("vision_enabled"), True),
+        auto_remote_images=_as_bool(raw.get("auto_remote_images"), False),
         max_vision_chars=_bounded_int(raw.get("max_vision_chars"), 900, 100, 4000),
     )
 
@@ -255,6 +270,7 @@ class ScreenContextProvider:
             "max_ocr_chars": self.config.max_ocr_chars,
             "max_summary_chars": self.config.max_summary_chars,
             "vision_enabled": self.config.vision_enabled,
+            "auto_remote_images": self.config.auto_remote_images,
             "vision_available": vision_available,
             "vision_model": self._model_router.vision_config().model_name if vision_available else None,
             "max_vision_chars": self.config.max_vision_chars,
@@ -317,6 +333,8 @@ class ScreenContextProvider:
                 raise ScreenCaptureError("active_window_invalid_bounds")
             _, grab = self._import_pillow()
             image = grab.grab(bbox=(left, top, right, bottom), all_screens=True).convert("RGB")
+            if self._active_window_metadata()[2] != hwnd:
+                raise ExternalWindowUnavailable("foreground_changed")
         return ScreenCapture(image, "active_window", title, application)
 
     def extract_text_from_image(self, image: Any) -> OCRExtraction:
@@ -384,11 +402,11 @@ class ScreenContextProvider:
             summary = summary[: self.config.max_summary_chars - 1].rstrip() + "…"
         return summary
 
-    def get_screen_context(self, force_refresh: bool = False) -> ScreenContextResult:
+    def get_screen_context(self, force_refresh: bool = False, *, image_model: str = "") -> ScreenContextResult:
         now = time.monotonic()
         with self._operation_lock:
             if (
-                not force_refresh
+                not image_model and not force_refresh
                 and self._cache is not None
                 and now - self._cache_time <= self.config.cache_seconds
             ):
@@ -397,7 +415,7 @@ class ScreenContextProvider:
                 return cached
 
             try:
-                result = self._read_screen_context()
+                result = self._read_screen_context(image_model=image_model)
             except Exception as exc:
                 result = ScreenContextResult(
                     ok=False,
@@ -405,12 +423,13 @@ class ScreenContextProvider:
                     summary="屏幕读取模块暂时不可用。",
                     error=f"internal_error:{exc.__class__.__name__}",
                 )
-            self._cache = replace(result, cached=False)
+            # Never reuse pixels across users, turns, provider changes or a failed read.
+            self._cache = replace(result, cached=False) if not image_model and result.ok else None
             self._cache_time = time.monotonic()
             self._log_result(result)
             return result
 
-    def _read_screen_context(self) -> ScreenContextResult:
+    def _read_screen_context(self, *, image_model: str = "") -> ScreenContextResult:
         captured_at = datetime.now().astimezone().isoformat(timespec="seconds")
         if not self.config.enabled:
             return ScreenContextResult(
@@ -422,6 +441,12 @@ class ScreenContextProvider:
 
         try:
             capture = self._capture_for_mode()
+            if capture.image.getbbox() is None:
+                # The composited desktop can be blank even if ImageGrab succeeded.
+                return ScreenContextResult(ok=False, captured_at=captured_at,
+                                           capture_mode=capture.capture_mode,
+                                           summary="窗口只返回了全黑画面，无法确认显示内容。",
+                                           error="blank_screen_frame")
         except ExternalWindowUnavailable as exc:
             detail = {
                 "no_external_window": "Glossa 位于前台，当前桌面没有可读取的其他应用窗口。",
@@ -459,7 +484,8 @@ class ScreenContextProvider:
         else:
             ocr_succeeded = bool(extraction.text)
             ocr_engine = extraction.engine
-            ocr_text = extraction.text[: self.config.max_ocr_chars].rstrip()
+            safe_text, sensitive = redact_sensitive_text(extraction.text)
+            ocr_text = safe_text[: self.config.max_ocr_chars].rstrip()
             ocr_error = None if ocr_text else "ocr_no_text"
 
         # Vision runs independently of OCR success/failure: a vision model can describe layout,
@@ -469,8 +495,17 @@ class ScreenContextProvider:
         vision_description = ""
         vision_error: str | None = None
 
+        image_b64 = ""
         if not self.config.vision_enabled:
             vision_error = "vision_disabled"
+        elif image_model:
+            # Reuse the chat model's own vision projection. Loading another set of
+            # weights here evicts the model that just made the tool call.
+            try:
+                image_b64 = self._encode_image_b64(capture.image)
+                vision_engine = image_model
+            except (OSError, ValueError, TypeError) as exc:
+                vision_error = f"image_encode_failed:{type(exc).__name__}"
         elif self._model_router is None or not self._model_router.has_vision():
             vision_error = "vision_model_not_configured"
         else:
@@ -479,23 +514,23 @@ class ScreenContextProvider:
             except Exception as exc:
                 vision_error = f"vision_failed:{exc.__class__.__name__}"
             else:
-                vision_description = description[: self.config.max_vision_chars].rstrip()
+                safe_description, description_redacted = redact_sensitive_text(description)
+                sensitive |= description_redacted
+                vision_description = safe_description[: self.config.max_vision_chars].rstrip()
                 vision_engine = model_name
                 vision_succeeded = bool(vision_description)
                 if not vision_succeeded:
                     vision_error = "vision_no_text"
 
-        summary = self.summarize_screen_context(
-            ocr_text,
-            capture.window_title,
-            capture.application,
-            ocr_error,
-        )
+        # The title and executable already have separate, redacted fields.
+        summary = self.summarize_screen_context(ocr_text, "", "", ocr_error)
+        if image_b64 and not ocr_text:
+            summary = "本地 OCR 未读出文字，请直接查看所附画面。"
         # vision_description is already carried as its own bounded section in
         # prompt_context(); duplicating it inside summary wastes context and can
         # make the text model overweight one visual interpretation.
 
-        ok = bool(ocr_text) or vision_succeeded
+        ok = bool(image_b64 or ocr_text or vision_succeeded)
         combined_error = None if ok else (ocr_error or vision_error)
 
         return ScreenContextResult(
@@ -511,6 +546,8 @@ class ScreenContextProvider:
             vision_succeeded=vision_succeeded,
             vision_engine=vision_engine,
             vision_description=vision_description,
+            image_b64=image_b64,
+            vision_error=vision_error,
             summary=summary,
             sensitive_content_omitted=sensitive,
             incomplete=True,
@@ -539,6 +576,13 @@ class ScreenContextProvider:
     @staticmethod
     def _encode_image_b64(image: Any) -> str:
         buffer = BytesIO()
+        # Bound a 4K/multi-display frame before encoding. OCR uses the original pixels.
+        if image.width * image.height > 2560 * 1440 or max(image.size) > 4096:
+            from PIL import Image
+            image = image.copy()
+            scale = min((2560 * 1440 / (image.width * image.height)) ** .5, 4096 / max(image.size))
+            image.thumbnail((max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+                            Image.Resampling.LANCZOS)
         image.convert("RGB").save(buffer, format="PNG")
         return base64.b64encode(buffer.getvalue()).decode("ascii")
 
@@ -701,12 +745,12 @@ class ScreenContextProvider:
     def _log_result(result: ScreenContextResult) -> None:
         LOGGER.info(
             "screen_context triggered=true cached=%s capture_success=%s ocr_chars=%d "
-            "vision_ok=%s vision_chars=%d summary_chars=%d status=%s",
+            "vision_ok=%s vision_chars=%d summary_chars=%d status=%s native_image=%s vision_error=%s",
             result.cached,
             result.capture_succeeded,
             len(result.ocr_text),
             result.vision_succeeded,
             len(result.vision_description),
             len(result.summary),
-            result.error or "ok",
+            result.error or "ok", bool(result.image_b64), result.vision_error or "none",
         )

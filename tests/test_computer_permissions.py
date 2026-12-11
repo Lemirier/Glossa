@@ -137,12 +137,13 @@ class ComputerPermissionTests(unittest.TestCase):
                 self.assertEqual(result["ok"], success, result)
                 self.assertEqual(result["language"], "JavaScript")
 
-    def test_acceptance_question_offers_test_without_edits(self):
+    def test_status_question_leaves_tool_choice_to_model_but_respects_denials(self):
         work.set_designated_workspace(str(self.primary))
         names = {x["function"]["name"] for x in main.contextual_tools("这算是写完了？")}
         self.assertIn("workspace_test", names)
+        self.assertIn("workspace_write", names)
+        names = {x["function"]["name"] for x in main.contextual_tools("只读模式，别改文件，不要测试")}
         self.assertNotIn("workspace_write", names)
-        names = {x["function"]["name"] for x in main.contextual_tools("只看代码，不要测试")}
         self.assertNotIn("workspace_test", names)
 
     def test_retries_original_file_write_after_desktop_approval(self):

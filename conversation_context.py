@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+import operation_policy as ops
 from model_router import trim_text_to_token_budget
 from privacy import redact_sensitive_text
 from rolling_context import Checkpoint
@@ -79,6 +80,7 @@ class ConversationContext:
             self.requests = deque(maxlen=8)
             self.constraints = deque(maxlen=8)
             self.sources = deque(maxlen=6)
+            self.policy = ops.Policy()
             self.goal = ""
             self.anchor = None
             self.checkpoint = Checkpoint()
@@ -94,7 +96,12 @@ class ConversationContext:
                         self._record(str(item.get("content") or ""))
                 self.anchor = anchor
 
-    def _record(self, request):
+    def policy_for(self, request):
+        with self._lock:
+            return ops.active() or self.policy.turn(request, followup=bool(FOLLOWUP.match(request.strip())))
+
+    def _record(self, request, policy=None):
+        self.policy = policy or self.policy.turn(request, followup=bool(FOLLOWUP.match(request.strip())))
         request = trim_text_to_token_budget(request, 700)
         if not self.goal or not FOLLOWUP.search(request.strip()):
             self.goal = request
@@ -104,7 +111,7 @@ class ConversationContext:
 
     def commit(self, request, sources, history):
         with self._lock:
-            self._record(request)
+            self._record(request, ops.active())
             for source in sources:
                 self.sources = deque(
                     (item for item in self.sources if not _same_source_target(item, source)),
@@ -117,12 +124,6 @@ class ConversationContext:
     def followup_sources(self, request):
         with self._lock:
             return tuple(self.sources) if FOLLOWUP.search(request.strip()) else ()
-
-    def authorization_text(self, request):
-        with self._lock:
-            # Explicitly relaxing a prior restriction is also a user correction.
-            relaxed = re.search(r"现在可以|现在允许|取消限制|解除限制", request)
-            return request if relaxed else "\n".join([*self.requests, request])
 
     def status(self):
         with self._lock:

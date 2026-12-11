@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 
 import main
 from designated_workspace import set_designated_workspace, clear_designated_workspace, DesignatedWorkspace
-from engineering import is_project_resume, may_refer_to_project, project_requested
 from model_router import ModelOutput, ModelRouterError, ProviderStreamResult
 from project_check import inspect_snapshot, run_check
 
@@ -40,10 +39,27 @@ class EngineeringTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(clear_designated_workspace)
 
-    def chat(self, outputs, request=REQUEST):
+    def select_workflow(self, name="workspace_project"):
+        # Simulate just the model's routing call. All actual engineering steps
+        # still go through the real provider adapter being tested.
+        generate = main.generate_model_response_with_progress
+        def select(messages, *args, **kwargs):
+            if any(t["function"]["name"] == name for t in main._TOOL_OVERRIDE.get() or ()):
+                return call(name)
+            return generate(messages, *args, **kwargs)
+        self.enterContext(patch("main.generate_model_response_with_progress", side_effect=select))
+
+    def chat(self, outputs, request=REQUEST, *, resume=False):
         views = []
         outputs = iter(outputs)
+        first = True
         def answer(messages, *args):
+            nonlocal first
+            if first:
+                first = False
+                name = "workspace_resume" if resume else "workspace_project"
+                self.assertIn(name, {t["function"]["name"] for t in main._TOOL_OVERRIDE.get()})
+                return call(name)
             views.append(messages[-1]["content"])
             item = next(outputs)
             if isinstance(item, Exception):
@@ -70,6 +86,7 @@ class EngineeringTests(unittest.TestCase):
         self.assertNotIn("def path_for", views[1])
 
     def test_serious_project_finishes_with_qwen4(self):
+        self.select_workflow()
         def stream(delta, finish):
             frame = {"choices": [{"delta": delta, "finish_reason": finish}]}
             response = Mock()
@@ -107,6 +124,7 @@ class EngineeringTests(unittest.TestCase):
         self.assertEqual(bodies[-1]["chat_template_kwargs"], bodies[0]["chat_template_kwargs"])
 
     def test_serious_project_stops_on_qwen4_and_preserves_completed_write(self):
+        self.select_workflow()
         write = ProviderStreamResult(content="", tool_calls=({"function": {"name": "workspace_write",
                                      "arguments": {"path": "gallery.py", "content": "value = 42"}}},))
         empty = ProviderStreamResult(content="", done_reason="length", truncated=True)
@@ -227,7 +245,7 @@ assert request('/uploads/phone.png') == photo
         rejected = ModelRouterError("bad", [{"detail": "invalid tool arguments"}], code="provider_invalid_tool_call")
         connection_lost = ModelRouterError("offline", code="provider_request_error")
         self.chat([call("workspace_write", path="gallery.py", content="value=1"), connection_lost])
-        body, views = self.chat([rejected], "接着Glossa的任务完成")
+        body, views = self.chat([rejected], "接着Glossa的任务完成", resume=True)
         self.assertEqual(body["error"], "provider_invalid_tool_call")
         self.assertEqual(len(views), 1)
         self.assertIn("invalid tool arguments", body["reply"])
@@ -260,6 +278,7 @@ assert request('/uploads/phone.png') == photo
             return {"type": "function_call", "call_id": "call_1", "name": name,
                     "arguments": json.dumps(arguments)}
 
+        self.select_workflow("workspace_resume")
         actions = [action("workspace_read", {"path": "gallery.py"}),
                    action("workspace_test", check),
                    action("workspace_write", {"files": [{"path": "gallery.py", "content": fixed}], "overwrite": True}),
@@ -282,13 +301,15 @@ assert request('/uploads/phone.png') == photo
         for payload in payloads:
             self.assertIs(payload["parallel_tool_calls"], False)
             for tool in payload["tools"]:
+                if tool["type"] == "web_search" or tool.get("name") in main.PARALLEL_READ_TOOLS - {"workspace_read", "workspace_list"}:
+                    continue
                 self.assertIs(tool["strict"], True)
                 self.assertEqual(set(tool["parameters"]["required"]), set(tool["parameters"]["properties"]))
         self.assertFalse((self.root / "uploads").exists())
 
     def test_registered_goal_alone_does_not_count_as_delivered(self):
         self.chat([ModelRouterError("offline", code="provider_request_error")], REQUEST + "。只写文件，不用测试。")
-        body, views = self.chat([ModelOutput(text="已完成"), ModelOutput(text="已完成")], "继续这个项目")
+        body, views = self.chat([ModelOutput(text="已完成"), ModelOutput(text="已完成")], "继续这个项目", resume=True)
         self.assertEqual(body["error"], "project_unverified")
         self.assertIn(REQUEST, views[0])
 
@@ -305,7 +326,7 @@ assert request('/uploads/phone.png') == photo
                      script="from scanner import count\nassert count(['a', 'b']) == 2")
         with patch("windows_project_runner.run", side_effect=run_reviewed_fixture):
             result, views = self.chat([write, ModelOutput(text="数据层就位。现在写扫描器："),
-                                       check, ModelOutput(text="已完成")], "继续")
+                                       check, ModelOutput(text="已完成")], "继续", resume=True)
         self.assertEqual(result["source"], "project")
         self.assertIn(goal, views[0])
         self.assertTrue(result["ok"], result["reply"])
@@ -318,6 +339,7 @@ assert request('/uploads/phone.png') == photo
         self.assertEqual(len(list(self.root.glob("module_*.py"))), 25)
 
     def test_serial_project_write_then_nested_test_uses_observed_subproject(self):
+        self.select_workflow()
         package = self.root / "Chronicle" / "chronicle"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text("")
@@ -340,6 +362,7 @@ assert request('/uploads/phone.png') == photo
         self.assertIn("测试工作目录：Chronicle", result["reply"])
 
     def test_oversize_stream_batch_is_discarded_then_model_repairs_its_format(self):
+        self.select_workflow()
         def stream(delta, finish):
             frame = {"choices": [{"delta": delta, "finish_reason": finish}]}
             response = Mock()
@@ -378,6 +401,7 @@ assert request('/uploads/phone.png') == photo
         self.assertFalse(list(self.root.iterdir()))
 
     def test_basalt_requires_an_action_after_interim_prose_then_allows_a_final_report(self):
+        self.select_workflow()
         def stream(payload):
             delta = {"content": "准备继续工作。"}
             if len(sent) == 1:
@@ -486,8 +510,7 @@ assert request('/uploads/phone.png') == photo
             with self.subTest(request=request):
                 (self.root / "app.py").write_text("port=0")
                 actions = [action("workspace_read", {"path": p}) for p in paths]
-                if not is_project_resume(request):
-                    actions.insert(0, action("workspace_resume", {}))
+                actions.insert(0, action("workspace_resume", {}))
                 actions += [action("workspace_write", {"files": [{"path": "app.py", "content": "port=5000"}], "overwrite": True}),
                             action("workspace_test", {"files": ["app.py"], "script": "from app import port\nassert port == 5000"}),
                             reply("端口修复已写入并验证。")]
@@ -501,7 +524,7 @@ assert request('/uploads/phone.png') == photo
                 self.assertEqual((self.root / "app.py").read_text(), "port=5000")
                 self.assertIn("port == 5000", result["reply"])
                 payload = post.call_args_list[-3].kwargs["json"]
-                self.assertTrue({"workspace_test", "workspace_write"} <= {t["name"] for t in payload["tools"]})
+                self.assertTrue({"workspace_test", "workspace_write"} <= {t.get("name") for t in payload["tools"]})
                 self.assertIn(REQUEST, payload["input"][-1]["content"])
 
     def test_chat_with_no_project_checkpoint_reserves_a_requested_write_after_reads(self):
@@ -588,7 +611,7 @@ assert request('/uploads/phone.png') == photo
         self.assertFalse(body["ok"])
         self.assertEqual(body["error"], "provider_invalid_tool_call")
         self.assertEqual(len(views), 2)
-        resumed, _ = self.chat([invalid] * 3, "接着做")
+        resumed, _ = self.chat([invalid] * 3, "接着做", resume=True)
         self.assertEqual(resumed["error"], "provider_invalid_tool_call")
         self.assertIn("WinError 203", resumed["reply"])
 
@@ -632,32 +655,32 @@ assert request('/uploads/phone.png') == photo
             run_check(DesignatedWorkspace(self.root), {"files": ["../outside.py"], "script": "assert True"})
         with patch("workspace_tools.privacy_active", return_value=True):
             self.assertFalse(execute_workspace_tool("workspace_test", {})["ok"])
-        self.assertFalse(project_requested("只讲怎么开发一个软件"))
-        self.assertTrue(is_project_resume("继续"))
-        self.assertTrue(is_project_resume("接着 Glossa 的任务完成"))
-        self.assertTrue(is_project_resume("继续Glossa的项目做"))
-        self.assertTrue(is_project_resume("帮我把这个项目接着做完吧"))
-        self.assertTrue(is_project_resume("接着开发上次的项目"))
-        self.assertTrue(is_project_resume("继续完成原任务，先实测一次创建快照，再补齐界面并整体验收"))
-        self.assertFalse(is_project_resume("继续原项目，先只分析需求"))
-        self.assertFalse(is_project_resume("继续做另一个项目"))
-        self.assertFalse(is_project_resume("继续解释 Glossa 的项目"))
-        self.assertFalse(is_project_resume("继续讨论这个项目的设计"))
-        self.assertFalse(is_project_resume("接着完成数学作业"))
-        for text in ("继续做数学作业", "只读检查刚才的改动", "继续做另一个项目"):
-            self.assertFalse(may_refer_to_project(text))
+
+    def test_resume_is_offered_by_checkpoint_and_does_not_start_from_a_phrase(self):
+        store = main.console_runtime.store()
+        store.save_project_progress(self.conversation_id, str(self.root), REQUEST, "尚未验证。")
+        def decide(*args):
+            self.assertIn("workspace_resume", {t["function"]["name"] for t in main._TOOL_OVERRIDE.get()})
+            return ModelOutput(text="请确认要继续的内容。")
+        with (patch("main.generate_model_response_with_progress", side_effect=decide) as generate,
+              patch("main.run_project_task") as start):
+            for text in ("继续", "接着完成原项目", "继续做数学作业", "继续解释 Glossa 的项目", "这算是写完了？"):
+                main.process_chat(main.ChatRequest(conversation_id=self.conversation_id, message=text))
+            self.assertEqual(generate.call_count, 5)
+            start.assert_not_called()
 
     def test_progress_can_resume_in_same_workspace_after_interruption(self):
         overflow = ModelRouterError("full", code="provider_context_overflow")
         self.chat([call("workspace_write", path="server.py", content="value=41"), overflow, overflow])
         body, views = self.chat([call("workspace_write", path="server.py", content="value=42"),
-                                 overflow, overflow], "继续这个项目")
+                                 overflow, overflow], "继续这个项目", resume=True)
         self.assertIn("server.py", views[0])
         self.assertIn(REQUEST, views[0])
         self.assertEqual((self.root / "server.py").read_text(), "value=42")
         self.assertEqual(body["source"], "project")
 
     def test_serious_project_resumes_after_start_confirmation_and_bare_continue(self):
+        self.select_workflow("workspace_resume")
         store = main.console_runtime.store()
         workspace = str(self.root.resolve())
         confirmation = "可以，那你直接开始做"

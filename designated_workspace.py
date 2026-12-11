@@ -22,6 +22,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import operation_policy as ops
 from app_logging import get_logger
 from directory_files import directory_page, latest_note, read_latest_file
 from data_paths import protected_data_roots, resolve_data_dir
@@ -62,6 +63,7 @@ DESIGNATED_TOOL_NAMES = frozenset({
 })
 
 _MESSAGES = {
+    "operation_restricted": "用户已限制此操作，本次未执行。",
     "one_folder_per_operation": "一次操作只能使用一个已授权文件夹，请对不同目录分别调用。",
     "folder_edit_only": "额外文件夹仅授权读取、写入、新建和副本测试。",
     "empty_path": "请输入文件夹路径。",
@@ -436,43 +438,17 @@ def request_targets_designated(text: str) -> bool:
     return any(absolute_path_inside_designated(path) for path in _extracted_paths(source))
 
 
-def _drop_negated_mutations(source: str, names: set[str]) -> set[str]:
-    if re.search(
-        r"(?:不要|别|禁止|不许|不需要|不用).{0,32}(?:写入|写到|写进|修改|覆盖|保存到|改掉|改一下|改成|新建文件|创建文件)",
-        source,
-    ):
-        names.discard("workspace_write")
-    if re.search(r"(?:不要|别|禁止|不许|不需要|不用).{0,16}(?:删除|删掉|移除)", source):
-        names.discard("workspace_delete")
-    if re.search(r"(?:不要|别|禁止|不许|不需要|不用).{0,16}(?:移动|重命名|剪切)", source):
-        names.discard("workspace_move")
-    return names
-
-
 def mutation_tool_names(text: str, history: list[str] | None = None) -> set[str]:
-    """All designated workspace tools stay available when a designated folder is active.
-
-    The model autonomously decides when to read, write, move, mkdir, or delete
-    inside the designated workspace; only explicit user negations remove a tool.
-    """
-
     del history
     if designated_root() is None:
         return set()
-    source = text or ""
-    names = set(DESIGNATED_TOOL_NAMES) | {"file_read", "directory_list"}
-    return _drop_negated_mutations(source, names)
+    denied = ops.current(text).denied
+    names = DESIGNATED_TOOL_NAMES | {"file_read", "directory_list"}
+    return {name for name in names if not ops.blocks(name, denied)}
 
 
 def designated_tool_names(text: str) -> set[str]:
-    """Tools offered on every turn after a folder is designated.
-
-    The model decides whether to call them. Negation still removes a verb.
-    """
-
-    if designated_root() is None:
-        return set()
-    return _drop_negated_mutations(text or "", set(DESIGNATED_TOOL_NAMES))
+    return mutation_tool_names(text) & DESIGNATED_TOOL_NAMES
 
 
 def blocks_code_workspace_delivery(text: str) -> bool:
@@ -551,9 +527,17 @@ class DesignatedWorkspace:
     def is_in_trash(self, path: Path) -> bool:
         return contains_path(self.trash_root, path)
 
+    @staticmethod
+    def _ensure_directory(directory: Path, *, check_only=False) -> None:
+        if "mkdir" in ops.current().denied:
+            if not directory.is_dir():
+                raise DesignatedWorkspaceError("operation_restricted")
+        elif not check_only:
+            directory.mkdir(parents=True, exist_ok=True)
+
     def move_to_trash(self, path: Path) -> Path:
         trash = self.resolve(str(self.trash_root))
-        trash.mkdir(parents=True, exist_ok=True)
+        self._ensure_directory(trash)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         candidate = trash / f"{stamp}_{path.name}"
         if candidate.exists():
@@ -598,6 +582,8 @@ class DesignatedWorkspace:
         path = self.resolve(str(args.get("path") or ""))
         if not path.exists():
             raise DesignatedWorkspaceError("not_found")
+        if (args.get("latest_file") is True or path.is_dir()) and ops.blocks("workspace_list"):
+            raise DesignatedWorkspaceError("operation_restricted")
         if args.get("latest_file") is True:
             if not path.is_dir():
                 raise DesignatedWorkspaceError("not_directory")
@@ -633,7 +619,8 @@ class DesignatedWorkspace:
         )
 
     def write_files(self, args: dict[str, Any]) -> dict[str, Any]:
-        overwrite = bool(args.get("overwrite", True))
+        denied = ops.current().denied
+        overwrite = bool(args.get("overwrite", True)) and "overwrite" not in denied
         raw_files = args.get("files")
         files = raw_files if isinstance(raw_files, list) and raw_files else [{"path": args.get("path"), "content": args.get("content")}]
         if len(files) > self.max_files:
@@ -649,6 +636,9 @@ class DesignatedWorkspace:
                 raise DesignatedWorkspaceError("content_must_be_text")
             if len(content) > self.max_file_chars:
                 raise DesignatedWorkspaceError("file_too_large")
+            self._ensure_directory(target.parent, check_only=True)
+            if not target.exists() and "create" in denied:
+                raise DesignatedWorkspaceError("operation_restricted")
             if target.exists() and target.is_dir():
                 raise DesignatedWorkspaceError("target_is_directory")
             if target.exists() and not overwrite:
@@ -661,7 +651,7 @@ class DesignatedWorkspace:
         written: dict[str, str] = {}
         for target, content in validated:
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
+                self._ensure_directory(target.parent)
                 _atomic_write_text(target, content, overwrite=overwrite)
             except (OSError, UnicodeError) as exc:
                 pending = [str(path) for path, _ in validated[len(written):]]
@@ -706,7 +696,7 @@ class DesignatedWorkspace:
 
         original = self.resolve(str(relative))
         self.ensure_not_protected(original)
-        original.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_directory(original.parent)
         encoded = content.encode("utf-8")
         for index in range(1, 10000):
             candidate = original if index == 1 else original.with_name(f"{original.stem}_{index}{original.suffix}")
@@ -717,7 +707,8 @@ class DesignatedWorkspace:
                     break
                 except FileExistsError:
                     pass  # Another request published this version first.
-            if path.is_file() and path.stat().st_size == len(encoded) and path.read_bytes() == encoded:
+            if (not ops.blocks("workspace_read") and path.is_file()
+                    and path.stat().st_size == len(encoded) and path.read_bytes() == encoded):
                 break
         else:
             raise DesignatedWorkspaceError("too_many_name_collisions")
@@ -742,14 +733,18 @@ class DesignatedWorkspace:
         self.ensure_not_protected(destination)
         if source.is_relative_to(destination) or destination.is_relative_to(source):
             raise DesignatedWorkspaceError("conflicting_paths")
+        self._ensure_directory(destination.parent, check_only=True)
         displaced = None
         if destination.exists():
+            if {"overwrite", "delete", "write"} & ops.current().denied:
+                raise DesignatedWorkspaceError("operation_restricted")
             if not bool(args.get("overwrite", False)):
                 raise DesignatedWorkspaceError("destination_exists")
             displaced = self.move_to_trash(destination)
         try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            moved = Path(shutil.move(str(source), str(destination)))
+            self._ensure_directory(destination.parent)
+            # Windows rename fails if the destination appeared after validation.
+            moved = source.rename(destination) if os.name == "nt" else Path(shutil.move(str(source), str(destination)))
         except OSError:
             if displaced and not destination.exists():
                 displaced.rename(destination)
@@ -838,6 +833,8 @@ def paths_confined_to_designated(args: dict[str, Any] | None) -> bool:
 
 
 def execute_designated_tool(tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+    if ops.blocks(tool_name):
+        return ops.refusal(tool_name)
     values = args if isinstance(args, dict) else {}
     try:
         paths = _argument_paths(values)

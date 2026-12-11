@@ -43,8 +43,8 @@
   --type-meta: 11px;
   --type-margin: 11px;
   --type-line-height: 1.75;
-  --type-serif: "Palatino Linotype", "Book Antiqua", "Georgia", "Constantia", "Noto Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "KaiTi", "FangSong", "SimSun", serif;
-  --type-mono: "Cascadia Mono", "Consolas", "Microsoft YaHei", monospace;
+  --type-serif: "Palatino Linotype", "Noto Serif SC", "Noto Sans SC", Georgia, serif;
+  --type-mono: "JetBrains Mono", "Ubuntu Sans Mono", Consolas, monospace;
 }
 [data-material="daylight"] {
   --paper: #ebdecc;

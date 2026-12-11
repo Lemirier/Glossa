@@ -113,6 +113,7 @@ class HttpEndpointTests(unittest.TestCase):
                     self.assertNotIn("estimated_cost_usd", result)
 
     def test_effort_reaches_inkling_through_both_routes_and_resets_next_request(self):
+        self.enterContext(patch.object(main.model_router, "default_mode", "medium"))
         provider_response = Mock()
         provider_response.iter_lines.return_value = [
             b'data: {"choices":[{"delta":{"reasoning_content":"hidden trace"}}]}',

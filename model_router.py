@@ -69,7 +69,7 @@ VALID_TOOL_NAMES = {
     "workspace_read",
     "workspace_write",
     "workspace_test",
-    "workspace_resume",
+    "workspace_resume", "workspace_project", "workspace_preview",
     "workspace_mkdir",
     "workspace_move",
     "workspace_delete",
@@ -213,12 +213,20 @@ _LATEST_FILE_PROPERTY = {
 }
 OLLAMA_CHAT_TOOLS = [
     _ollama_function_tool(
+        "workspace_project",
+        "进入多步工程流程。在本机开发、修复或测试一个项目，需要多次检查、写文件和验收时选用。仅讨论、询问进度或展示代码不要进入。"
+    ),
+    _ollama_function_tool(
+        "workspace_preview",
+        "将单个代码文件、示例或脚本完整交付到代码预览面板。先完成必要的资料读取，再单独调用。实际修改文件用 workspace_write。"
+    ),
+    _ollama_function_tool(
         "workspace_resume",
         "接回同一对话和指定目录中保存的工程目标、修改进度和测试流程。用户要求继续实现之前的工程或应用刚才讨论的工程改动时，先调用此工具；独立任务、只读查询和讨论按当前请求处理。",
     ),
     _ollama_function_tool(
         "screen_context",
-        "由你自主判断是否调用。当用户要求根据此刻屏幕、窗口、界面或眼前报错回答时读取一次屏幕上下文；普通问答不调用。",
+        "查看此刻屏幕上的实际画面。用户问「你看到什么」「这个报错怎么解决」「我现在在干什么」等需要当前画面时，请先调用。Glossa 在前台时读取背后的应用。只看图用本工具，无需 screenshot 或申请操作窗口权限。",
         {"force_refresh": {"type": "boolean"}},
     ),
     _ollama_function_tool("screenshot", "由你自主判断是否调用。当用户要求保存当前屏幕截图时使用。"),
@@ -1417,7 +1425,7 @@ def parse_native_tool_call_list(
         parameter_schemas = _provided_tool_parameter_schemas(allowed_tools)
     calls = tuple(_parse_one_native_tool_call(raw_call, parameter_schemas) for raw_call in value)
     project_batch = (serial_project and parameter_schemas is not None and
-                     parameter_schemas.keys() <= {"workspace_read", "workspace_list", "workspace_mkdir",
+                     parameter_schemas.keys() <= {*PARALLEL_READ_TOOLS, "workspace_mkdir",
                                                   "workspace_write", "workspace_test", "request_permission",
                                                   "window_inspect", "window_click", "window_type"}
                      and all(call.name != "request_permission" for call in calls))
@@ -1505,8 +1513,8 @@ class ModelConfig:
 
     def llama_template_kwargs(self, effort):
         if self.uses_qwen4_runtime:
-            # Glossa's existing three slider positions map to the native template.
-            effort = {"medium": "high", "none": "off", False: "off", True: "high"}.get(effort, effort)
+            # Keep saved slider positions valid when switching the default from Inkling.
+            effort = {"minimal": "low", "medium": "high", "none": "off", False: "off", True: "high"}.get(effort, effort)
             if effort == "off":
                 return {"enable_thinking": False, "reasoning_effort": "off"}
         return {"reasoning_effort": effort or "none"}

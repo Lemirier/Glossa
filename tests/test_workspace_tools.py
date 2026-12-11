@@ -102,7 +102,7 @@ class WorkspaceToolsTests(unittest.TestCase):
         self.assertEqual(result["error"], "designated_workspace_not_set")
         self.assertEqual(persist_model_workspace(self.code())["error"], result["error"])
         tools = main.select_native_tools("修改项目文件")
-        self.assertFalse(any(t["function"]["name"].startswith("workspace_") for t in tools))
+        self.assertEqual({t["function"]["name"] for t in tools if t["function"]["name"].startswith("workspace_")}, {"workspace_preview"})
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_changing_folder_during_generation_does_not_redirect_writes(self):

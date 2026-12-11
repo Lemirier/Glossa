@@ -283,7 +283,7 @@ function renderMarkdownContent(container, rawText, isAssistant = false) {
         const math = node('span', null, token.display ? 'math-display' : 'math-inline');
         try {
           window.katex.render(token.inner, math, {
-            output: 'mathml', displayMode: token.display, throwOnError: true, maxSize: 20
+            output: 'htmlAndMathml', displayMode: token.display, throwOnError: true, maxSize: 20
           });
           parent.append(math);
           continue;

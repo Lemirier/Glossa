@@ -1,41 +1,13 @@
-"""Project-level task selection and small, factual progress receipts."""
+"""Project execution, tool arguments and factual progress receipts."""
 from __future__ import annotations
 
 import ast
 import os
 import re
 from pathlib import Path
+from operation_policy import NO_TEST  # re-export for existing callers
 from designated_workspace import DesignatedWorkspace, DesignatedWorkspaceError
 
-
-_BUILD = re.compile(
-    r"(?:开发|搭建|制作|实现|创建|做|写|构建|重构|修复|调试|优化).{0,50}?"
-    r"(?:软件|应用|网站|网页|项目|程序|工具|客户端|服务端|系统|app\b)"
-    r"|(?:软件|应用|网站|项目|客户端|服务端).{0,24}(?:实现|修复|调试|开发完成)"
-    r"|\b(?:build|implement|debug|fix|create)\b.{0,55}\b(?:app|project|website|server|application)\b",
-    re.I | re.S,
-)
-_DISCUSS = re.compile(r"先别(?:改|写|做|动手)|先不(?:改|写|做|动手)|不要动手|别动手|不要写(?:代码|入)|不用写|只(?:讲|分析|解释|讨论|给.{0,5}方案)|怎么(?:开发|实现|做)|如何(?:开发|实现|做)|开发.{0,20}(?:是什么意思|要多久|多少钱)")
-_RESUME = re.compile(r"^(?:请|帮我)?(?:继续|接着|重试|再试|修一下|接着修|把它做完|再修|接着做)(?:吧|一下|这个项目|做完|做|实现|开发|修复|测试|[。！!\s])*$")
-_START_WORK = re.compile(
-    r"(?:(?:可以|好的?|行)[，,。]?)?(?:那就?|请)?(?:你)?(?:现在|直接|马上)*"
-    r"(?:开始(?:做|写|开发|实现)|动手(?:做|写|开发|实现)?)(?:吧)?[。！!]*")
-_CONTINUE = r"(?:继续|接着|接手)"
-_WORK = r"(?:做下去|做完|做|完成|开发|修复|测试|写完)"
-_PROJECT = (r"(?:glossa的?)?(?:刚才的|之前的|上次的|原(?:来的)?|上一个|当前的?|这个)?"
-            r"(?:(?:尚未|还没|未|没)(?:完成|做完)的)?(?:任务|项目|工程)")
-_PROJECT_RESUME = re.compile(
-    rf"(?:请)?(?:帮我)?(?:{_CONTINUE}(?:把)?(?:{_WORK})?{_PROJECT}(?:{_WORK})?"
-    rf"|(?:把)?{_PROJECT}{_CONTINUE}(?:{_WORK})?)(?:一下)?(?:吧)?[。！!]*", re.I)
-# A destination-only instruction refers to the preceding deliverable. A filename,
-# new payload, question or different target must keep its own interpretation.
-_APPLY_TO_WORKSPACE = re.compile(
-    r"(?:请)?(?:你)?(?:直接|现在|马上)?(?:把(?:上述|上面|刚才)的?(?:改动|修改|代码|方案))?"
-    r"(?:写入|写到|保存到|应用到)(?:你的|这个|当前的?)?(?:指定的?)?工作区(?:里|中)?(?:吧)?[。！!]*")
-NO_TEST = re.compile(
-    r"(?:不要|不用|不必|别|禁止|无需|先不|跳过|不允许)\s*(?:(?:再|去|实际|自行|自动|直接|重复|进行|任何)\s*)*"
-    r"(?:执行|运行|测试|验收)(?!结果|报告|数据|时间|时依赖)"
-    r"|(?<!不)(?<!别)(?<!不要)(?<!不能)(?<!禁止)只(?:写代码|写文件|生成代码)")
 
 _NEXT_ACTION = re.compile(
     r"(?:接下来|下面|现在|下一步)(?:我会|我将|开始|继续|要|先)?"
@@ -44,46 +16,6 @@ _NEXT_ACTION = re.compile(
 
 def announces_next_action(text):
     return bool(_NEXT_ACTION.search(text))
-
-
-def mentions_saved_project(goal, receipt, message):
-    """Match the project's name or a recorded filename in the preceding discussion."""
-    title = goal.splitlines()[0] if goal else ""
-    names = re.findall(r"(?:任务|项目|应用|软件|程序)(?:名称)?\s*[：:]\s*([A-Za-z][\w.-]*)"
-                       r"|(?:名为|叫作?|称为|named\s+|called\s+)[ `\"]*([A-Za-z][\w.-]*)",
-                       title, re.I | re.ASCII)
-    names = [a or b for a, b in names]
-    names += re.findall(r"[^\\/\s：、，。]+\.[A-Za-z0-9]{1,8}\b", receipt)
-    names += re.findall(r"[《「“]([^》」”\n]{2,64})[》」”]", title)
-    return any(len(name) >= 2
-               and re.search(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])", message, re.I)
-               for name in names)
-
-
-def project_requested(request: str) -> bool:
-    if _DISCUSS.search(request) or request.startswith("/"):
-        return False
-    return bool(_BUILD.search(request))
-
-
-def is_project_resume(request):
-    request = request.strip()
-    compact = re.sub(r"\s+", "", request)
-    clauses = re.split(r"[，,。；;：:]", compact, maxsplit=1)
-    if (len(clauses) == 2 and _PROJECT_RESUME.fullmatch(clauses[0])
-            and re.match(r"(?:请)?(?:先|优先|接下来|下一步|重点)", clauses[1])
-            and not (_DISCUSS.search(clauses[1]) or re.search(r"只读|只看|新项目|另一个|[？?]", clauses[1]))):
-        return True
-    return bool(_RESUME.fullmatch(request) or _START_WORK.fullmatch(compact)
-                or _PROJECT_RESUME.fullmatch(compact) or _APPLY_TO_WORKSPACE.fullmatch(compact))
-
-
-def may_refer_to_project(request):
-    """Ambiguous references can offer the model a handoff to the saved project."""
-    if request.startswith("/") or _DISCUSS.search(request) or re.search(r"只读|只看|仅查看|先别动|(?:另一个|新)(?:项目|工程|任务)|[？?]", request):
-        return False
-    reference = re.search(r"未完成|没做完|上回|上次|刚才|之前|剩下|按.{0,12}方案|(?:继续|接着|接手).{0,16}(?:项目|工程|任务)", request)
-    return bool(reference and re.search(r"做|改|写|补|修|完成|实现|落实|落地|动手|开发|执行", request))
 
 
 def strict_project_tools(tools):
@@ -109,6 +41,10 @@ def strict_project_tools(tools):
         fn = tool["function"]
         name = fn["name"]
         schema = fn["parameters"]
+        if name not in fields:
+            # General-purpose read tools keep their normal optional arguments.
+            strict.append(tool)
+            continue
         keys = fields[name]
         parameters = {**schema, "properties": {k: schema["properties"][k] for k in keys}, "required": list(keys)}
         strict.append({**tool, "function": {**fn, "parameters": parameters, "strict": True,

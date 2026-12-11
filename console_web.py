@@ -22,6 +22,9 @@ SESSION_SECRET = secrets.token_urlsafe(32)
 BROWSER_ROUTES = {"/chat/stream", "/chat/cancel", "/runtime/strata", "/memory", "/core-memory", "/health"}
 PUBLIC_ASSETS = {
     "/console/assets/katex.min.js": ("vendor/katex.min.js", "application/javascript"),
+    "/console/assets/katex.min.css": ("vendor/katex.min.css", "text/css"),
+    **{f"/console/assets/fonts/{font.name}": (f"vendor/fonts/{font.name}", "font/woff2")
+       for font in (ASSET_DIR / "vendor" / "fonts").glob("KaTeX_*.woff2")},
     "/console/assets/app.js": ("app.js", "application/javascript"),
     "/console/assets/style.css": ("style.css", "text/css"),
     "/console/assets/tokens.css": ("tokens.css", "text/css"),
@@ -62,7 +65,7 @@ def security_headers(response):
 _ARCHIVE_STYLE = """
 * { box-sizing: border-box; }
 :root { color-scheme: light; color: #171b24; background: #e5ebf3;
-  font: 17px/1.85 "Palatino Linotype", "Noto Serif SC", "Songti SC", SimSun, serif; }
+  font: 17px/1.85 "Palatino Linotype", "Noto Serif SC", "Noto Sans SC", Georgia, serif; }
 body { margin: 0; }
 main { max-width: 52rem; margin: clamp(0px, 4vw, 3rem) auto; padding: clamp(1.3rem, 6vw, 4rem);
   background: #f8fafd; border: 1px solid #c3cedc; border-top: 3px solid #b52230; }

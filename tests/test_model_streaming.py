@@ -161,6 +161,7 @@ class ModelStreamingTests(unittest.TestCase):
 
     def test_inkling_chat_profile_binds_to_selected_provider(self):
         router = ModelRouter()
+        router.default_mode = "medium"
         instructions = router.config_for_mode("normal").chat_instructions
         self.assertIn("本地 AI 助手", instructions)
         self.assertIn("给用户的答复", instructions)
@@ -739,6 +740,7 @@ class ModelStreamingTests(unittest.TestCase):
 
     def test_shared_vision_model_keeps_chat_keep_alive(self):
         router = ModelRouter()
+        router.default_mode = "medium"
         router.configs["medium"] = router.configs["large"] = router.configs["casual"]  # Single-provider deployment.
         vision_response = FakeResponse(
             [{"message": {"content": "description"}, "done": True, "done_reason": "stop"}]
@@ -758,6 +760,7 @@ class ModelStreamingTests(unittest.TestCase):
 
     def test_inkling_stream_uses_selected_effort_and_assembles_tool_deltas(self):
         router = ModelRouter()
+        router.default_mode = "medium"
         cfg = router.config_for_mode("normal")
         self.assertEqual((cfg.model_name, cfg.thinking), ("Inkling-2-Mini-UD-IQ3_XXS", "medium"))
         frames = [

@@ -31,7 +31,8 @@ beforeEach(async () => {
       await route.fulfill({ path: path.join(assets, '../assets/glossa', path.basename(name)) });
       return;
     }
-    const file = url.pathname === '/console' ? 'index.html' : name === 'katex.min.js' ? 'vendor/' + name : name;
+    const vendor = name.startsWith('katex.min.') || name.startsWith('fonts/KaTeX_');
+    const file = url.pathname === '/console' ? 'index.html' : vendor ? 'vendor/' + name : name;
     await route.fulfill({ path: path.join(assets, file) });
   });
   await page.addInitScript(() => {

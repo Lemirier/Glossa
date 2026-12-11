@@ -17,8 +17,8 @@
   --success: var(--accent-success, #48735d);
   --success-bg: var(--accent-success-bg, #e8f0ea);
   --plum: var(--accent-plum, #3c322d);
-  --serif: var(--type-serif, "Palatino Linotype", "Book Antiqua", "Georgia", "Constantia", "Noto Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "KaiTi", "FangSong", "SimSun", serif);
-  --mono: var(--type-mono, "Cascadia Mono", "Consolas", "Microsoft YaHei", monospace);
+  --serif: var(--type-serif, "Palatino Linotype", "Noto Serif SC", "Noto Sans SC", Georgia, serif);
+  --mono: var(--type-mono, "JetBrains Mono", "Ubuntu Sans Mono", Consolas, monospace);
   --shadow-sm: 0 2px 8px rgba(72, 45, 24, 0.06);
   --shadow-md: 0 8px 24px rgba(72, 45, 24, 0.11);
   --selection-rule: var(--border);
@@ -28,7 +28,7 @@
   --code-ink: #f5ebe0;
   --hit-paper: #fde0b8;
   --hit-ink: #78320d;
-  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-family: var(--serif);
   font-size: 15px;
 }
 
@@ -300,7 +300,7 @@ p {
 }
 
 .brand span {
-  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-family: var(--serif);
   font-size: 0.82rem;
   font-weight: 600;
   color: #7a2e4d;
@@ -362,7 +362,7 @@ p {
 }
 
 .palette-trigger kbd {
-  font-family: "Cascadia Mono", monospace;
+  font-family: var(--mono);
   font-size: 0.72rem;
   padding: 1px 6px;
   border-radius: 5px;
@@ -752,8 +752,11 @@ main {
 }
 
 .math-inline, .math-display {
-  background: var(--card);
+  color: inherit;
 }
+
+.math-display > .katex-display { margin: 0; }
+.katex .cjk_fallback { font-family: var(--serif); }
 
 .math-display {
   display: block;
@@ -1517,7 +1520,7 @@ td:first-child {
   background: var(--card);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-sm);
-  font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei", monospace;
+  font-family: var(--mono);
   font-size: 0.82rem;
   line-height: 1.65;
 }

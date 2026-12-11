@@ -1,5 +1,5 @@
 {
-  "default_mode": "medium",
+  "default_mode": "normal_qwen4",
   "serious_mode": "large",
   "models": {
     "casual": {
@@ -28,6 +28,21 @@
       "top_p": 1.0,
       "top_k": 0,
       "max_tokens": 8192,
+      "repeat_penalty": 1.0,
+      "repeat_last_n": 256,
+      "thinking": "medium"
+    },
+    "normal_qwen4": {
+      "label": "默认",
+      "provider": "basalt",
+      "model_name": "Qwen4-35B-A3B-Uncensored-NVFP4",
+      "base_url": "local",
+      "timeout": 180,
+      "context_length": 262144,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "max_tokens": 16384,
       "repeat_penalty": 1.0,
       "repeat_last_n": 256,
       "thinking": "medium"

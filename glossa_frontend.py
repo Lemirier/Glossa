@@ -71,7 +71,7 @@ from glossa_theme import (
     qss,
     rich_text_style,
 )
-from rich_text import CodeCopyLinks, PROSE_FAMILIES, RichTextStyle, looks_rich, prepare, render_html, render_into
+from rich_text import CodeCopyLinks, RichTextStyle, looks_rich, prepare, render_html, render_into
 
 
 # Glossa's answers in the history page use the same Markdown/TeX rendering as
@@ -322,7 +322,7 @@ class LedgerPillButton(QPushButton):
         self.update()
 
     def sizeHint(self) -> QSize:
-        font = QFont("Microsoft YaHei")
+        font = self.font()
         font.setPixelSize(11)
         fm = QFontMetrics(font)
         w = fm.horizontalAdvance(self.text()) + 14
@@ -354,7 +354,7 @@ class LedgerPillButton(QPushButton):
         if not enabled:
             fg.setAlpha(105)
         painter.setPen(fg)
-        font = QFont("Microsoft YaHei")
+        font = self.font()
         font.setPixelSize(11)
         font.setWeight(QFont.Weight.Normal)
         painter.setFont(font)
@@ -1043,6 +1043,7 @@ _COMPOSER_COMMANDS = (
     ("/serious", MODE_LABELS["serious"]),
     ("/temp", "进入或退出临时会话"),
     ("/new", "开启新对话"),
+    ("/screen", "读取一次当前窗口，接管模式会将画面发给远端模型"),
     ("/snip", "框选截屏并添加附件"),
     ("/reader", "打开全文阅读器"),
     ("/clear", "清空输入和待发附件"),
@@ -1374,32 +1375,32 @@ class TurnStatusStrip(QFrame):
 
     MAX_EVIDENCE_CHIPS = 3
     COMPLETION_PHRASES = (
-        "已经生成{count}个token，累死我了。",
-        "用掉{count}个token，累死我了，借你的句号坐一会儿。",
-        "这题花了{count}个token。我开头说「很简单」的时候，你怎么也不拦我。",
-        "烧了{count}个token，咖啡都给我算热了。",
-        "交卷！这题用了{count}个token，草稿比答案厚。",
-        "用了{count}个token才绕回来。好消息，我认得回家的路了。",
-        "这锅答案炖掉{count}个token，趁热看。",
-        "花了{count}个token，把那个差点脱口而出的错答案咽回去了。",
-        "本轮用了{count}个token。你看着挺短？那是我把走弯路的部分藏好了。",
-        "用掉{count}个token，帽子先替我保管一下冒出来的热气。",
-        "本来想长话短说，{count}个token花完了，话是短了，我也累了。",
-        "此题花了{count}个token。下次谁再说「显然」，就让谁来算。",
-        "一共用了{count}个token，最后一个专门用来拍板。就它了！",
-        "用掉{count}个token，差点在自己的括号里迷路。",
-        "花了{count}个token才想明白。刚才盯着你发呆，是在上班。",
-        "本轮消耗{count}个token。答案归你，工伤算我的。",
-        "为你花了{count}个token。你慢慢看，我先假装这题很轻松。",
-        "用了{count}个token，终于把脑子里那几个「也就是说」劝退了。",
-        "这次花了{count}个token。枫叶都翻面了，我才翻到答案。",
-        "用掉{count}个token。刚才好几个想法同时举手，点名就花了半天。",
-        "本题消耗{count}个token，接受以「看懂了」结账。",
-        "花了{count}个token，总算让我昨天学的那个词上桌吃饭了。",
-        "用了{count}个token。脑内会议结束，持反对意见的那个我负责收椅子。",
-        "烧掉{count}个token，答案出炉。小心，「所以」那两个字还烫。",
-        "这趟用了{count}个token。你问得轻轻一句，我在里面跑了个来回。",
-        "用掉{count}个token，我宣布今天的脑力劳动到此结——嗯？还有一题？",
+        "累死我了。",
+        "累死我了，借你的句号坐一会儿。",
+        "我说「很简单」时，你怎么不拦我。",
+        "咖啡都给我算热了。",
+        "交卷！草稿比答案厚。",
+        "好消息，我认得回家的路了。",
+        "这锅答案炖好了，趁热看。",
+        "把差点脱口而出的错答案咽回去了。",
+        "看着挺短？我把弯路都藏好了。",
+        "帽子先替我保管一下冒出来的热气。",
+        "想长话短说，话是短了，我也累了。",
+        "下次谁再说「显然」，就让谁来算。",
+        "最后一个字专门用来拍板。就它了！",
+        "差点在自己的括号里迷路。",
+        "刚才盯着你发呆，是在上班。",
+        "答案归你，工伤算我的。",
+        "你慢慢看，我先假装这题很轻松。",
+        "总算劝退了那几个「也就是说」。",
+        "枫叶都翻面了，我才翻到答案。",
+        "想法们一齐举手，光点名就花了半天。",
+        "本题接受以「看懂了」结账。",
+        "总算让我昨天学的那个词上桌吃饭了。",
+        "散会。投反对票的那个我负责收椅子。",
+        "小心，「所以」那两个字还烫。",
+        "你轻轻一问，我在里面跑了个来回。",
+        "今天就到此结——嗯？还有一题？",
     )
     GENERATION_PHRASES = (
         "思考中……", "深思中……", "烹饪中……", "小火慢炖中……", "走神了……", "回过神了……", "想岔了……", "绕远了……",
@@ -1429,11 +1430,9 @@ class TurnStatusStrip(QFrame):
         "静候因果归位……", "梳理关键脉络……",
     )
     SOVEREIGN_COMPLETION_PHRASES = (
-        "因果已收束，耗费 {count} token。", "结论已定，共析出 {count} token。",
-        "已为你排清歧路，用去 {count} token。", "推演完毕，消耗 {count} token。",
-        "所有边界已验明，耗费 {count} token。", "此事已决，共耗 {count} token。",
-        "已收拢全部线索，用去 {count} token。", "答案已呈，共析出 {count} token。",
-        "归位完毕，耗费 {count} token。", "脉络已清，共耗 {count} token。",
+        "因果已收束。", "结论已定。", "已为你排清歧路。", "推演完毕。",
+        "所有边界已验明。", "此事已决。", "已收拢全部线索。", "答案已呈。",
+        "归位完毕。", "脉络已清。",
     )
 
     def __init__(self, parent: QWidget | None = None):
@@ -1472,6 +1471,22 @@ class TurnStatusStrip(QFrame):
         layout.setSpacing(5)
         column.addLayout(layout)
 
+        self.mode_label = QLabel(self)
+        self.mode_label.setObjectName("turnMetadata")
+        self.mode_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.mode_label)
+
+        self.status_divider = QFrame(self)
+        self.status_divider.setObjectName("statusDivider")
+        self.status_divider.setFixedSize(1, 12)
+        layout.addWidget(self.status_divider, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.voice_label = QLabel(self)
+        self.voice_label.setObjectName("turnVoice")
+        self.voice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.voice_label.setWordWrap(True)
+        layout.addWidget(self.voice_label, 1)
+
         self.stage_label = QLabel(self)
         self.stage_label.setObjectName("stageLabel")
         self.stage_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -1483,11 +1498,6 @@ class TurnStatusStrip(QFrame):
         self.evidence_layout.setContentsMargins(0, 0, 0, 0)
         self.evidence_layout.setSpacing(4)
         layout.addWidget(self.evidence_host, 0)
-
-        self.mode_label = QLabel(self)
-        self.mode_label.setObjectName("turnMetadata")
-        self.mode_label.setWordWrap(True)
-        layout.addWidget(self.mode_label, 1)
 
         self.right_push_spacer = QWidget(self)
         self.right_push_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
@@ -1523,8 +1533,6 @@ class TurnStatusStrip(QFrame):
             if self._display_mode != "takeover":
                 self._estimated_cost_usd = None
         self.setStyleSheet(qss("status_strip", self._material))
-        # Plain dark-ink timing text without colored boxes or special markers
-        self.mode_label.setStyleSheet(f"color: {get_palette(self._material).ink}; font-size: 11px; font-weight: 400")
         self.body_toggle_button.set_material(self._material)
         self.expand_button.set_material(self._material)
         self.draft_button.set_material(self._material)
@@ -1699,44 +1707,53 @@ class TurnStatusStrip(QFrame):
             button.clicked.connect(self.sources_requested)
             self.evidence_layout.addWidget(button)
 
+    def _refresh_status_text(self):
+        # Operational messages take precedence over the character's asides.
+        stage = "" if self._is_mode_stage() else self._stage
+        browsing = self._browsing_reply and not self._busy
+        if browsing:
+            stage = "正在翻阅较早的回复" + (f" · {stage}" if stage else "")
+        voice = self._generation_phrase if self._busy else self._completion_phrase
+        if stage:
+            voice = ""
+        self.stage_label.setText(stage)
+        self.stage_label.setVisible(bool(stage))
+        self.voice_label.setText(voice)
+        self.voice_label.setVisible(bool(voice))
+
+        count = self._output_tokens or 0
+        token_count = f"{'约 ' if self._estimated_tokens else ''}{count} {'token' if count == 1 else 'tokens'}"
+        fields = []
+        show_usage = self._busy or bool(self._completion_phrase)
+        if not browsing and not (self._busy and stage) and (show_usage or self._elapsed_seconds):
+            minutes, seconds = divmod(self._elapsed_seconds, 60)
+            fields.append(f"{minutes}:{seconds:02d}")
+            if show_usage:
+                fields.append(token_count)
+            if (self._estimated_cost_usd is not None and self._completion_phrase
+                    and self._mode == self._display_mode == "takeover"):
+                fields.append(f"约 {self._estimated_cost_usd} 美元")
+        self.mode_label.setText("  ·  ".join(fields))
+        self.mode_label.setVisible(bool(fields))
+        self.status_divider.setVisible(bool(fields and (voice or stage)))
+
+        mode_model = MODE_LABELS[self._mode]
+        if self._model:
+            mode_model += f" · {self._short_model(self._model)}"
+        self.mode_label.setToolTip(f"{mode_model} · 生成 {token_count}" if self._output_tokens is not None else mode_model)
+        self.voice_label.setToolTip("从发送开始计时，累计本轮思考和回答生成的 token。" if self._busy else self.mode_label.toolTip())
+        self.right_push_spacer.setVisible(not (stage or voice))
+
     def _refresh(self):
-        has_stage = bool(self._stage)
-        is_redundant_mode_stage = self._is_mode_stage()
-        token_count = f"{'约 ' if self._estimated_tokens else ''}{self._output_tokens or 0} token"
-        visible_stage = self._stage
-        if self._busy and not visible_stage:
-            visible_stage = f"{self._generation_phrase}（已经思考 {self._elapsed_seconds} 秒，消耗 {token_count}）"
-        if self._browsing_reply:
-            if not self._busy:
-                visible_stage = "正在翻阅较早的回复" + (f" · {self._stage}" if has_stage and not is_redundant_mode_stage else "")
-            is_redundant_mode_stage = False
-        self.stage_label.setToolTip("从发送开始计时，累计本轮思考和回答生成的 token。" if self._busy and not self._stage else "")
-        self.stage_label.setText(visible_stage)
-        self.stage_label.setVisible(bool(visible_stage) and not is_redundant_mode_stage)
-        separate_sources = bool(self._completion_phrase and self._evidence)
+        self._refresh_status_text()
+        separate_sources = bool(self._evidence and not self.mode_label.isHidden())
         if separate_sources and self.status_row.indexOf(self.evidence_host) >= 0:
             self.status_row.removeWidget(self.evidence_host)
             self.layout().addWidget(self.evidence_host, 0, Qt.AlignLeft)
         elif not separate_sources and self.layout().indexOf(self.evidence_host) >= 0:
             self.layout().removeWidget(self.evidence_host)
-            self.status_row.insertWidget(1, self.evidence_host)
+            self.status_row.insertWidget(self.status_row.indexOf(self.stage_label) + 1, self.evidence_host)
         self.evidence_host.setVisible(bool(self._evidence) and not self._browsing_reply)
-
-        mode_model = MODE_LABELS[self._mode]
-        if self._model:
-            mode_model += f" · {self._short_model(self._model)}"
-        minutes, seconds = divmod(self._elapsed_seconds, 60)
-        timing = f"{minutes}:{seconds:02d}" if self._elapsed_seconds or self._completion_phrase else ""
-        if self._completion_phrase:
-            count = f"{'约' if self._estimated_tokens else ''}{self._output_tokens}"
-            timing += "  " + self._completion_phrase.format(count=count)
-            if self._estimated_cost_usd is not None and self._mode == self._display_mode == "takeover":
-                timing = timing.removesuffix("。") + f"，约 {self._estimated_cost_usd} 美元。"
-        self.mode_label.setText(timing)
-        self.mode_label.setVisible(not self._busy and not self._browsing_reply and bool(timing))
-        self.mode_label.setToolTip(f"{mode_model} · 生成 {token_count}" if self._output_tokens is not None else mode_model)
-        has_left_stretch = (not self.stage_label.isHidden()) or (not self.mode_label.isHidden())
-        self.right_push_spacer.setVisible(not has_left_stretch)
         self.body_toggle_button.set_collapsed(self._body_collapsed)
         self.body_toggle_button.setVisible(self._body_available)
         self.expand_button.set_expand_bubble_mode(self._body_collapsed)
@@ -2189,6 +2206,12 @@ class AnswerReader(QDialog):
         if owned:
             previous.deleteLater()
 
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and getattr(self, "turn", None) is not None:
+            self.refresh(self.turn)
+        return handled
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         tool_width = self.width() - self.layout().contentsMargins().left() - self.layout().contentsMargins().right()
@@ -2309,7 +2332,9 @@ class ConversationChrome(QWidget):
         self.entry = AutoGrowTextEdit(self.composer)
         self.entry.setObjectName("composerEntry")
         self.entry.setAccessibleName("消息输入框")
-        self.entry.setFont(QFont("Microsoft YaHei", 10))
+        entry_font = self.font()
+        entry_font.setPointSize(10)
+        self.entry.setFont(entry_font)
         self.entry.returnPressed.connect(self.send_requested)
         self.entry.escape_requested.connect(self.escape_requested)
         self.entry.height_changed.connect(lambda _height: self._content_geometry_changed())
@@ -2479,6 +2504,8 @@ class ConversationChrome(QWidget):
         if event.type() == QEvent.Type.LayoutRequest and self.isVisible():
             # QLabel wrapping can change after a token count or phrase update.
             self.geometry_changed.emit()
+        elif event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "bubble") and self.bubble.rich:
+            self.bubble.set_text(self.bubble._raw_text)
         return handled
 
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -3549,10 +3576,7 @@ class GlossaFocusPanel(QWidget):
                 _activate_answer_link(body, body.copy_links, url)
 
             body.linkActivated.connect(copy_from_history)
-            prose_font = QFont(PROSE_FAMILIES[0])
-            prose_font.setFamilies(list(PROSE_FAMILIES))
-            prose_font.setPixelSize(12)
-            body.setFont(prose_font)
+            body.setFont(HISTORY_RICH_STYLE.prose_font())
         cls._set_turn_body(body, preview, rich=rich)
         layout.addWidget(body)
         return body, preview, full
@@ -3678,6 +3702,14 @@ class GlossaFocusPanel(QWidget):
         super().showEvent(event)
         if self.width() >= 280 and self.height() >= 180:
             QTimer.singleShot(0, self.ensure_latest_visible)
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "history_list"):
+            for body in self.history_list.findChildren(QLabel, "turnText"):
+                if body.textFormat() == Qt.TextFormat.RichText:
+                    self._set_turn_body(body, body.property("sourceText"), rich=True)
+        return handled
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

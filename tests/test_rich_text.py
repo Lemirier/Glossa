@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QFontDatabase, QTextDocument, QTextFormat
+from PySide6.QtGui import QFont, QFontDatabase, QImage, QPainter, QTextDocument, QTextFormat
 from PySide6.QtWidgets import QApplication, QLabel
 
 import rich_text
@@ -223,12 +223,43 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(all(name.startswith("data:image/png;base64,") for name in names))
         self.assertNotIn("$", document.toPlainText())
 
+    def test_katex_svg_renders_extensible_accent_with_qt(self):
+        rich_text.clear_render_caches()
+        self.addCleanup(rich_text.clear_render_caches)
+        with patch.object(rich_text, "_load_ziamath", return_value=None):
+            formula = rich_text._render_formula(r"\bar X", display=False, size=80,
+                                                color="#111111", families=("serif",))
+        self.assertIsNotNone(formula)
+        image = QImage(round(formula.width), round(formula.height), QImage.Format_ARGB32)
+        image.fill(0)
+        painter = QPainter(image)
+        formula.renderer.render(painter)
+        painter.end()
+        # The horizontal bar occupies its own row above the italic X.
+        self.assertTrue(any(sum(image.pixelColor(x, y).alpha() > 64 for x in range(image.width()))
+                            > image.width() / 2 for y in range(image.height() // 5)))
+
     def test_missing_renderer_falls_back_to_tex_source(self):
         document = QTextDocument()
         with patch.object(rich_text, "_render_formula", return_value=None):
             render_into(document, "答案 $a_{20}=381$", STYLE)
         self.assertEqual(image_names(document), [])
         self.assertIn("$a_{20}=381$", document.toPlainText())
+
+    def test_subscript_raster_tracks_display_density_without_changing_layout(self):
+        if not rich_text.math_rendering_available():
+            self.skipTest("ziamath is not installed")
+        logical_sizes = []
+        document = QTextDocument()
+        for scale in (1.0, 1.25, 1.5, 2.0):
+            with self.subTest(scale=scale):
+                render_into(document, r"$E_{0.3}(X)$", STYLE, scale=scale)
+                fmt = document.begin().begin().fragment().charFormat().toImageFormat()
+                image = document.resource(QTextDocument.ResourceType.ImageResource, QUrl(fmt.name()))
+                self.assertEqual(image.width(), round(fmt.width() * scale))
+                self.assertEqual(image.height(), round(fmt.height() * scale))
+                logical_sizes.append((fmt.width(), fmt.height()))
+        self.assertEqual(len(set(logical_sizes)), 1)
 
     def test_chinese_conditions_render_inside_cases(self):
         if not rich_text.math_rendering_available():
@@ -337,8 +368,9 @@ p_X(x)=
                     inline_code_fams = fams
                 elif "English prose" in txt:
                     prose_fams = fams
-        self.assertEqual(prose_fams[:2], ["Palatino Linotype", "Book Antiqua"])
-        self.assertIn("Noto Serif SC", prose_fams)
+        self.assertEqual(prose_fams, ["Palatino Linotype", "Noto Serif SC", "Noto Sans SC", "Georgia", "serif"])
+        self.assertEqual(document.defaultFont().weight(), QFont.Weight.Normal)
+        self.assertEqual(rich_text.CODE_FAMILIES, ["JetBrains Mono", "Ubuntu Sans Mono", "Consolas", "monospace"])
         self.assertEqual(inline_code_fams, rich_text.CODE_FAMILIES)
         self.assertEqual(block_code_fams, rich_text.CODE_FAMILIES)
 

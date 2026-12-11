@@ -11,6 +11,9 @@ REDACTED_VALUE = "[敏感值已省略]"
 REDACTED_LINE = "[检测到敏感内容，已省略]"
 
 _CHINESE_SENSITIVE_KEYS = r"密码|口令|验证码|动态码|支付码|安全码"
+# Match concepts only in the free-text fallback. Keep assignments, URL
+# parameters and all other redaction checks intact, including on the same line.
+_CONCEPT = re.compile(r"密码学(?![a-zA-Z0-9_=：:])|验证码(?:的)?(?:识别|生成|验证|工作)原理")
 _ENGLISH_SENSITIVE_KEYS = (
     r"password|passwd|passcode|otp|verification\s*code|pin|cvv|cookie|authorization|bearer|"
     r"access[_ -]?token|refresh[_ -]?token|api[_ -]?key|client[_ -]?secret|private[_ -]?key|secret"
@@ -314,7 +317,7 @@ def redact_sensitive_text(text: str) -> tuple[str, bool]:
                 redact_next_value = True
             continue
 
-        if SENSITIVE_KEY_PATTERN.search(detection_body):
+        if SENSITIVE_KEY_PATTERN.search(_CONCEPT.sub(" ", detection_body)):
             output.append(f"{indent}{REDACTED_LINE}{ending}")
             found_sensitive = True
             continue

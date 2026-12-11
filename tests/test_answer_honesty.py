@@ -68,8 +68,7 @@ class WebRoutingTests(unittest.TestCase):
             "搜索算法是什么？",
         ):
             with self.subTest(request=request):
-                self.assertFalse(main.needs_web_lookup(request))
-                self.assertIsNone(main.explicit_lookup_query(request))
+                self.assertFalse(main.exact_web_search_query(request))
                 self.assertIn("web_search", tool_names(request))
         self.assertNotIn("web_search", tool_names("不要查一下，直接凭记忆回答今天的新闻是什么"))
         self.assertIn("file_search", tool_names("搜索一下本地文件"))
@@ -94,19 +93,14 @@ class ExplicitLookupTests(unittest.TestCase):
         main.current_mode = self.original_mode
         self.temporary.cleanup()
 
-    def test_query_is_the_request_without_the_lookup_words(self):
-        cases = {
-            "再查一下千禧年七大数学难题被解决了几个": "千禧年七大数学难题被解决了几个",
-            "千禧年七大数学难题的进展，查一下": "千禧年七大数学难题的进展",
-            "（复测）查一下今天武汉的天气": "今天武汉的天气",
-            "你帮我上网查一下英伟达股价": "英伟达股价",
-        }
-        for request, query in cases.items():
-            with self.subTest(request=request):
-                self.assertEqual(main.explicit_lookup_query(request), query)
-        for request in ("查一下这个", "搜一下", "帮我检查一下这段代码", "不要查一下，直接说", "今天天气怎么样"):
-            with self.subTest(request=request):
-                self.assertIsNone(main.explicit_lookup_query(request))
+    def test_normal_questions_are_passed_intact_to_the_model(self):
+        for request in ("（复测）查一下今天武汉的天气", "千禧年七大数学难题的进展，查一下", "搜索算法是什么？"):
+            with (self.subTest(request=request), patch("main.execute_model_tool") as execute,
+                  patch("main.generate_model_response", return_value=ModelOutput(text="请确认查询范围。")) as generate):
+                self.client.post("/chat", json={"message": request}, headers=self.headers)
+                self.assertIn(request, generate.call_args.args[0][-1]["content"])
+                self.assertIn("web_search", tool_names(request))
+                execute.assert_not_called()
 
     def test_takeover_explicit_search_bypasses_both_local_shortcuts(self):
         from tests.test_takeover_provider import ResponsesStream, completed, reply
@@ -120,7 +114,12 @@ class ExplicitLookupTests(unittest.TestCase):
                 self.assertTrue(request.json()["searched_web"])
                 self.assertNotIn(main.UNVERIFIED_SOURCE_NOTICE, request.json()["reply"])
                 post.assert_called_once()
-                self.assertEqual(post.call_args.kwargs["json"]["tool_choice"], {"type": "web_search"})
+                payload = post.call_args.kwargs["json"]
+                if question.startswith("/"):
+                    self.assertEqual(payload["tool_choice"], {"type": "web_search"})
+                else:
+                    self.assertNotEqual(payload.get("tool_choice"), {"type": "web_search"})
+                    self.assertIn("web_search", {t["type"] for t in payload["tools"]})
                 desktop.assert_not_called()
                 local.assert_not_called()
 
@@ -135,7 +134,7 @@ class ExplicitLookupTests(unittest.TestCase):
                 tools = post.call_args.kwargs["json"]["tools"]
                 self.assertFalse(any(t["type"] == "web_search" or t.get("name") in {"web_search", "web_fetch"} for t in tools))
 
-    def test_explicit_lookup_searches_before_the_model_can_answer_from_memory(self):
+    def test_lookup_executes_the_query_selected_by_the_model(self):
         search_result = {
             "ok": True,
             "pass_to_model": True,
@@ -148,15 +147,16 @@ class ExplicitLookupTests(unittest.TestCase):
             patch("main.handle_desktop_tool", return_value=None),
             patch("main.execute_model_tool", return_value=search_result) as execute,
             patch("main.run_read_only_tool_analysis", return_value=main.JSONResponse({"reply": "分析"})) as analyse,
-            patch("main.generate_model_response") as generate,
+            patch("main.generate_model_response", return_value=ModelOutput(
+                text="", tool_name="web_search", tool_args={"query": "Clay Millennium Problems solved"})) as generate,
         ):
             response = self.client.post(
                 "/chat", json={"message": "再查一下千禧年七大数学难题被解决了几个"}, headers=self.headers
             )
         self.assertEqual(response.status_code, 200)
-        execute.assert_called_once_with("web_search", {"query": "千禧年七大数学难题被解决了几个"})
+        execute.assert_called_once_with("web_search", {"query": "Clay Millennium Problems solved"})
         analyse.assert_called_once()
-        generate.assert_not_called()
+        generate.assert_called_once()
 
 
 class LocalPathRoutingTests(unittest.TestCase):
@@ -176,8 +176,6 @@ class LocalPathRoutingTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_a_given_path_is_read_authorization(self):
-        self.assertEqual(main.explicit_local_read_paths(r"C:\notes.txt"), [r"C:\notes.txt"])
-        self.assertEqual(main.explicit_local_read_paths("看看 C:/notes.txt。"), ["C:/notes.txt"])
         self.assertTrue({"file_read", "directory_list"} <= tool_names(r"C:\notes.txt"))
         self.assertTrue({"file_read", "directory_list"} <= tool_names(r"请读取 C:\notes.txt 并分析"))
 
@@ -189,7 +187,10 @@ class LocalPathRoutingTests(unittest.TestCase):
             r"删除 C:\notes.txt",
         ):
             with self.subTest(request=request):
-                self.assertIsNone(main.explicit_local_read_paths(request))
+                with (patch("main.execute_model_tool") as execute,
+                      patch("main.generate_model_response_with_progress", return_value=answer("只讨论这个示例。"))):
+                    main.process_chat(main.ChatRequest(message=request))
+                    execute.assert_not_called()
         self.assertNotIn("file_read", tool_names(r"别读取 C:\notes.txt，只解释路径格式"))
         self.assertNotIn("directory_list", tool_names(r"禁止列出 C:\Temp 目录"))
 

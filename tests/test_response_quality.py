@@ -93,7 +93,7 @@ class ResponseQualityTests(unittest.TestCase):
         )
         suffix = "\n--- SAFE DATA END ---\n本阶段没有工具可用。"
         fitted, truncated = fit_user_message_with_suffix(
-            "USER-REQUEST-START\n" + ("资料正文" * 30000),
+            "USER-REQUEST-START\n" + ("资料正文" * 150000),
             suffix,
             "normal",
             snapshot,
@@ -399,7 +399,10 @@ class ResponseQualityTests(unittest.TestCase):
 
         def generate(*_args, **_kwargs):
             observed_profiles.append(main._GENERATION_PROFILE.get())
-            return ModelOutput(text="代码已经放进工作区了。", workspace=dict(workspace))
+            if observed_profiles[-1] == "native":
+                self.assertIn("workspace_preview", {t["function"]["name"] for t in main._TOOL_OVERRIDE.get()})
+                return ModelOutput(text="", tool_name="workspace_preview", tool_args={})
+            return ModelOutput(text="代码已生成。", workspace=dict(workspace))
 
         with (
             patch("main.generate_model_response_with_progress", side_effect=generate),
@@ -411,8 +414,8 @@ class ResponseQualityTests(unittest.TestCase):
             )
 
         payload = json.loads(response.body)
-        self.assertEqual(observed_profiles, ["workspace"])
-        persist.assert_called_once()
+        self.assertEqual(observed_profiles, ["native", "workspace"])
+        persist.assert_not_called()
         self.assertEqual(payload["workspace"], workspace)
 
     def test_code_delivery_rejects_incomplete_workspace_write_tool(self):

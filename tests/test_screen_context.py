@@ -86,7 +86,7 @@ class ScreenContextTests(unittest.TestCase):
         self.assertEqual(result.error, "internal_error:RuntimeError")
 
     def test_semantic_decision_controls_screen_access(self):
-        from main import need_screen_context, screen_context_message
+        from main import need_screen_context, _execute_named_tool, screen_context_provider
         from screen_context import ScreenContextResult
 
         screen_decision = ModelOutput(text="", tool_name="screen_context")
@@ -100,7 +100,8 @@ class ScreenContextTests(unittest.TestCase):
             captured_at="2026-07-10T00:00:00+08:00",
             error="ocr_unavailable",
         )
-        self.assertIn("我现在看不到屏幕内容", screen_context_message("看看屏幕", unavailable))
+        with patch.object(screen_context_provider, "get_screen_context", return_value=unavailable):
+            self.assertIn("我现在看不到屏幕内容", _execute_named_tool("screen_context", {})["context"])
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 window selection")

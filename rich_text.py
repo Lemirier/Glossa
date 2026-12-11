@@ -7,8 +7,8 @@ Models answer in Markdown and write formulas as TeX (``$...$``, ``$$...$$``,
 * fenced and inline code are protected first, so ``$`` inside code stays text;
 * every formula becomes a placeholder, the rest goes through Qt's own
   GitHub-flavoured Markdown importer (raw HTML disabled);
-* placeholders are replaced by formula images rendered with ziamath (pure
-  Python, ships its own math font) and rasterised through QtSvg at 2x;
+* KaTeX parses formulas into MathML; MathJax lays them out as TeX glyph
+  outlines which Qt rasterises directly at the screen or export density;
 * inline formulas are padded so their baseline sits on the text baseline.
 
 Rendering is best effort: if ziamath is missing or a formula is not supported,
@@ -25,7 +25,7 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
 
 from markdown_it import MarkdownIt
@@ -50,6 +50,10 @@ from PySide6.QtGui import (
 )
 
 from app_logging import get_logger
+import katex_svg
+
+if TYPE_CHECKING:
+    from PySide6.QtSvg import QSvgRenderer
 
 LOGGER = get_logger(__name__)
 
@@ -71,22 +75,13 @@ _TOKEN = re.compile(r"GLS(MATH|CODE|BLOCK)(\d+)END")
 _CJK = re.compile(r"[⺀-鿿가-힯豈-﫿＀-￯　-〿]")
 _TEXT_COMMANDS = ("text", "textrm", "textbf", "mathrm", "mbox", "textnormal", "mathbf")
 
-MATH_SCALE = 1.1          # formula size relative to the surrounding text size
-RASTER_SCALE_MIN = 2.0    # render at least 2x so formulas stay crisp on HiDPI
-CODE_FAMILIES = ["Consolas", "Cascadia Mono", "Microsoft YaHei", "monospace"]
+MATH_SCALE = 1.21         # KaTeX's base font size in em
+CODE_FAMILIES = ["JetBrains Mono", "Ubuntu Sans Mono", "Consolas", "monospace"]
 PROSE_FAMILIES = [
     "Palatino Linotype",
-    "Book Antiqua",
-    "Georgia",
-    "Constantia",
     "Noto Serif SC",
-    "Noto Serif CJK SC",
-    "Songti SC",
-    "STSong",
-    "KaiTi",
-    "FangSong",
-    "SimSun",
-    "Microsoft YaHei",
+    "Noto Sans SC",
+    "Georgia",
     "serif",
 ]
 
@@ -111,10 +106,16 @@ class RichTextStyle:
     rule_color: str = "#66b14b23"
     center: bool = False          # keep simple answers centred (the bubble)
     max_image_width: float = 380.0
-    font_family: str = "Palatino Linotype"
+    font_family: str = PROSE_FAMILIES[0]
     font_families: tuple[str, ...] = tuple(PROSE_FAMILIES)
     syntax: SyntaxPalette | None = None
     ink_muted: str | None = None
+
+    def prose_font(self) -> QFont:
+        font = QFont()
+        font.setFamilies(self.font_families or (self.font_family,))
+        font.setPixelSize(self.pixel_size)
+        return font
 
 
 @dataclass
@@ -325,24 +326,22 @@ def _load_ziamath():
 
 
 def math_rendering_available() -> bool:
-    if _load_ziamath() is None:
-        return False
     try:
         from PySide6.QtSvg import QSvgRenderer  # noqa: PLC0415
     except ImportError:
         return False
-    return QSvgRenderer is not None
+    return QSvgRenderer is not None and (katex_svg.available() or _load_ziamath() is not None)
 
 
 @dataclass(frozen=True)
-class _MathImage:
-    image: QImage
+class _MathFormula:
+    renderer: QSvgRenderer
     width: float      # logical (device-independent) size
     height: float
     ascent: float     # logical distance from the top of the image to the baseline
 
 
-_IMAGE_CACHE: "OrderedDict[tuple, _MathImage | None]" = OrderedDict()
+_FORMULA_CACHE: "OrderedDict[tuple, _MathFormula | None]" = OrderedDict()
 _IMAGE_CACHE_LIMIT = 256
 _VIEWBOX = re.compile(r'viewBox="([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)"')
 
@@ -356,17 +355,25 @@ def _png_uri(image: QImage) -> str:
     return "data:image/png;base64," + base64.b64encode(bytes(data)).decode("ascii")
 
 
-def _render_formula(tex: str, *, display: bool, size: float, color: str, scale: float,
-                    families: tuple[str, ...]) -> _MathImage | None:
+def _render_formula(tex: str, *, display: bool, size: float, color: str,
+                    families: tuple[str, ...]) -> _MathFormula | None:
     has_cjk = bool(_CJK.search(tex))
-    key = (tex, display, round(size, 2), color, round(scale, 2), families if has_cjk else ())
-    if key in _IMAGE_CACHE:
-        _IMAGE_CACHE.move_to_end(key)
-        return _IMAGE_CACHE[key]
+    key = (tex, display, size, color, families if has_cjk else ())
+    if key in _FORMULA_CACHE:
+        _FORMULA_CACHE.move_to_end(key)
+        return _FORMULA_CACHE[key]
 
-    result: _MathImage | None = None
-    ziamath = _load_ziamath()
-    if ziamath is not None:
+    result: _MathFormula | None = None
+    try:
+        from PySide6.QtSvg import QSvgRenderer
+
+        svg, width, height, ascent = katex_svg.render(tex, display, size, color, families)
+        renderer = QSvgRenderer(QByteArray(svg))
+        if renderer.isValid() and width > 0 and height > 0:
+            result = _MathFormula(renderer, width, height, ascent)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        pass
+    if result is None and (ziamath := _load_ziamath()) is not None:
         try:
             from PySide6.QtSvg import QSvgRenderer  # noqa: PLC0415
 
@@ -380,27 +387,15 @@ def _render_formula(tex: str, *, display: bool, size: float, color: str, scale: 
             renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
             if match and renderer.isValid():
                 _, min_y, width, height = (float(value) for value in match.groups())
-                pixel_width = max(1, int(round(width * scale)))
-                pixel_height = max(1, int(round(height * scale)))
-                image = QImage(pixel_width, pixel_height, QImage.Format.Format_ARGB32_Premultiplied)
-                image.fill(Qt.GlobalColor.transparent)
-                painter = QPainter(image)
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                renderer.render(painter, QRectF(0, 0, pixel_width, pixel_height))
-                painter.end()
-                result = _MathImage(
-                    image=image,
-                    width=width,
-                    height=height,
-                    ascent=-min_y,
-                )
+                if width > 0 and height > 0:
+                    result = _MathFormula(renderer, width, height, -min_y)
         except Exception as exc:
             LOGGER.info("rich_text_formula_failed error=%s", exc.__class__.__name__)
             result = None
 
-    _IMAGE_CACHE[key] = result
-    if len(_IMAGE_CACHE) > _IMAGE_CACHE_LIMIT:
-        _IMAGE_CACHE.popitem(last=False)
+    _FORMULA_CACHE[key] = result
+    if len(_FORMULA_CACHE) > _IMAGE_CACHE_LIMIT:
+        _FORMULA_CACHE.popitem(last=False)
     return result
 
 
@@ -813,6 +808,17 @@ def update_copy_icon(document: QTextDocument, links: CodeCopyLinks, index: int) 
             return
 
 
+def _insert_image(cursor, canvas, uri, width, height, source):
+    cursor.document().addResource(QTextDocument.ResourceType.ImageResource, QUrl(uri), canvas)
+    fmt = QTextImageFormat()
+    fmt.setName(uri)
+    fmt.setWidth(width)
+    fmt.setHeight(height)
+    fmt.setProperty(QTextFormat.Property.ImageAltText, source)
+    fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
+    cursor.insertImage(fmt)
+
+
 def _insert_formula(
     cursor: QTextCursor,
     span: _MathSpan,
@@ -832,7 +838,6 @@ def _insert_formula(
             display=span.display,
             size=style.pixel_size * MATH_SCALE,
             color=style.color,
-            scale=scale,
             families=style.font_families or (style.font_family,),
         )
         if image is None:
@@ -850,8 +855,6 @@ def _insert_formula(
     max_width = style.max_image_width
     table = cursor.currentTable()
     if table is not None and table.columns() > 1:
-        # A formula cannot wrap; inside a table it must leave room for the other
-        # columns or the whole table runs past the frame.
         max_width = min(max_width, max_width / table.columns() * 1.25)
     for position, (kind, value) in enumerate(rendered):
         if kind == "text":
@@ -860,15 +863,8 @@ def _insert_formula(
             after = "\u2009" if position + 1 < len(rendered) else ""
             cursor.insertText(f"{before}{value}{after}", base_format)
             continue
-        image: _MathImage = value  # type: ignore[assignment]
-        canvas, uri, width, total_height = _placed_image(image, half_x, max_width, scale)
-        cursor.document().addResource(QTextDocument.ResourceType.ImageResource, QUrl(uri), canvas)
-        image_format = QTextImageFormat()
-        image_format.setName(uri)
-        image_format.setWidth(width)
-        image_format.setHeight(total_height)
-        image_format.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
-        cursor.insertImage(image_format)
+        formula: _MathFormula = value  # type: ignore[assignment]
+        _insert_image(cursor, *_placed_image(formula, half_x, max_width, scale), span.source)
 
 
 _PLACED_CACHE: "OrderedDict[tuple, tuple[QImage, str, float, float]]" = OrderedDict()
@@ -877,27 +873,29 @@ _PLACED_CACHE: "OrderedDict[tuple, tuple[QImage, str, float, float]]" = OrderedD
 def clear_render_caches() -> None:
     """Remove private code, formula text and rendered images on session exit."""
     _cached_lex_line.cache_clear()
-    _IMAGE_CACHE.clear()
+    _FORMULA_CACHE.clear()
     _PLACED_CACHE.clear()
+    katex_svg.clear()
 
 
-def _placed_image(image: _MathImage, half_x: float, max_width: float, scale: float) -> tuple[QImage, str, float, float]:
+def _placed_image(formula: _MathFormula, half_x: float, max_width: float, scale: float) -> tuple[QImage, str, float, float]:
     """Pad a formula for baseline alignment and encode it; cached because a
     streaming answer re-renders the same formulas on every new token."""
-    key = (image.image.cacheKey(), round(half_x, 2), round(max_width, 1), round(scale, 2))
+    key = (formula, half_x, max_width, scale)
     cached = _PLACED_CACHE.get(key)
     if cached is not None and cached[0] is not None:
         _PLACED_CACHE.move_to_end(key)
         return cached
-    ratio = min(1.0, max_width / image.width) if image.width > 0 else 1.0
-    width = image.width * ratio
-    ascent = image.ascent * ratio
-    descent = (image.height - image.ascent) * ratio
+    ratio = min(1.0, max_width / formula.width)
+    width = formula.width * ratio
+    height = formula.height * ratio
+    ascent = formula.ascent * ratio
+    descent = height - ascent
     # Qt centres an AlignMiddle object half an x-height above the baseline.
     # Pad the image so the formula's own baseline lands on the text baseline.
     pad_top = max(0.0, descent + half_x - ascent)
     pad_bottom = max(0.0, ascent - half_x - descent)
-    total_height = image.height * ratio + pad_top + pad_bottom
+    total_height = height + pad_top + pad_bottom
     canvas = QImage(
         max(1, int(round(width * scale))),
         max(1, int(round(total_height * scale))),
@@ -905,12 +903,13 @@ def _placed_image(image: _MathImage, half_x: float, max_width: float, scale: flo
     )
     canvas.fill(Qt.GlobalColor.transparent)
     painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    painter.drawImage(
-        QRectF(0, pad_top * scale, width * scale, image.height * ratio * scale),
-        image.image,
-    )
-    painter.end()
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Fit both the glyphs and baseline padding to the final physical grid.
+        y_scale = canvas.height() / total_height
+        formula.renderer.render(painter, QRectF(0, pad_top * y_scale, canvas.width(), height * y_scale))
+    finally:
+        painter.end()
     result = (canvas, _png_uri(canvas), width, total_height)
     _PLACED_CACHE[key] = result
     if len(_PLACED_CACHE) > _IMAGE_CACHE_LIMIT:
@@ -922,10 +921,7 @@ def _replace_math(document: QTextDocument, prepared: _Prepared, style: RichTextS
     """Swap placeholders for formulas; return block numbers holding only display math."""
     display_blocks: set[int] = set()
     prose_families = list(style.font_families) if style.font_families else [style.font_family]
-    base_font = QFont(style.font_family)
-    base_font.setFamilies(prose_families)
-    base_font.setPixelSize(style.pixel_size)
-    metrics = QFontMetrics(base_font)
+    metrics = QFontMetrics(document.defaultFont())
     for number, span in enumerate(prepared.math):
         token = f"GLSMATH{number}END"
         cursor = document.find(token)
@@ -1059,15 +1055,11 @@ def _style_document(document: QTextDocument, style: RichTextStyle, display_block
 
 
 
-def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_MIN,
+def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, scale: float = 2.0,
                 copy_links: CodeCopyLinks | None = None) -> bool:
     """Render ``text`` into ``document``.  Returns False when it stayed plain."""
     text = text or ""
-    prose_families = list(style.font_families) if style.font_families else [style.font_family]
-    default_font = document.defaultFont()
-    default_font.setFamilies(prose_families)
-    default_font.setPixelSize(style.pixel_size)
-    document.setDefaultFont(default_font)
+    document.setDefaultFont(style.prose_font())
     if not looks_rich(text):
         if copy_links is not None:
             copy_links.blocks.clear()
@@ -1083,7 +1075,7 @@ def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, sca
     )
     document.setIndentWidth(max(14, style.pixel_size + 4))
     document.setMarkdown(prepared.markdown, features)
-    display_blocks = _replace_math(document, prepared, style, max(RASTER_SCALE_MIN, scale))
+    display_blocks = _replace_math(document, prepared, style, max(1.0, scale))
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
     try:
@@ -1095,14 +1087,9 @@ def render_into(document: QTextDocument, text: str, style: RichTextStyle, *, sca
     return True
 
 
-def render_html(text: str, style: RichTextStyle, *, scale: float = RASTER_SCALE_MIN,
+def render_html(text: str, style: RichTextStyle, *, scale: float = 2.0,
                 copy_links: CodeCopyLinks | None = None) -> str:
     """Rich HTML for a QLabel.  Formula images travel inside data: URIs."""
     document = QTextDocument()
-    prose_families = list(style.font_families) if style.font_families else [style.font_family]
-    font = QFont(style.font_family)
-    font.setFamilies(prose_families)
-    font.setPixelSize(style.pixel_size)
-    document.setDefaultFont(font)
     render_into(document, text, style, scale=scale, copy_links=copy_links)
     return document.toHtml()
